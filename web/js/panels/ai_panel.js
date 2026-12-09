@@ -798,6 +798,28 @@ export function renderAiPanel(store) {
       }),
       toggle({ label: 'Listen to Twitch chat', desc: 'Reads IRC using the server’s TWITCH_CHAT_TOKEN. Replies wait while the host mic is in use.',
         checked: ai.twitchChatEnabled === true, onChange: (v) => set({ twitchChatEnabled: v }) }),
+      toggle({ label: 'Twitch operator commands',
+        desc: 'Let the broadcaster use !hikari narrator and !hikari replies for this session.',
+        checked: ai.twitchOperatorCommands === true,
+        onChange: (v) => { set({ twitchOperatorCommands: v }); softRerender(store); } }),
+      ai.twitchOperatorCommands === true ? row({
+        title: 'Additional operators', desc: 'Optional Twitch usernames, separated by commas.',
+        control: textIn({
+          value: (Array.isArray(ai.twitchOperatorUsers) ? ai.twitchOperatorUsers : []).join(', '),
+          'aria-label': 'Additional Twitch operators', spellcheck: false,
+          oninput: (event) => event.target.setCustomValidity(''),
+          onchange: (event) => {
+            const input = event.target;
+            const users = input.value.split(',').map((name) => name.trim().toLowerCase()).filter(Boolean);
+            if (users.length > 20 || users.some((name) => !/^[a-z0-9_]{1,25}$/.test(name))) {
+              input.setCustomValidity('Enter up to 20 Twitch usernames, separated by commas.');
+              input.reportValidity();
+              return;
+            }
+            set({ twitchOperatorUsers: users });
+          },
+        }),
+      }) : null,
       toggle({ label: 'Pick questions in busy chat',
         desc: 'At or above the viewer cutoff, let the chat model pick a question. Direct mentions always get priority.',
         checked: ai.twitchPickQuestions === true, onChange: (v) => set({ twitchPickQuestions: v }) }),

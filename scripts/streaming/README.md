@@ -86,8 +86,20 @@ are all written next to the config, so keep it out of the repo.
 Set the Omni-Bot folder in the `watchdog` argv, or set `HIKARI_OMNIBOT_PATH` and leave out `--omnibot-path`.
 In Studio, enable **ET: Legacy Game** under **Settings → Advanced** and configure Twitch in **Settings → Voice**.
 Choose **Spoken reply model → Local** there if you run a Basalt server. Gameplay can use Perplexity Decider
-independently. The scheduler passes the game log and port to any Studio it starts. To reuse an already-running
-Studio, start it with `HIKARI_GAME_LOG` and, when using a custom game port, `HIKARI_GAME_PORT` set.
+independently. Keep AI Gateway configured for public chat review and commentary, even when Basalt writes the
+replies. The scheduler passes the game log and port to any Studio it starts. To reuse an already-running Studio,
+start it with `HIKARI_GAME_LOG` and, when using a custom game port, `HIKARI_GAME_PORT` set.
+
+Enable **Twitch operator commands** under **Settings → Voice → Twitch Chat**. Twitch identifies the broadcaster
+automatically. Add trusted Twitch usernames in **Additional operators** if needed.
+
+| Chat command | Effect |
+| --- | --- |
+| `!hikari status` | Log the current narrator and reply modes in Studio. |
+| `!hikari narrator on\|off\|auto\|status` | Set commentary for this session. `on` bypasses the viewer cutoff while OBS is live. |
+| `!hikari replies on\|off\|status` | Enable or pause Twitch replies for this session. |
+
+Command feedback stays in Studio. A restart restores the saved defaults.
 
 ## Run
 
