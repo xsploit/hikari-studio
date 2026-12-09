@@ -1,0 +1,18 @@
+{
+  "profile": "Hikari Stream",
+  "collection": "Hikari Game",
+  "scene": "Hikari Game Live",
+  "fallback_scene": "Hikari Reconnecting",
+  "required_sources": ["ET Legacy - Game", "Hikari - Avatar"],
+  "avatar_source": "Hikari - Avatar",
+  "avatar_url": "http://127.0.0.1:8800/obs",
+  "studio_directory": "{repo}",
+  "watchdog": ["{python}", "{scripts}/game_watchdog.py", "--omnibot-path", "C:/Games/omni-bot"],
+  "ready_file": "game-ready.json",
+  "start": "2027-01-09T18:00:00-07:00",
+  "prepare_seconds": 120,
+  "startup_grace_seconds": 120,
+  "duration_seconds": 7200,
+  "expected_service": "Twitch",
+  "expected_twitch_broadcaster_id": "REPLACE_WITH_NUMERIC_CHANNEL_ID"
+}

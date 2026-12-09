@@ -1,0 +1,9 @@
+# Runtime state if a config is ever placed here (keep configs in a private folder instead)
+*.json
+!examples/*.example.json
+*.stop
+*.lock
+*.tmp
+.scheduler-watchdog-stop
+match-server/
+match-observer/

@@ -1,0 +1,12 @@
+{
+  "profile": "Hikari Stream",
+  "collection": "Hikari Game",
+  "scene": "Hikari Game Live",
+  "required_sources": ["ET Legacy - Game"],
+  "watchdog": ["{python}", "{scripts}/game_watchdog.py", "--omnibot-path", "C:/Games/omni-bot"],
+  "ready_file": "game-ready.json",
+  "start": "2027-01-09T18:00:00-07:00",
+  "prepare_seconds": 0,
+  "startup_grace_seconds": 180,
+  "duration_seconds": 60
+}

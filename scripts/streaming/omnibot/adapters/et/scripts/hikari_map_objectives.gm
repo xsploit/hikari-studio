@@ -1,0 +1,177 @@
+// Hikari's selectable Allied objectives per rotation map: goal name -> underscore_label (same contract as the
+// original Gold Rush table). Names follow Omni-Bot's generated goal names: they are used verbatim by the shipped
+// nav scripts (et/nav/<map>.gm) and match the trigger_objective_info / checkpoint / flag entities in the stock
+// pak0.pk3 BSPs. `bot hikari_map_audit` prints, per live map, whether the engine created each goal.
+// Labels must match [a-z_]{1,50} (Studio adapter) and IDs ^[A-Z]+_[A-Za-z0-9_]{1,48}$.
+// Stage 0 = support objective (never decides the phase); the lowest stage whose objective is currently available
+// to the Allies is reported as the map phase.
+
+global HikariMapObjectives = {
+    goldrush = {
+        BUILD_Tank = "repair_tank",
+        ESCORT_tank = "escort_tank",
+        MOUNT_tank = "man_tank_gun",
+        PLANT_Tank_Barrier_1 = "clear_first_tank_barrier",
+        PLANT_Tank_Barrier_2 = "clear_second_tank_barrier",
+        FLAG_gold_crate = "steal_gold_crate",
+        CAPPOINT_Gold_Dropoff = "secure_gold_on_truck",
+        BUILD_Truck = "repair_truck",
+        ESCORT_truck = "escort_truck",
+        PLANT_Truck_Barrier_1 = "clear_first_truck_barrier",
+        PLANT_Truck_Barrier_2 = "clear_second_truck_barrier",
+        BUILD_Command_Post = "build_command_post",
+        AIRSTRIKE_bBarrier2_1 = "call_airstrike_tank_barrier_west",
+        AIRSTRIKE_bBarrier2_2 = "call_airstrike_tank_barrier_east",
+    },
+    oasis = {
+        PLANT_Old_City_Wall = "breach_old_city_wall",
+        CHECKPOINT_oldcityflag = "capture_old_city_flag",
+        BUILD_Old_City_Water_Pump = "repair_old_city_water_pump",
+        BUILD_Oasis_Water_Pump = "repair_oasis_water_pump",
+        PLANT_North_Anti_Tank_Gun = "destroy_north_anti_tank_gun",
+        PLANT_South_Anti_Tank_Gun = "destroy_south_anti_tank_gun",
+        BUILD_Allied_Command_Post = "build_command_post",
+        AIRSTRIKE_bWall1 = "call_airstrike_old_city_wall_north",
+        AIRSTRIKE_bWall2 = "call_airstrike_old_city_wall_south",
+    },
+    battery = {
+        BUILD_Allied_Beach_Assault_Ramp = "build_beach_assault_ramp",
+        CHECKPOINT_westbunker_flag = "capture_forward_bunker",
+        PLANT_Generator = "destroy_door_generator",
+        PLANT_Gun_Controls = "destroy_gun_controls",
+        BUILD_Command_Post = "build_command_post",
+        AIRSTRIKE_bRamp1 = "call_airstrike_beach_ramp_west",
+        AIRSTRIKE_bRamp2 = "call_airstrike_beach_ramp_east",
+    },
+    radar = {
+        PLANT_Main_Entrance = "breach_main_entrance",
+        PLANT_Side_Entrance = "breach_side_entrance",
+        CHECKPOINT_roadbunker = "capture_forward_bunker",
+        FLAG_radarbox1 = "steal_west_radar_parts",
+        FLAG_radarbox2 = "steal_east_radar_parts",
+        CAPPOINT_Radar_Dropoff = "secure_radar_parts_on_truck",
+        BUILD_Command_Post = "build_command_post",
+    },
+    fueldump = {
+        BUILD_Bridge = "build_tank_bridge",
+        BUILD_Foot_Bridge = "build_foot_bridge",
+        BUILD_Tank = "repair_tank",
+        ESCORT_tank = "escort_tank",
+        MOUNT_tank = "man_tank_gun",
+        PLANT_East_Axis_Base_Fortification = "destroy_east_fortification",
+        PLANT_West_Axis_Base_Fortification = "destroy_west_fortification",
+        PLANT_Fuel_Dump = "destroy_fuel_dump",
+        BUILD_Allied_Command_Post = "build_command_post",
+        AIRSTRIKE_Tunnel_Doors_26 = "call_airstrike_tunnel_doors",
+        AIRSTRIKE_Fuel_Dump_65 = "call_airstrike_fuel_dump",
+    },
+    railgun = {
+        CHECKPOINT_depotflag = "capture_depot_yard_flag",
+        SWITCH_trackswitch = "flip_track_switch",
+        RIDE_btug1 = "push_first_ammo_tug_back",
+        BUILD_Track_Switch_MG_Nest = "build_track_switch_mg",
+        MOUNTMG42_Track_Switch_MG_Nest = "man_track_switch_mg",
+        PLANT_Rail_Gun_Firing_Controls = "destroy_railgun_firing_controls",
+        BUILD_Depot_Yard_MG_Nest = "build_depot_yard_mg",
+        MOUNTMG42_Depot_Yard_MG_Nest = "man_depot_yard_mg",
+        BUILD_Command_Post = "build_command_post",
+        PLANT_Command_Post = "destroy_axis_command_post",
+    },
+};
+
+global HikariMapStages = {
+    goldrush = {
+        BUILD_Tank = 1, ESCORT_tank = 1, PLANT_Tank_Barrier_1 = 1, PLANT_Tank_Barrier_2 = 1,
+        MOUNT_tank = 1,
+        FLAG_gold_crate = 2, CAPPOINT_Gold_Dropoff = 2,
+        BUILD_Truck = 3, ESCORT_truck = 3, PLANT_Truck_Barrier_1 = 3, PLANT_Truck_Barrier_2 = 3,
+        BUILD_Command_Post = 0,
+        AIRSTRIKE_bBarrier2_1 = 0, AIRSTRIKE_bBarrier2_2 = 0,
+    },
+    oasis = {
+        PLANT_Old_City_Wall = 1, CHECKPOINT_oldcityflag = 1, BUILD_Old_City_Water_Pump = 1,
+        BUILD_Oasis_Water_Pump = 2, PLANT_North_Anti_Tank_Gun = 2, PLANT_South_Anti_Tank_Gun = 2,
+        BUILD_Allied_Command_Post = 0, AIRSTRIKE_bWall1 = 0, AIRSTRIKE_bWall2 = 0,
+    },
+    battery = {
+        BUILD_Allied_Beach_Assault_Ramp = 1, CHECKPOINT_westbunker_flag = 1,
+        PLANT_Generator = 2,
+        PLANT_Gun_Controls = 3,
+        BUILD_Command_Post = 0, AIRSTRIKE_bRamp1 = 0, AIRSTRIKE_bRamp2 = 0,
+    },
+    radar = {
+        PLANT_Main_Entrance = 1, PLANT_Side_Entrance = 1, CHECKPOINT_roadbunker = 1,
+        FLAG_radarbox1 = 2, FLAG_radarbox2 = 2, CAPPOINT_Radar_Dropoff = 2,
+        BUILD_Command_Post = 0,
+    },
+    fueldump = {
+        BUILD_Bridge = 1, BUILD_Foot_Bridge = 1, BUILD_Tank = 1, ESCORT_tank = 1, MOUNT_tank = 1,
+        PLANT_East_Axis_Base_Fortification = 2, PLANT_West_Axis_Base_Fortification = 2,
+        PLANT_Fuel_Dump = 3,
+        BUILD_Allied_Command_Post = 0, AIRSTRIKE_Tunnel_Doors_26 = 0, AIRSTRIKE_Fuel_Dump_65 = 0,
+    },
+    railgun = {
+        CHECKPOINT_depotflag = 1, SWITCH_trackswitch = 1, RIDE_btug1 = 1,
+        BUILD_Track_Switch_MG_Nest = 1, MOUNTMG42_Track_Switch_MG_Nest = 1,
+        PLANT_Rail_Gun_Firing_Controls = 2,
+        BUILD_Depot_Yard_MG_Nest = 0, MOUNTMG42_Depot_Yard_MG_Nest = 0,
+        BUILD_Command_Post = 0, PLANT_Command_Post = 0,
+    },
+};
+
+global HikariMapStageNames = {
+    goldrush = { [1] = "tank_escort", [2] = "gold_theft", [3] = "truck_escort" },
+    oasis = { [1] = "old_city_breach", [2] = "anti_tank_guns" },
+    battery = { [1] = "beach_assault", [2] = "door_controls", [3] = "gun_controls" },
+    radar = { [1] = "bunker_entrances", [2] = "radar_parts" },
+    fueldump = { [1] = "tank_escort", [2] = "depot_fortifications", [3] = "fuel_dump" },
+    railgun = { [1] = "ammo_tug_defense", [2] = "railgun_controls" },
+};
+
+// name -> label table for the map that is running now (null on a map outside the rotation).
+global HikariMapCurrent = function()
+{
+    return HikariMapObjectives[GetMapName()];
+};
+
+// Current phase label from live Allied goal availability (team level, class ignored), or "unknown".
+global HikariMapPhase = function()
+{
+    map = GetMapName();
+    stages = HikariMapStages[map];
+    names = HikariMapStageNames[map];
+    if (!stages || !names) { return "unknown"; }
+    best = 0;
+    foreach (name and stage in stages) {
+        if (stage > 0 && (best == 0 || stage < best)) {
+            goal = GetGoal(name);
+            if (goal && goal.IsAvailable(TEAM.ALLIES)) { best = stage; }
+        }
+    }
+    if (best == 0 || !names[best]) { return "unknown"; }
+    return names[best];
+};
+
+Commands["hikari_map_audit"] =
+{
+    Func = function(_params)
+    {
+        map = GetMapName();
+        objectives = HikariMapObjectives[map];
+        if (!objectives) {
+            print("HIKARI_MAP_AUDIT", map, "unsupported");
+            print("HIKARI_MAP_AUDIT_END", map);
+            return;
+        }
+        foreach (name and label in objectives) {
+            if (GetGoal(name)) {
+                print("HIKARI_MAP_AUDIT", map, name, "found");
+            } else {
+                print("HIKARI_MAP_AUDIT", map, name, "missing");
+            }
+        }
+        print("HIKARI_MAP_AUDIT_PHASE", map, HikariMapPhase());
+        print("HIKARI_MAP_AUDIT_END", map);
+    },
+    Help = { "Print whether the engine created every Hikari objective goal on this map." },
+};

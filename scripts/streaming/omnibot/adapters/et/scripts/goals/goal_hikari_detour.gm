@@ -1,0 +1,260 @@
+// Hikari-only Gold Rush stage-gated symmetric detour pairs (incremental; skill files & peer routes unchanged).
+// After repeated Hikari deaths in one sector (HikariGameDanger >= 2 in 600u / 150s), the Decider or operator may
+// pick one audited stock MapRoutes waypoint from the active stage pair through canonical hikari_state / hikari_choose:
+//   depot:      ROUTE_depotflank   <-> ROUTE_depotgate     (2090u sep)
+//   tank_push:  ROUTE_bridgeroute2 <-> ROUTE_cp_stairs     (1605u sep, post-depot Tank Barrier 1/2)
+//   bank_truck: ROUTE_trb1_stairs  <-> ROUTE_southstairs   (1721u sep, post-blow_doors Bank/Truck)
+// On unsupported maps or when no audited detour is legal, emits deterministic HIKARI_GAME_DETOUR_DIAG and falls back
+// cleanly to stock Omni-Bot routing.
+this.Name = "HikariDetour";
+this.Parent = "HighLevel";
+this.AutoAdd = true;
+this.LimitToTeam(TEAM.ALLIES);
+
+if (!HikariDetours) {
+	global HikariDetours = {
+		DETOUR_depotflank  = { stage = "depot",      route = "ROUTE_depotflank",   alt = "ROUTE_depotgate",   label = "flank_east_of_depot" },
+		DETOUR_depotgate   = { stage = "depot",      route = "ROUTE_depotgate",    alt = "ROUTE_depotflank",  label = "flank_west_depot_gate" },
+		DETOUR_bridge_east = { stage = "tank_push",  route = "ROUTE_bridgeroute2", alt = "ROUTE_cp_stairs",   label = "flank_bridge_east" },
+		DETOUR_cp_stairs   = { stage = "tank_push",  route = "ROUTE_cp_stairs",    alt = "ROUTE_bridgeroute2",label = "flank_cp_stairs" },
+		DETOUR_bank_west   = { stage = "bank_truck", route = "ROUTE_trb1_stairs",  alt = "ROUTE_southstairs", label = "flank_bank_west_stairs" },
+		DETOUR_bank_south  = { stage = "bank_truck", route = "ROUTE_southstairs",  alt = "ROUTE_trb1_stairs", label = "flank_bank_south_stairs" },
+	};
+	global HikariDetourSafe = 700.0;       // chosen waypoint at least this far from the recurring death sector
+	global HikariDetourMaxStart = 4800.0;  // covers TankYardSpawn -> post-depot pair waypoints
+
+	global HikariDetourStage = function()
+	{
+		if (GetMapName() != "goldrush") { return "unsupported_map"; }
+		if (GetGameState() != "Playing") { return "not_playing"; }
+		// Bank/truck stage opens only after blow_doors (when goldrush.gm unlocks southstairs for Allies).
+		foreach (name in { "FLAG_gold_crate", "CAPPOINT_Gold_Dropoff", "BUILD_Truck", "ESCORT_truck" }) {
+			g = GetGoal(name);
+			if (g && g.IsAvailable(TEAM.ALLIES)) { return "bank_truck"; }
+		}
+		// Post-depot tank push: ESCORT_tank enables in allies_steal_tank and runs until blow_doors.
+		gEsc = GetGoal("ESCORT_tank");
+		if (gEsc && gEsc.IsAvailable(TEAM.ALLIES)) { return "tank_push"; }
+		// Pre-depot tank assault.
+		foreach (name in { "ATTACK_Depot_8", "ATTACK_Depot_6", "BUILD_Tank", "MOUNT_tank" }) {
+			g = GetGoal(name);
+			if (g && g.IsAvailable(TEAM.ALLIES)) { return "depot"; }
+		}
+		return "none";
+	};
+
+	global HikariDetourAlive = function(bot)
+	{
+		ent = bot.GetGameEntity();
+		if (!ent || !EntityIsValid(ent)) { return false; }
+		hp = Util.GetEntHealth(ent);
+		return IsFloatOrInt(hp) && hp > 0 && !GetEntFlags(ent, ENTFLAG.LIMBO) && !bot.HasEntityFlag(ENTFLAG.MOUNTED);
+	};
+
+	global HikariDetourReason = function(bot, id)
+	{
+		d = HikariDetours[id];
+		if (!d) { return "unknown_detour"; }
+		if (!bot || bot.Name != "Hikari" || bot.GetTeam() != TEAM.ALLIES) { return "wrong_bot"; }
+		stage = HikariDetourStage();
+		if (stage == "unsupported_map" || stage == "not_playing" || stage == "none") { return stage; }
+		if (d.stage != stage) { return "stage_mismatch"; }
+		if (!HikariDetourAlive(bot)) { return "dead_or_mounted"; }
+		if (!HikariGameDanger) { return "no_danger_tracker"; }
+		danger = HikariGameDanger(bot);
+		if (!danger) { return "no_repeated_deaths"; }
+		// one attempt per danger episode: same sector (HikariDangerRadius) inside the same window (HikariDangerWindow).
+		// A new sector, or the same place after the window has passed, is a new episode.
+		used = bot.HikariDetourUsed;
+		if (used && GetTime() - used.t < HikariDangerWindow && DistanceBetween(used.p, danger.p) <= HikariDangerRadius) {
+			return "episode_used";
+		}
+		route = GetGoal(d.route);
+		alt = GetGoal(d.alt);
+		if (!route || !alt) { return "missing_route_goal"; }
+		rp = route.GetPosition();
+		ap = alt.GetPosition();
+		if (DistanceBetween(rp, danger.p) < HikariDetourSafe) { return "too_close_to_danger"; }
+		if (DistanceBetween(rp, danger.p) <= DistanceBetween(ap, danger.p)) { return "not_farther_than_alt"; }
+		if (bot.DistanceTo(rp) > HikariDetourMaxStart) { return "too_far_to_start"; }
+		return "ok";
+	};
+
+	global HikariDetourLegal = function(bot, id)
+	{
+		return HikariDetourReason(bot, id) == "ok";
+	};
+
+	global HikariDetourDiagLine = function(bot)
+	{
+		stage = HikariDetourStage();
+		mapDeaths = 0;
+		if (bot.HikariMapDeaths) { mapDeaths = bot.HikariMapDeaths; }
+		danger = null;
+		if (HikariGameDanger) { danger = HikariGameDanger(bot); }
+		dangerN = 0;
+		if (danger) { dangerN = danger.n; }
+		reason = stage;
+		if (stage != "unsupported_map" && stage != "not_playing" && stage != "none") {
+			if (!danger) {
+				reason = "no_repeated_deaths";
+			} else {
+				found = false;
+				fallbackReason = "stage_mismatch";
+				foreach (id and d in HikariDetours) {
+					if (d.stage != stage) { continue; }
+					r = HikariDetourReason(bot, id);
+					if (r == "ok") { found = true; break; }
+					fallbackReason = r;
+				}
+				if (found) { reason = "legal"; } else { reason = fallbackReason; }
+			}
+		}
+		print("HIKARI_GAME_DETOUR_DIAG", stage, reason, dangerN, mapDeaths);
+	};
+
+	Commands["hikari_detour_audit"] = {
+		Func = function(_params)
+		{
+			map = GetMapName();
+			stage = HikariDetourStage();
+			print("HIKARI_DETOUR_AUDIT_BEGIN", map, stage);
+			foreach (id and d in HikariDetours) {
+				rg = GetGoal(d.route);
+				ag = GetGoal(d.alt);
+				if (rg && ag) {
+					sep = ToInt(DistanceBetween(rg.GetPosition(), ag.GetPosition()));
+					print("HIKARI_DETOUR_AUDIT", map, id, d.stage, "ok", sep);
+				} else {
+					print("HIKARI_DETOUR_AUDIT", map, id, d.stage, "missing", 0);
+				}
+			}
+			print("HIKARI_DETOUR_AUDIT_END", map);
+		},
+		Help = { "Audit configured Hikari detour ROUTE_* waypoints on the active map." },
+	};
+
+	// Bridge into the canonical plugin flow: hikari_state lists DETOUR_* through HikariGameObjectives and
+	// HikariGameAvailable; hikari_choose accepts them through the same check and stamps HikariGoal/HikariUntil.
+	if (HikariGameObjectives && HikariGameAvailable) {
+		foreach (id and d in HikariDetours) { HikariGameObjectives[id] = d.label; }
+		global HikariDetourBaseAvailable = HikariGameAvailable;
+		global HikariGameAvailable = function(bot, name)
+		{
+			if (HikariDetours[name]) { return HikariDetourLegal(bot, name); }
+			return HikariDetourBaseAvailable(bot, name);
+		};
+		// Detour status inside the canonical hikari_state block (only after a real path start / reach).
+		if (HikariGameSkillLine) {
+			global HikariDetourBaseSkillLine = HikariGameSkillLine;
+			global HikariGameSkillLine = function(bot)
+			{
+				HikariDetourBaseSkillLine(bot);
+				st = bot.HikariDetourStatus;
+				if (st && (st.state == "active" || GetTime() - st.t <= 30)) {
+					print("HIKARI_GAME_DETOUR", st.id, st.state, ToInt(st.dist));
+				}
+				HikariDetourDiagLine(bot);
+			};
+		}
+		print("HIKARI_DETOUR_BRIDGE_READY");
+	}
+}
+
+this.ReachRadius = 128;
+this.MaxTravel = 30;
+
+this.Chosen = function()
+{
+	bot = this.Bot;
+	id = bot.HikariGoal;
+	if (!id || !HikariDetours[id] || !bot.HikariUntil || bot.HikariUntil <= GetTime()) { return null; }
+	return id;
+};
+
+this.GetPriority = function()
+{
+	if (!this.Bot || this.Bot.Name != "Hikari") {
+		this.Priority = 0;
+		block(0);  // peers: inert for the whole life of this goal instance
+	}
+	for (;;) {
+		this.Priority = 0;
+		avoiding = this.Bot.AvoidEnt && EntityIsValid(this.Bot.AvoidEnt);
+		if (this.Running && !avoiding) {
+			this.Priority = 1.6;  // keep the single attempt until Update ends it (reach / timeout / abort)
+		}
+		else {
+			id = this.Chosen();
+			if (id && HikariDetourLegal(this.Bot, id) && !avoiding) {
+				this.Priority = 1.6;  // above the 1.5 Decider objective boost; yields to native dodge (see Update)
+			}
+		}
+		sleep(0.5);
+	}
+};
+
+this.Enter = function()
+{
+	bot = this.Bot;
+	this.Id = this.Chosen();
+	danger = HikariGameDanger(bot);
+	if (danger) { bot.HikariDetourUsed = { t = GetTime(), p = danger.p }; }
+	bot.HikariGoal = null;   // the selection is consumed by this single attempt
+	bot.HikariUntil = 0;
+	this.Running = this.Id;
+};
+
+this.Update = function()
+{
+	if (!this.Id) { this.Finished(); return; }
+	d = HikariDetours[this.Id];
+	rp = GetGoal(d.route).GetPosition();
+	ap = GetGoal(d.alt).GetPosition();
+	start = GetTime();
+	minRoute = this.Bot.DistanceTo(rp);
+	minAlt = this.Bot.DistanceTo(ap);
+	pos = this.Bot.GetPosition();
+	if (this.GotoAsync(rp, this.ReachRadius) == EVENT.PATH_FAILED) {
+		print("HIKARI_DETOUR_END", this.Id, "no_path", 0, ToInt(minRoute), ToInt(minAlt));
+		this.Finished();
+		return;
+	}
+	// confirmed only once native pathing to the waypoint has started
+	print("HIKARI_DETOUR_START", this.Id, d.route, ToInt(pos.x), ToInt(pos.y), ToInt(minRoute), ToInt(minAlt));
+	this.Bot.HikariDetourStatus = { id = this.Id, state = "active", t = GetTime(), dist = minRoute };
+	lastPrint = 0;
+	result = "timeout";
+	while (GetTime() - start < this.MaxTravel) {
+		sleep(0.5);
+		if (!HikariDetourAlive(this.Bot)) { result = "aborted_dead_or_mounted"; break; }
+		if (HikariDetourStage() != d.stage) { result = "aborted_phase"; break; }
+		if (this.Bot.AvoidEnt && EntityIsValid(this.Bot.AvoidEnt)) { result = "yield_dodge"; break; }
+		dr = this.Bot.DistanceTo(rp);
+		da = this.Bot.DistanceTo(ap);
+		if (dr < minRoute) { minRoute = dr; }
+		if (da < minAlt) { minAlt = da; }
+		if (GetTime() - lastPrint >= 2) {
+			lastPrint = GetTime();
+			pos = this.Bot.GetPosition();
+			print("HIKARI_DETOUR_PATH", this.Id, ToInt(pos.x), ToInt(pos.y), ToInt(dr), ToInt(da));
+			this.Bot.HikariDetourStatus.dist = dr;
+		}
+		if (dr <= this.ReachRadius) { result = "reached"; break; }
+	}
+	print("HIKARI_DETOUR_END", this.Id, result, ToInt(GetTime() - start), ToInt(minRoute), ToInt(minAlt));
+	this.Bot.HikariDetourStatus = { id = this.Id, state = result, t = GetTime(), dist = minRoute };
+	this.Finished();
+};
+
+this.Exit = function()
+{
+	st = this.Bot.HikariDetourStatus;
+	if (st && st.state == "active") {
+		// pre-empted (e.g. revive/dodge/death) before Update finished: record it, never leave a stale "active"
+		print("HIKARI_DETOUR_END", st.id, "interrupted", ToInt(GetTime() - st.t), ToInt(st.dist), -1);
+		this.Bot.HikariDetourStatus = { id = st.id, state = "interrupted", t = GetTime(), dist = st.dist };
+	}
+	this.Running = null;
+	this.Id = null;
+};

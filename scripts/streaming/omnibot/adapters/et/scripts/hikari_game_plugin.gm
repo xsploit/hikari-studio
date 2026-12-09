@@ -1,0 +1,590 @@
+global HikariGameObjectives = {
+    BUILD_Tank = "repair_tank",
+    ESCORT_tank = "escort_tank",
+    BUILD_Command_Post = "build_command_post",
+    PLANT_Tank_Barrier_1 = "clear_first_tank_barrier",
+    PLANT_Tank_Barrier_2 = "clear_second_tank_barrier",
+    BUILD_Truck = "repair_truck",
+    ESCORT_truck = "escort_truck",
+    PLANT_Truck_Barrier_1 = "clear_first_truck_barrier",
+    PLANT_Truck_Barrier_2 = "clear_second_truck_barrier",
+    MOUNT_tank = "man_tank_gun",
+};
+
+// Optional multi-map objective table (falls back to Gold Rush table or stock Omni-Bot routes if unlisted).
+ExecScript("hikari_map_objectives.gm");
+
+// Hikari-only skill. aim = native Difficulty level 0-6 (5 = 0.5s reaction, 5 aim error, 120 FOV),
+// move = native CombatMovement moveskill 0-3 (3 = hard strafing/crouching). Other bots keep the global config.
+// aim 6 = top native level (0s reaction, 0 aim error, 180 FOV, 110% view); move 3 is already the native maximum.
+// Rollback: `bot hikari_skill 5 3` at runtime (aim lands at the next profile load), or set aim = 5 here.
+global HikariSkillPrevious = { aim = 5, move = 3 };
+if (!HikariSkill) { global HikariSkill = { aim = 6, move = 3 }; }
+global HikariProfileName = "hikari_bot.gm";
+global HikariRegisterProfile = function()
+{
+    // Native named-profile table (same one et_botnames_ext fills); read when the bot spawns / changes class.
+    if (Names) { Names["Hikari"] = HikariProfileName; }
+};
+HikariRegisterProfile();
+
+// Deaths in one sector: a hint for the Decider (native route choice is per goal, not per bot).
+global HikariDangerRadius = 600.0;
+global HikariDangerWindow = 150.0;
+
+// Hikari-only class actions: exact stock Allied map goals from et/nav/<map>_goals.gm that the shipped nav scripts
+// enable for TEAM.ALLIES and whose stock goal script picks targets through Util.GetPriority (so the Hikari boost
+// applies). SMOKEBOMB_ = goal_smokebomb (Covert Ops smoke, needs a charged smoke grenade); MOBILEMORTAR_ =
+// goal_mobilemortar (Soldier who natively spawned with the mortar, needs mortar ammo). Gold Rush, Radar and
+// Railgun ship no such Allied goal. Other bots are unaffected: availability and stock priorities are unchanged.
+global HikariClassActions = {
+    oasis = {
+        SMOKEBOMB_bGuns_north = "smoke_north_anti_tank_gun",
+        SMOKEBOMB_bGuns_south = "smoke_south_anti_tank_gun",
+        MOBILEMORTAR_bGuns1 = "mortar_anti_tank_guns",
+    },
+    battery = {
+        SMOKEBOMB_assaultramp = "smoke_beach_assault_ramp",
+        SMOKEBOMB_westbunker = "smoke_west_bunker",
+        SMOKEBOMB_westbunkermg = "smoke_west_bunker_mg",
+        MOBILEMORTAR_bUpperBunker1 = "mortar_upper_bunker",
+    },
+    fueldump = {
+        SMOKEBOMB_allies_bridge1 = "smoke_tank_bridge_first",
+        SMOKEBOMB_allies_bridge2 = "smoke_tank_bridge_second",
+        MOBILEMORTAR_bBridge1 = "mortar_tank_bridge",
+    },
+};
+
+global HikariClassActionLabel = function(name)
+{
+    actions = HikariClassActions[GetMapName()];
+    if (actions) { return actions[name]; }
+    return null;
+};
+
+// ET:Legacy class limits (-1 = unlimited). The engine refuses a full class itself ("class is not available");
+// this mirrors it so a full class is never offered. A non-numeric value fails closed.
+global HikariClassLimitCvar = function(cls)
+{
+    if (cls == CLASS.SOLDIER) { return "team_maxSoldiers"; }
+    if (cls == CLASS.MEDIC) { return "team_maxMedics"; }
+    if (cls == CLASS.ENGINEER) { return "team_maxEngineers"; }
+    if (cls == CLASS.FIELDOPS) { return "team_maxFieldops"; }
+    if (cls == CLASS.COVERTOPS) { return "team_maxCovertops"; }
+    return null;
+};
+
+global HikariGameClassOpen = function(bot, cls)
+{
+    cvar = HikariClassLimitCvar(cls);
+    if (!cvar) { return false; }
+    limit = GetCvar(cvar);
+    if (!IsFloatOrInt(limit)) { return false; }
+    if (limit < 0) { return true; }
+    team = bot.GetTeam();
+    count = 0;
+    for (i = 0; i < 64; i += 1) {
+        if (EntityIsValid(i) && GetEntTeam(i) == team && GetEntClass(i) == cls) { count += 1; }
+    }
+    return count < limit;
+};
+
+global HikariGameCurrentObjectives = function()
+{
+    mapName = GetMapName();
+    if (HikariMapObjectives && HikariMapObjectives[mapName]) {
+        return HikariMapObjectives[mapName];
+    }
+    if (mapName == "goldrush") {
+        return HikariGameObjectives;
+    }
+    return null;
+};
+
+global HikariGameClearStale = function(bot)
+{
+    now = GetTime();
+    map = GetMapName();
+    clockReset = bot.HikariLastClock && (now + 5.0 < bot.HikariLastClock);
+    bot.HikariLastClock = now;
+    if (bot.HikariGoal && (bot.HikariGoalMap != map || !bot.HikariUntil || bot.HikariUntil - now > 30.0)) {
+        bot.HikariGoal = null;
+        bot.HikariUntil = 0.0;
+    }
+    if (bot.HikariRoleMap != map || clockReset || (bot.HikariRoleCooldown && bot.HikariRoleCooldown - now > 90.0)) {
+        bot.HikariRolePending = null;
+        bot.HikariRoleExpires = null;
+        bot.HikariRoleLatched = null;
+        bot.HikariRoleLatchedUntil = null;
+        bot.HikariRoleCooldown = null;
+        bot.HikariRoleMap = map;
+        bot.HikariDeaths = null;
+        bot.HikariMapDeaths = 0;
+        bot.HikariDetourUsed = null;
+        bot.HikariDetourStatus = null;
+    }
+};
+
+global HikariGameBot = function()
+{
+    foreach (bot in BotTable) {
+        if (bot.Name == "Hikari" && bot.GetTeam() == TEAM.ALLIES) {
+            bot.crucialClass = true;
+            return bot;
+        }
+    }
+    return null;
+};
+
+global HikariGameVehicleReady = function(goal)
+{
+    // Mirrors goal_mount's native condition: vehicle defined, mountable, alive (or invulnerable), not mounted.
+    if (!goal.Vehicle) { return false; }
+    vehGoal = GetGoal(goal.Vehicle);
+    if (!vehGoal) { return false; }
+    vehEnt = vehGoal.GetEntity();
+    if (!vehEnt || !EntityIsValid(vehEnt) || !GetEntFlags(vehEnt, ENTFLAG.MOUNTABLE)) { return false; }
+    if (GetEntFlags(vehEnt, ENTFLAG.DEAD) && (!Map.InvVehicle || !Map.InvVehicle[vehEnt])) { return false; }
+    if (GetEntFlags(vehEnt, ENTFLAG.MOUNTED)) { return false; }
+    return true;
+};
+
+global HikariGameMapAvailable = function(bot, name)
+{
+    objs = HikariGameCurrentObjectives();
+    if ((!objs || !objs[name]) && !HikariClassActionLabel(name)) { return false; }
+    goal = GetGoal(name);
+    if (!goal || !goal.IsAvailable(bot.GetTeam())) { return false; }
+    if (name.Find("MOUNT_") == 0) {
+        return !bot.HasEntityFlag(ENTFLAG.MOUNTED) && HikariGameVehicleReady(goal);
+    }
+    if (name.Find("ESCORT_") == 0 && goal.Vehicle) {
+        veh = GetGoal(goal.Vehicle);
+        if (!veh) { return false; }
+        vent = veh.GetEntity();
+        if (!vent || !EntityIsValid(vent) || GetEntFlags(vent, ENTFLAG.DEAD)) { return false; }
+    }
+    if (!goal.IgnoreEntity && (name.Find("BUILD_") == 0 || name.Find("PLANT_") == 0)) {
+        entity = goal.GetEntity();
+        if (goal.TraceEntity) { entity = goal.TraceEntity; }
+        if (!entity || !EntityIsValid(entity)) { return false; }
+        if (name.Find("BUILD_") == 0 && bot.GetConstructableState(entity) < 1) { return false; }
+        if (name.Find("PLANT_") == 0 && bot.GetDestroyableState(entity) < 1) { return false; }
+    }
+    return true;
+};
+
+global HikariGameAvailable = function(bot, name)
+{
+    if (!HikariGameMapAvailable(bot, name)) { return false; }
+    if (name.Find("BUILD_") == 0 && bot.GetClass() != CLASS.ENGINEER) { return false; }
+    if (name.Find("PLANT_") == 0 && bot.GetClass() != CLASS.ENGINEER) {
+        // Covert Ops satchel, as goal_plant: only on a goal explicitly flagged satchel-able, with a charged satchel.
+        goal = GetGoal(name);
+        if (bot.GetClass() != CLASS.COVERTOPS || !goal.ExplosiveType || !(goal.ExplosiveType & goal.ExplosiveTypeSatchel)
+            || !bot.IsWeaponCharged(WEAPON.SATCHEL)) { return false; }
+    }
+    if (name.Find("SMOKEBOMB_") == 0 && (bot.GetClass() != CLASS.COVERTOPS || !bot.HasWeapon(WEAPON.SMOKE_GRENADE)
+        || !bot.IsWeaponCharged(WEAPON.SMOKE_GRENADE))) { return false; }
+    if (name.Find("MOBILEMORTAR_") == 0 && (!bot.HasWeapon(WEAPON.MORTAR) || !Util.HasAmmoForWeapon(bot, WEAPON.MORTAR))) {
+        return false;
+    }
+    if (name.Find("AIRSTRIKE_") == 0 && (bot.GetClass() != CLASS.FIELDOPS || !bot.IsWeaponCharged(WEAPON.SMOKE_MARKER))) { return false; }
+    return GetGoal(name).GetGoalPriority(bot) > 0.0;
+};
+
+global HikariGameTeamNeeds = function(bot)
+{
+    result = { engineers = 0, wounded = 0, engineering = 0, fieldops = 0 };
+    foreach (ally in BotTable) {
+        if (ally.Name == bot.Name || ally.GetTeam() != TEAM.ALLIES) { continue; }
+        if (ally.GetClass() == CLASS.ENGINEER) { result.engineers += 1; }
+        if (ally.GetClass() == CLASS.FIELDOPS) { result.fieldops += 1; }
+        ent = ally.GetGameEntity();
+        if (!ent || !EntityIsValid(ent) || GetEntFlags(ent, ENTFLAG.LIMBO)) { continue; }
+        hp = Util.GetEntHealth(ent);
+        if (GetEntFlags(ent, ENTFLAG.DEAD) || (IsFloatOrInt(hp) && hp > 0 && hp < 75)) {
+            result.wounded += 1;
+        }
+    }
+    objs = HikariGameCurrentObjectives();
+    if (objs) {
+        foreach (name and label in objs) {
+            if (name.Find("Command_Post") < 0 && (name.Find("BUILD_") == 0 || name.Find("PLANT_") == 0)
+                && HikariGameMapAvailable(bot, name)) {
+                result.engineering = 1;
+                break;
+            }
+        }
+    }
+    return result;
+};
+
+global HikariGameRoleClass = function(id)
+{
+    if (id == "ROLE_Engineer") { return CLASS.ENGINEER; }
+    if (id == "ROLE_Medic") { return CLASS.MEDIC; }
+    if (id == "ROLE_FieldOps") { return CLASS.FIELDOPS; }
+    if (id == "ROLE_Soldier") { return CLASS.SOLDIER; }
+    if (id == "ROLE_CovertOps") { return CLASS.COVERTOPS; }
+    return null;
+};
+
+// Stable option order and labels for hikari_state (IDs are part of the Decider protocol: never rename).
+global HikariGameRoles = {
+    { id = "ROLE_Engineer", label = "switch_to_engineer_next_spawn" },
+    { id = "ROLE_Medic", label = "switch_to_medic_next_spawn" },
+    { id = "ROLE_FieldOps", label = "switch_to_fieldops_next_spawn" },
+    { id = "ROLE_Soldier", label = "switch_to_soldier_next_spawn" },
+    { id = "ROLE_CovertOps", label = "switch_to_covertops_next_spawn" },
+};
+
+global HikariGameSyncRoleState = function(bot)
+{
+    now = GetTime();
+    if (bot.HikariRolePending && (!bot.HikariRoleExpires || now >= bot.HikariRoleExpires)) {
+        bot.HikariRolePending = null;
+        bot.HikariRoleExpires = null;
+    }
+    if (bot.HikariRoleLatched) {
+        target = HikariGameRoleClass(bot.HikariRoleLatched);
+        if ((typeId(target) != 0 && bot.GetClass() == target) || !bot.HikariRoleLatchedUntil || now >= bot.HikariRoleLatchedUntil) {
+            bot.HikariRoleLatched = null;
+            bot.HikariRoleLatchedUntil = null;
+        }
+    }
+};
+
+global HikariGameRoleAvailable = function(bot, id, needs)
+{
+    if (GetGameState() != "Playing") { return false; }
+    cls = HikariGameRoleClass(id);
+    if (typeId(cls) == 0) { return false; }
+    if (bot.GetClass() == cls || !HikariGameClassOpen(bot, cls)) { return false; }
+    // Soldier / Covert Ops: always a legal alternative, but never pull the team's only Engineer off an open objective.
+    if (id == "ROLE_Soldier" || id == "ROLE_CovertOps") {
+        return needs.engineering == 0 || needs.engineers > 0;
+    }
+    if (id == "ROLE_Engineer") {
+        return bot.GetClass() != CLASS.ENGINEER && needs.engineering == 1;
+    }
+    if (id == "ROLE_Medic") {
+        return bot.GetClass() != CLASS.MEDIC && needs.wounded > 0 && (needs.engineering == 0 || needs.engineers > 0);
+    }
+    if (id == "ROLE_FieldOps") {
+        return bot.GetClass() != CLASS.FIELDOPS && needs.fieldops < 2 && (needs.engineering == 0 || needs.engineers > 0);
+    }
+    return false;
+};
+
+global HikariGameAvoiding = function(bot)
+{
+    return bot.AvoidEnt && EntityIsValid(bot.AvoidEnt);
+};
+
+global HikariGameSwitchRole = function(bot, id, expires)
+{
+    while (GetTime() < expires) {
+        if (HikariGameBot() != bot || bot.HikariRolePending != id || bot.HikariRoleExpires != expires
+            || bot.HikariRoleMap != GetMapName()) { return; }
+        ent = bot.GetGameEntity();
+        if (ent && EntityIsValid(ent) && GetEntFlags(ent, ENTFLAG.LIMBO)) {
+            newClass = HikariGameRoleClass(id);
+            if (typeId(newClass) != 0 && bot.GetClass() != newClass && HikariGameRoleAvailable(bot, id, HikariGameTeamNeeds(bot))) {
+                // ET can kill a living bot to change class. In limbo it just latches the next class.
+                bot.crucialClass = true;
+                bot.classChangeTime = GetTime();
+                bot.ChangeClass(newClass);
+                bot.HikariRoleCooldown = GetTime() + 90.0;
+                bot.HikariRoleLatched = id;
+                bot.HikariRoleLatchedUntil = GetTime() + 45.0;
+                bot.HikariGoal = null;
+                bot.HikariUntil = 0.0;
+                print("HIKARI_GAME_ROLE_LATCHED", id);
+            }
+            break;
+        }
+        sleep(0.35);
+    }
+    if (HikariGameBot() == bot && bot.HikariRolePending == id && bot.HikariRoleExpires == expires) {
+        bot.HikariRolePending = null;
+        bot.HikariRoleExpires = null;
+    }
+};
+
+if (Util.HikariPriorityVersion != 3) {
+    if (!Util.HikariStockPriority) { Util.HikariStockPriority = Util.GetPriority; }
+    Util.HikariPriorityVersion = 3;
+    Util.GetPriority = function(_this, query, charge, ammo, condition)
+    {
+        bot = _this.Bot;
+        if (!bot || bot.Name != "Hikari") { return this.HikariStockPriority(_this, query, charge, ammo, condition); }
+        bot.HikariControllerReady = true;
+        goals = {};
+        for (;;) {
+            _this.Priority = 0.0;
+            boosted = false;
+            HikariGameClearStale(bot);
+            target = bot.HikariGoal;
+            if (target && (!bot.HikariUntil || bot.HikariUntil <= GetTime() || !HikariGameAvailable(bot, target))) {
+                target = null;
+            }
+            if ((!charge || bot.IsWeaponCharged(charge)) && (!ammo || this.HasAmmoForWeapon(bot, ammo))
+                && _this.QueryGoals(goals, query)) {
+                foreach (goal in goals) {
+                    if (!condition || condition(goal, bot, _this)) {
+                        priority = goal.GetGoalPriority(bot);
+                        if (priority > 0 && target == goal.GetName() && !HikariGameAvoiding(bot)) {
+                            priority = 1.5;
+                            boosted = true;
+                            if (bot.HikariAppliedUntil != bot.HikariUntil) {
+                                bot.HikariAppliedUntil = bot.HikariUntil;
+                                print("HIKARI_GAME_PRIORITY", target);
+                            }
+                        }
+                        if (priority > _this.Priority) {
+                            _this.MapGoal = goal;
+                            _this.Priority = priority;
+                        }
+                        if (!target) { break; }
+                    }
+                }
+            }
+            // re-evaluate every 2s, but give up the boost within 0.25s when the native dodge picks an avoid entity
+            for (i = 0; i < 8; i += 1) {
+                sleep(0.25);
+                if (boosted && HikariGameAvoiding(bot)) {
+                    print("HIKARI_GAME_DODGE", target, GetEntClass(bot.AvoidEnt));
+                    break;
+                }
+            }
+        }
+    };
+}
+
+global HikariGameWatch = function()
+{
+    // One light thread: tracks Hikari's deaths per sector for the Decider hint.
+    alive = false;
+    for (;;) {
+        bot = HikariGameBot();
+        if (bot) {
+            ent = bot.GetGameEntity();
+            if (!ent || !EntityIsValid(ent)) { alive = false; sleep(0.5); continue; }
+            HikariGameClearStale(bot);
+            hp = Util.GetEntHealth(ent);
+            living = IsFloatOrInt(hp) && hp > 0 && !GetEntFlags(ent, ENTFLAG.LIMBO);
+            if (alive && !living) {
+                pos = GetEntPosition(ent);
+                if (pos) {
+                    if (!bot.HikariDeaths) { bot.HikariDeaths = {}; }
+                    now = GetTime();
+                    kept = {};
+                    foreach (d in bot.HikariDeaths) {
+                        if (now - d.t <= HikariDangerWindow) { kept[tableCount(kept)] = d; }
+                    }
+                    kept[tableCount(kept)] = { t = now, p = pos };
+                    bot.HikariDeaths = kept;
+                    if (!bot.HikariMapDeaths) { bot.HikariMapDeaths = 0; }
+                    bot.HikariMapDeaths += 1;
+                    print("HIKARI_GAME_DEATH", ToInt(pos.x), ToInt(pos.y), ToInt(pos.z));
+                }
+            }
+            alive = living;
+        }
+        sleep(0.5);
+    }
+};
+
+global HikariGameDanger = function(bot)
+{
+    if (!bot.HikariDeaths) { return null; }
+    now = GetTime();
+    best = null;
+    foreach (a in bot.HikariDeaths) {
+        if (now - a.t > HikariDangerWindow) { continue; }
+        n = 0;
+        foreach (b in bot.HikariDeaths) {
+            if (now - b.t <= HikariDangerWindow && DistanceBetween(a.p, b.p) <= HikariDangerRadius) { n += 1; }
+        }
+        if (n >= 2 && (!best || n > best.n)) { best = { p = a.p, n = n }; }
+    }
+    return best;
+};
+
+global HikariGameSkillLine = function(bot)
+{
+    print("HIKARI_GAME_SKILL", bot.aimskill, bot.ProfileSkill, bot.moveskill, bot.ReactionTime, bot.FieldOfView);
+};
+
+if (!HikariGameWatchStarted) {
+    global HikariGameWatchStarted = true;
+    thread(HikariGameWatch);
+}
+
+Commands["hikari_state"] = {
+    Func = function(_params)
+    {
+        bot = HikariGameBot();
+        request = _params[0];
+        if (!request) { request = "none"; }
+        print("HIKARI_GAME_BEGIN", request);
+        print("HIKARI_GAME_MAP", GetMapName());
+        if (bot) {
+            HikariGameClearStale(bot);
+            HikariGameSyncRoleState(bot);
+            if (HikariMapPhase) { print("HIKARI_GAME_MAPPHASE", HikariMapPhase()); }
+            print("HIKARI_GAME_ACTUAL", bot.GetMapGoalName());
+            needs = HikariGameTeamNeeds(bot);
+            print("HIKARI_GAME_TEAM", needs.engineers, needs.wounded, needs.engineering);
+            print("HIKARI_GAME_PHASE", GetGameState());
+            if (bot.HikariRolePending) { print("HIKARI_GAME_ROLE_PENDING", bot.HikariRolePending); }
+            if (bot.HikariRoleLatched) { print("HIKARI_GAME_ROLE_LATCHED", bot.HikariRoleLatched); }
+            if (bot.HikariControllerReady) { print("HIKARI_GAME_STEERING ready"); }
+            HikariGameSkillLine(bot);
+            if (bot.HasEntityFlag(ENTFLAG.MOUNTED)) { print("HIKARI_GAME_MOUNTED 1"); }
+            danger = HikariGameDanger(bot);
+            if (danger) { print("HIKARI_GAME_DANGER", ToInt(danger.p.x), ToInt(danger.p.y), danger.n); }
+            if (bot.HikariGoal && bot.HikariUntil > GetTime()) {
+                print("HIKARI_GAME_SELECTED", bot.HikariGoal);
+            }
+            objs = HikariGameCurrentObjectives();
+            if (objs) {
+                foreach (name and label in objs) {
+                    if (HikariGameAvailable(bot, name)) {
+                        print("HIKARI_GAME_OPTION", name, label);
+                    }
+                }
+            }
+            actions = HikariClassActions[GetMapName()];
+            if (actions) {
+                foreach (aname and alabel in actions) {
+                    if ((!objs || !objs[aname]) && HikariGameAvailable(bot, aname)) {
+                        print("HIKARI_GAME_OPTION", aname, alabel);
+                    }
+                }
+            }
+            if (HikariDetours) {
+                foreach (dname and dcfg in HikariDetours) {
+                    if ((!objs || !objs[dname]) && HikariGameAvailable(bot, dname)) {
+                        print("HIKARI_GAME_OPTION", dname, dcfg.label);
+                    }
+                }
+            }
+            if (!bot.HikariRolePending && !bot.HikariRoleLatched
+                && (!bot.HikariRoleCooldown || bot.HikariRoleCooldown <= GetTime())) {
+                for (r = 0; r < tableCount(HikariGameRoles); r += 1) {
+                    role = HikariGameRoles[r];
+                    if (HikariGameRoleAvailable(bot, role.id, needs)) {
+                        print("HIKARI_GAME_OPTION", role.id, role.label);
+                    }
+                }
+            }
+        }
+        print("HIKARI_GAME_END", request);
+    },
+    Help = { "Read the current game objectives available to Hikari." },
+};
+
+Commands["hikari_skill"] = {
+    Func = function(params)
+    {
+        // bot hikari_skill [aim 0-6] [move 0-3]: moveskill applies now; aim applies at Hikari's next profile
+        // load (spawn / round), because the native Difficulty goal locks a profile skill once per round.
+        if (typeId(params[0]) != 0) { HikariSkill.aim = Clamp(ToInt(params[0], HikariSkill.aim), 0, 6); }
+        if (typeId(params[1]) != 0) { HikariSkill.move = Clamp(ToInt(params[1], HikariSkill.move), 0, 3); }
+        bot = HikariGameBot();
+        print("HIKARI_SKILL_SET", HikariSkill.aim, HikariSkill.move);
+        if (bot) {
+            bot.ProfileSkill = HikariSkill.aim;
+            bot.moveskill = HikariSkill.move;
+            HikariGameSkillLine(bot);
+        }
+    },
+    Help = { "Hikari-only aim (0-6) and combat movement (0-3) skill." },
+};
+
+Commands["hikari_choose"] = {
+    Func = function(params)
+    {
+        bot = HikariGameBot();
+        name = params[0];
+        nonce = params[1];
+        if (!name) { return; }
+        if (!nonce) { nonce = "none"; }
+        if (!bot) {
+            print("HIKARI_GAME_REFUSED", nonce, name, "no_bot");
+            return;
+        }
+        HikariGameClearStale(bot);
+        HikariGameSyncRoleState(bot);
+        map = GetMapName();
+        if (name == "stock") {
+            bot.HikariGoal = null;
+            bot.HikariUntil = 0.0;
+            print("HIKARI_GAME_ACCEPTED", nonce, name);
+            return;
+        }
+        if (typeId(params[2]) != 0 && params[2] != map) {
+            print("HIKARI_GAME_REFUSED", nonce, name, "map_mismatch");
+            return;
+        }
+        if (name.Find("ROLE_") == 0 && typeId(HikariGameRoleClass(name)) != 0) {
+            if (bot.HikariRolePending || bot.HikariRoleLatched) {
+                print("HIKARI_GAME_REFUSED", nonce, name, "role_pending");
+                return;
+            }
+            if (bot.HikariRoleCooldown && bot.HikariRoleCooldown > GetTime()) {
+                print("HIKARI_GAME_REFUSED", nonce, name, "role_cooldown");
+                return;
+            }
+            if (!HikariGameRoleAvailable(bot, name, HikariGameTeamNeeds(bot))) {
+                print("HIKARI_GAME_REFUSED", nonce, name, "role_unavailable");
+                return;
+            }
+            expires = GetTime() + 60.0;
+            bot.HikariRolePending = name;
+            bot.HikariRoleExpires = expires;
+            bot.HikariRoleMap = map;
+            thread(HikariGameSwitchRole, bot, name, expires);
+            print("HIKARI_GAME_ACCEPTED", nonce, name);
+            return;
+        }
+        ent = bot.GetGameEntity();
+        if (!ent || !EntityIsValid(ent) || GetEntFlags(ent, ENTFLAG.DEAD, ENTFLAG.LIMBO)) {
+            print("HIKARI_GAME_REFUSED", nonce, name, "dead_or_limbo");
+            return;
+        }
+        hp = Util.GetEntHealth(ent);
+        if (!IsFloatOrInt(hp) || hp <= 0) {
+            print("HIKARI_GAME_REFUSED", nonce, name, "dead_or_limbo");
+            return;
+        }
+        if (!HikariGameAvailable(bot, name)) {
+            reason = "goal_unavailable";
+            if (HikariDetours && HikariDetours[name] && HikariDetourReason) {
+                reason = "detour_" + HikariDetourReason(bot, name);
+            }
+            print("HIKARI_GAME_REFUSED", nonce, name, reason);
+            return;
+        }
+        bot.HikariGoal = name;
+        bot.HikariGoalMap = map;
+        bot.HikariUntil = GetTime() + 25;
+        print("HIKARI_GAME_ACCEPTED", nonce, name);
+    },
+    Help = { "Temporarily prefer an available objective on Hikari's bot." },
+};
+
+// Registered here (loaded after global commands.gm) so stock commands.gm stays unmodified.
+Commands["hikari_add"] = {
+    Func = function(_params)
+    {
+        HikariRegisterProfile();
+        AddBot(TEAM.ALLIES, CLASS.ENGINEER, "Hikari");
+    },
+    Help = { "Add Hikari as an Allied engineer with her named profile" },
+};
+
+print("HIKARI_GAME_PLUGIN_READY");

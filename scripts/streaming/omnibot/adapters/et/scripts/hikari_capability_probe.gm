@@ -1,0 +1,1 @@
+foreach (bot in BotTable) { if (bot.Name == "Hikari") { print("HIKARI_PROBE", bot.GetMapGoalName(), bot.GetHighLevelGoalName(), bot.GetTeam(), bot.GetClass()); } }

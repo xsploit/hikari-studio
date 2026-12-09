@@ -1,0 +1,298 @@
+"""Offline tests for scripts/streaming/stream_scheduler.py: mock OBS, no sockets, no processes.
+
+    python -m pytest tests/test_stream_scheduler.py
+"""
+from datetime import timedelta
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import xml.etree.ElementTree as ET
+
+STREAMING = Path(__file__).resolve().parent.parent / "scripts" / "streaming"
+sys.path.insert(0, str(STREAMING))
+
+import stream_scheduler  # noqa: E402
+from stream_scheduler import (  # noqa: E402
+    ObsError, SchedulerError, build_task_xml, expand, main, ready, reconcile, utc_now, validate,
+)
+
+
+class MockObs:
+    def __init__(self):
+        self.active = False
+        self.reconnecting = False
+        self.duration = 0
+        self.delay = False
+        self.calls = []
+        self.scene = "Gold Rush Live"
+        self.sources = ["ET Legacy - Game"]
+        self.service = {"service": "Twitch", "key": "fake"}
+
+    def call(self, request, **data):
+        self.calls.append(request)
+        if request in {"GetStreamStatus", "GetRecordStatus"}:
+            return dict(outputActive=self.active, outputReconnecting=self.reconnecting,
+                        outputDuration=self.duration)
+        if request in {"StartStream", "StartRecord"}:
+            self.active = not self.delay
+            return {}
+        if request in {"StopStream", "StopRecord"}:
+            self.active = self.reconnecting = False
+            return {}
+        if request == "GetProfileList":
+            return {"currentProfileName": "Untitled"}
+        if request == "GetSceneCollectionList":
+            return {"currentSceneCollectionName": "Hikari Gold Rush"}
+        if request == "GetCurrentProgramScene":
+            return {"sceneName": self.scene}
+        if request == "GetSceneList":
+            return {"scenes": [{"sceneName": "Gold Rush Live"}, {"sceneName": "Hikari Reconnecting"}]}
+        if request == "SetCurrentProgramScene":
+            self.scene = data["sceneName"]
+            return {}
+        if request == "GetSceneItemList":
+            return {"sceneItems": [
+                dict(sourceName=source, sceneItemEnabled=True) for source in self.sources
+            ]}
+        if request == "GetStreamServiceSettings":
+            return {"streamServiceSettings": self.service}
+        raise AssertionError(request)
+
+
+class ScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.now = utc_now()
+        self.end = self.now + timedelta(minutes=6)
+        self.config = dict(profile="Untitled", collection="Hikari Gold Rush", scene="Gold Rush Live",
+                           required_sources=["ET Legacy - Game"], ready_file="game-ready.json",
+                           expected_service="Twitch")
+        self.obs = MockObs()
+        self.state = {}
+
+    def tick(self, offset=0, game_ready=True, mode="stream"):
+        now = self.now + timedelta(seconds=offset)
+        with patch("stream_scheduler.utc_now", return_value=now):
+            return reconcile(self.obs, self.config, self.state, lambda: None, mode=mode, now=now,
+                             start=self.now, end=self.end, game_ready=game_ready)
+
+    def test_starts_and_stops_only_inside_window(self):
+        self.assertEqual(self.tick(-1), "waiting")
+        self.assertEqual(self.tick(), "starting")
+        self.obs.duration = 2000
+        self.assertEqual(self.tick(2), "owned")
+        self.obs.duration = 360000
+        self.assertEqual(self.tick(360), "stopping")
+        self.assertEqual(self.tick(362), "ended")
+        self.assertEqual(self.obs.calls.count("StartStream"), 1)
+        self.assertEqual(self.obs.calls.count("StopStream"), 1)
+
+    def test_does_not_adopt_or_stop_manual_stream(self):
+        self.obs.active = True
+        self.assertEqual(self.tick(), "manual")
+        self.assertEqual(self.tick(360), "unowned_at_end")
+        self.assertNotIn("StopStream", self.obs.calls)
+        self.assertNotIn("StartStream", self.obs.calls)
+
+    def test_does_not_stop_replacement_manual_stream(self):
+        self.assertEqual(self.tick(), "starting")
+        self.obs.duration = 2000
+        self.assertEqual(self.tick(2), "owned")
+        self.obs.duration = 10000
+        self.assertEqual(self.tick(360), "unowned_at_end")
+        self.assertNotIn("StopStream", self.obs.calls)
+
+    def test_waits_for_game_and_skips_missed_start(self):
+        self.assertEqual(self.tick(game_ready=False), "game_wait")
+        self.assertEqual(self.tick(121), "missed")
+        self.assertNotIn("StartStream", self.obs.calls)
+
+    def test_retries_without_restarting_obs_native_reconnect(self):
+        self.assertEqual(self.tick(), "starting")
+        self.obs.duration = 2000
+        self.assertEqual(self.tick(2), "owned")
+        self.obs.reconnecting, self.obs.active = True, False
+        self.obs.duration = 130000
+        self.assertEqual(self.tick(130), "owned")
+        self.obs.reconnecting = False
+        self.assertEqual(self.tick(132, game_ready=False), "game_wait")
+        self.assertEqual(self.tick(136), "starting")
+        self.assertEqual(self.obs.calls.count("StartStream"), 2)
+
+    def test_waits_for_delayed_start_ack_without_duplicate(self):
+        self.obs.delay = True
+        self.assertEqual(self.tick(), "starting")
+        self.assertEqual(self.tick(2), "starting")
+        self.obs.active, self.obs.duration = True, 2000
+        self.assertEqual(self.tick(7), "owned")
+        self.assertEqual(self.obs.calls.count("StartStream"), 1)
+
+    def test_stops_owned_output_after_frame_duration_drifts(self):
+        self.end = self.now + timedelta(seconds=34)
+        self.assertEqual(self.tick(), "starting")
+        self.obs.duration = 2000
+        for offset in (2, 12, 22, 32):
+            self.assertEqual(self.tick(offset), "owned")
+        self.assertEqual(self.tick(34), "stopping")
+        self.assertEqual(self.tick(36), "ended")
+
+    def test_stops_output_that_activates_after_deadline(self):
+        self.end = self.now + timedelta(seconds=10)
+        self.obs.delay = True
+        self.assertEqual(self.tick(), "starting")
+        self.assertEqual(self.tick(10), "ending_pending_start")
+        self.obs.active = True
+        self.assertEqual(self.tick(12), "stopping")
+        self.assertEqual(self.tick(14), "ended")
+
+    def test_does_not_start_without_required_scene_source(self):
+        self.obs.sources = []
+        with self.assertRaisesRegex(ObsError, "Missing enabled OBS sources"):
+            self.tick()
+        self.assertNotIn("StartStream", self.obs.calls)
+
+    def test_switches_only_owned_output_to_fallback_and_back(self):
+        self.config["fallback_scene"] = "Hikari Reconnecting"
+        self.assertEqual(self.tick(), "starting")
+        self.obs.duration = 2000
+        self.assertEqual(self.tick(2, game_ready=False), "owned")
+        self.assertEqual(self.obs.scene, "Gold Rush Live")
+        self.obs.duration = 6000
+        self.assertEqual(self.tick(6, game_ready=False), "owned")
+        self.assertEqual(self.obs.scene, "Hikari Reconnecting")
+        self.obs.duration = 8000
+        self.assertEqual(self.tick(8), "owned")
+        self.assertEqual(self.obs.scene, "Gold Rush Live")
+
+    def test_does_not_change_manual_program_scene_when_game_is_down(self):
+        self.config["fallback_scene"] = "Hikari Reconnecting"
+        self.obs.active = True
+        self.assertEqual(self.tick(game_ready=False), "manual")
+        self.assertEqual(self.tick(10, game_ready=False), "manual")
+        self.assertNotIn("SetCurrentProgramScene", self.obs.calls)
+
+    def test_prepares_program_scene_and_starts_local_record_only(self):
+        self.obs.scene, self.obs.service = "Test", {}
+        self.assertEqual(self.tick(mode="record"), "starting")
+        self.assertIn("SetCurrentProgramScene", self.obs.calls)
+        self.assertIn("StartRecord", self.obs.calls)
+        self.assertNotIn("StartStream", self.obs.calls)
+
+    def test_live_start_checks_service_before_request(self):
+        self.obs.service = {}
+        with self.assertRaisesRegex(ObsError, "needs a stream key"):
+            self.tick()
+        self.assertNotIn("StartStream", self.obs.calls)
+
+    def test_live_start_rejects_a_different_twitch_broadcaster(self):
+        self.config["expected_twitch_broadcaster_id"] = "123"
+        self.obs.service["key"] = "live_456_fake"
+        with self.assertRaisesRegex(ObsError, "different Twitch broadcaster"):
+            self.tick()
+        self.assertNotIn("StartStream", self.obs.calls)
+        self.obs.service["key"] = "live_123_fake"
+        self.assertEqual(self.tick(), "starting")
+
+    def test_ready_marker_must_be_fresh_and_true(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            marker = root / self.config["ready_file"]
+            self.assertFalse(ready(self.config, root, self.now))
+            marker.write_text(json.dumps({"ready": True}))
+            stamp = self.now.timestamp() - 1
+            os.utime(marker, (stamp, stamp))
+            self.assertTrue(ready(self.config, root, self.now))
+            self.assertFalse(ready(self.config, root, self.now + timedelta(seconds=16)))
+
+    def test_accepts_only_explicit_offset_and_task_runs_in_interactive_session(self):
+        self.config["start"] = "2026-12-09T09:00:00"
+        with self.assertRaisesRegex(SchedulerError, "explicit time offset"):
+            validate(self.config, timed=True)
+        self.config["start"] = "2026-12-09T09:00:00-05:00"
+        validate(self.config, timed=True)
+        root = ET.fromstring(build_task_xml(Path("test.json"), self.config, "test-user"))
+        ns = {"ts": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+        self.assertEqual(root.findtext(".//ts:LogonType", namespaces=ns), "InteractiveToken")
+        self.assertEqual(root.findtext(".//ts:MultipleInstancesPolicy", namespaces=ns), "IgnoreNew")
+        self.assertTrue(root.findtext(".//ts:Arguments", namespaces=ns).endswith("run --record"))
+        live = ET.fromstring(build_task_xml(Path("test.json"), self.config, "test-user", "stream"))
+        self.assertTrue(live.findtext(".//ts:Arguments", namespaces=ns).endswith("run --live"))
+
+    def test_live_requires_named_service_and_twitch_channel(self):
+        del self.config["expected_service"]
+        validate(self.config, timed=False)
+        with self.assertRaisesRegex(SchedulerError, "expected_service"):
+            validate(self.config, timed=False, live=True)
+        self.config["expected_service"] = "Twitch"
+        with self.assertRaisesRegex(SchedulerError, "expected_twitch_broadcaster_id"):
+            validate(self.config, timed=False, live=True)
+        self.config["expected_twitch_broadcaster_id"] = "REPLACE_WITH_NUMERIC_CHANNEL_ID"
+        with self.assertRaisesRegex(SchedulerError, "expected_twitch_broadcaster_id"):
+            validate(self.config, timed=False, live=True)
+        self.config["expected_twitch_broadcaster_id"] = "123"
+        validate(self.config, timed=False, live=True)
+
+    def test_live_start_refuses_without_configured_service(self):
+        del self.config["expected_service"]
+        with self.assertRaisesRegex(ObsError, "expected_service"):
+            self.tick()
+        self.assertNotIn("StartStream", self.obs.calls)
+
+    def test_avatar_url_must_be_loopback_obs_page_on_any_port(self):
+        for url in ("http://127.0.0.1:8800/obs", "http://localhost:9900/obs"):
+            validate({**self.config, "avatar_url": url}, timed=False)
+        for url in ("http://192.168.1.5:8800/obs", "http://127.0.0.1/obs", "https://127.0.0.1:8800/obs",
+                    "http://127.0.0.1:8800/", "http://127.0.0.1:8800/obs?x=1"):
+            with self.assertRaises(SchedulerError, msg=url):
+                validate({**self.config, "avatar_url": url}, timed=False)
+
+    def test_placeholders_expand_to_this_checkout(self):
+        argv = expand(["{python}", "{scripts}/game_watchdog.py", "--port", 1])
+        self.assertEqual(argv[0], sys.executable)
+        self.assertTrue(Path(argv[1]).is_file())
+        self.assertEqual(argv[3], 1)
+        self.assertTrue((Path(expand("{repo}")) / "server.py").is_file())
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+
+    def tearDown(self):
+        for handler in logging.root.handlers[:]:
+            handler.close()
+            logging.root.removeHandler(handler)
+        self.temporary.cleanup()
+
+    def check(self, example, *flags):
+        config = self.root / example.replace(".example", "")
+        shutil.copy(STREAMING / "examples" / example, config)
+        with patch.object(stream_scheduler, "Obs", side_effect=AssertionError("check must stay offline")):
+            return main(["--config", str(config), "check", *flags])
+
+    def test_examples_pass_offline_check_for_recording(self):
+        self.assertEqual(self.check("stream-config.example.json"), 0)
+        self.assertEqual(self.check("rehearsal.example.json"), 0)
+
+    def test_live_example_is_refused_until_channel_id_is_filled_in(self):
+        self.assertEqual(self.check("stream-config.example.json", "--live"), 1)
+        self.assertEqual(self.check("rehearsal.example.json", "--live"), 1)
+
+    def test_run_defaults_to_local_recording(self):
+        config = self.root / "stream-config.json"
+        shutil.copy(STREAMING / "examples" / "stream-config.example.json", config)
+        with patch.object(stream_scheduler, "run") as run:
+            self.assertEqual(main(["--config", str(config), "run"]), 0)
+            self.assertEqual(run.call_args.args[3], "record")
+            self.assertEqual(main(["--config", str(config), "run", "--live"]), 1)
+            run.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
