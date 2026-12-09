@@ -67,10 +67,13 @@ def _grab_pil() -> Any:
     return ImageGrab.grab()     # primary monitor
 
 
-def _grab_mss(monitor_idx: int = 1) -> Any:
+def _grab_mss(monitor_idx: int = 1, *, strict: bool = False) -> Any:
     import mss                  # optional fallback
     from PIL import Image
     with mss.mss() as sct:
+        if strict and not 1 <= monitor_idx < len(sct.monitors):
+            # An explicitly chosen monitor that is gone (unplugged, re-numbered) is never swapped for another one.
+            raise LookupError(f"monitor {monitor_idx} is not connected")
         idx = monitor_idx if 1 <= monitor_idx < len(sct.monitors) else (1 if len(sct.monitors) > 1 else 0)
         shot = sct.grab(sct.monitors[idx])
         return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
@@ -140,7 +143,9 @@ def list_capture_sources() -> list[dict[str, str]]:
 
 
 def _grab_window(hwnd: int) -> Any:
-    """Capture a specific Windows HWND via PrintWindow(PW_RENDERFULLCONTENT=2), falling back to screen-rect crop."""
+    """Capture a specific Windows HWND via PrintWindow(PW_RENDERFULLCONTENT=2): the window's OWN pixels, or None.
+    There is deliberately no screen-rectangle fallback: cropping the live desktop at the window's bounds would
+    capture whatever other window covers it (a password manager, a private chat) instead of the chosen one."""
     if sys.platform != "win32" or hwnd <= 0:
         return None
     from PIL import Image
@@ -193,14 +198,7 @@ def _grab_window(hwnd: int) -> Any:
             if hdc_mem:
                 gdi32.DeleteDC(hdc_mem)
             user32.ReleaseDC(hwnd, hdc_win)
-    # Fallback: capture exact window bounding rectangle from screen
-    try:
-        import mss
-        with mss.mss() as sct:
-            shot = sct.grab({"left": int(rect.left), "top": int(rect.top), "width": int(w), "height": int(h)})
-            return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-    except Exception:
-        return None
+    return None                                 # PrintWindow failed / black frame: fail closed (see docstring)
 
 
 def compute_dhash(img: Any) -> str:
@@ -241,7 +239,10 @@ def dhash_distance(h1: str, h2: str) -> int:
 def capture_screen_jpeg(*, max_dim: int = 1024, quality: int = 76, source: str = "desktop") -> dict[str, Any]:
     """Capture the selected source ("desktop", "monitor:<idx>", or "window:<hwnd>") -> downscale -> JPEG data URL.
     {"ok": True, "width", "height", "mime": "image/jpeg", "dataUrl", "bytes", "frameHash", "source", "sourceFallback"}
-    or {"ok": False, "error"}; never raises."""
+    or {"ok": False, "error"}; never raises.
+    Fails closed: an explicit "window:" / "monitor:" source that cannot be captured (closed, minimized, unplugged,
+    malformed id) is an error. It never falls back to the whole primary monitor (`sourceFallback` is always False;
+    the key stays for older callers). Only "desktop" tries PIL.ImageGrab then mss."""
     try:
         max_dim = max(64, min(4096, int(max_dim)))
         quality = max(30, min(95, int(quality)))
@@ -252,31 +253,40 @@ def capture_screen_jpeg(*, max_dim: int = 1024, quality: int = 76, source: str =
     fallback = False
 
     grabbers: list[tuple[str, Any]] = []
+    explicit = src.startswith(("window:", "monitor:"))
+    if not explicit and src != "desktop":
+        # Only the exact value "desktop" means the desktop. Anything else that is not a window / monitor id - a
+        # typo, "browser" (the page captures that itself), a made-up source - captures NOTHING.
+        return {"ok": False, "source": src[:64], "error": "unknown capture source"}
     if src.startswith("window:"):
         try:
             hwnd = int(src.split(":", 1)[1])
             grabbers.append((f"window:{hwnd}", lambda h=hwnd: _grab_window(h)))
         except ValueError:
-            pass
+            errors.append("window: invalid id")
     elif src.startswith("monitor:"):
         try:
             midx = int(src.split(":", 1)[1])
-            grabbers.append((f"mss:monitor:{midx}", lambda m=midx: _grab_mss(m)))
+            grabbers.append((f"mss:monitor:{midx}", lambda m=midx: _grab_mss(m, strict=True)))
         except ValueError:
-            pass
-    grabbers.extend([("PIL.ImageGrab", _grab_pil), ("mss", lambda: _grab_mss(1))])
+            errors.append("monitor: invalid id")
+    if not explicit:
+        grabbers.extend([("PIL.ImageGrab", _grab_pil), ("mss", lambda: _grab_mss(1))])
 
-    for idx_g, (label, grab) in enumerate(grabbers):
+    for label, grab in grabbers:
         try:
             img = grab()
             if img is not None and img.size[0] > 0 and img.size[1] > 0:
-                fallback = idx_g > 0 and (src.startswith("window:") or src.startswith("monitor:"))
                 break
             img = None
         except Exception as exc:          # ImportError, OSError (no display), ...
             errors.append(f"{label}: {exc.__class__.__name__}")
             img = None
     if img is None:
+        if explicit:
+            return {"ok": False, "source": src,
+                    "error": "the selected capture source is unavailable (" + ("; ".join(errors) or "no image")
+                             + "); pick a source again"}
         return {"ok": False, "error": "screen capture unavailable (" + ("; ".join(errors) or "no image") + ")"}
     try:
         from PIL import Image

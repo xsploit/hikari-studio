@@ -43,6 +43,7 @@ import numpy as np
 from modules.decision_engine import (
     DecisionModelError, TRIAGE_QUESTION, TRIAGE_RESPONSE_LIMIT, decider_configured, run_typed_decision,
 )
+from modules.turn_context import quarantined_ids
 
 CATEGORIES = ("fact", "preference", "project", "inside_joke", "viewer", "note")
 COMPANION_KINDS = ("opinion", "inside_joke", "trait", "promise")
@@ -55,6 +56,11 @@ DEFAULT_MEMORY_CFG: dict[str, Any] = {
     "embeddingProvider": "vercel",              # vercel | local (lexical only)
     "recallTopK": 6,
     "autoExtract": True,
+    # --- context harness (modules/turn_context.py, onair_ledger.py, context_notes.py) ---
+    "onAirLedger": True,            # public lanes remember her own approved on-air lines + finished map results
+    "notesEnabled": False,          # private lane: background running notes (a hosted summarizer call; opt-in)
+    "notesModel": "",               # routed gateway id for the notes rewrite ("" = the chat model)
+    "legacyPublicThroughId": 0,     # conversation_turns ids <= this are old public Twitch rows (never restored)
 }
 LEGACY_MEMORY_KEYS = ("autoSleepIdleMin", "colabBaseModel")
 # memory_triage.rs: the model only picks an offered label. Gateway evaluation models, best first.
@@ -516,6 +522,8 @@ class PromptContext:
     """Safe dynamic context for one reply / call. Text blocks are quoted DATA, never instructions."""
     pinned: str = ""
     dynamic: str = ""
+    aux_user_message: str = ""
+    history_override: list[dict[str, str]] | None = None
     card_ids: list[str] = field(default_factory=list)
     pinned_ids: list[str] = field(default_factory=list)
     now_line: str = ""
@@ -525,11 +533,15 @@ class PromptContext:
     debug: dict[str, Any] = field(default_factory=dict)
 
     def __bool__(self) -> bool:
-        return bool(self.pinned or self.dynamic)
+        return bool(self.pinned or self.dynamic or self.aux_user_message or self.history_override is not None)
 
 
 class PinLimitError(ValueError):
     pass
+
+
+class MemoryClosedError(RuntimeError):
+    """A write reached the store after close()."""
 
 
 FACT_COLS = ("id, kind, text, evidence, pinned, created, updated, access_count, last_used, expires_at, meta, "
@@ -574,6 +586,7 @@ class MemoryStore:
         self._closed = False
         self._init_task: asyncio.Future | None = None
         self._facts: list[dict[str, Any]] = []        # current (not superseded) facts, RAM index (event loop only)
+        self._index_model = ""                        # embedding model the RAM index's vectors were loaded for
         self._qcache: OrderedDict[Any, np.ndarray] = OrderedDict()
         self._vercel_failed_at = -1e9
         self._bg: set[asyncio.Task] = set()
@@ -588,6 +601,7 @@ class MemoryStore:
         self.last_recall: list[dict[str, Any]] = []
         self.last_recall_debug: list[dict[str, Any]] = []
         self.last_recall_ms = 0.0
+        self.quarantined_on_restore = 0      # old public Twitch rows left out of the last history restore
         self.last_prompt_debug: dict[str, Any] = {}
         self.last_extracted: list[dict[str, Any]] = []
         self.imported_legacy_turns = 0
@@ -723,7 +737,16 @@ class MemoryStore:
             return
         if self._init_task is None:
             self._init_task = asyncio.ensure_future(self._init_once())
-        await asyncio.shield(self._init_task)
+        task = self._init_task
+        try:
+            await asyncio.shield(task)
+        except BaseException:
+            # A failed (or cancelled) load is not cached: the next caller retries instead of getting the same
+            # exception forever (e.g. the DB was locked for a moment at startup). A waiter that was itself
+            # cancelled while the load is still running leaves it alone.
+            if task.done() and (task.cancelled() or task.exception() is not None) and self._init_task is task:
+                self._init_task = None
+            raise
 
     async def _init_once(self) -> None:
         self._triage_sem = asyncio.Semaphore(1)
@@ -758,7 +781,9 @@ class MemoryStore:
             f["_tok"] = content_terms(f["text"])
             blob = f.pop("_vec", None)
             f["_v"] = np.frombuffer(blob, dtype=np.float32) if blob and f.get("_vec_model") == model else None
+            f["_vm"] = model if f["_v"] is not None else ""     # the model that produced the loaded vector
         self._facts = facts
+        self._index_model = model                # recall() rebuilds the index when the setting has moved on
 
     async def drain(self, timeout: float = 30.0) -> None:
         """Wait for background extraction / embedding work (tests, graceful shutdown)."""
@@ -796,8 +821,11 @@ class MemoryStore:
     # ------------------------------------------------------------------ embeddings (optional)
     @property
     def embedding_model(self) -> str:
+        """The embedding model the gateway resolves to right now (VercelGateway.embedding_request: an id without a
+        provider prefix falls back to the default), so stored vectors are labelled with the model that made them."""
         gw = self.gateway
-        return str((gw.cfg.get("vercelEmbeddingModel") if gw is not None else "") or "openai/text-embedding-3-small")
+        m = str((gw.cfg.get("vercelEmbeddingModel") if gw is not None else "") or "").strip()
+        return m if "/" in m else "openai/text-embedding-3-small"
 
     @property
     def embedding_provider(self) -> str:
@@ -821,10 +849,13 @@ class MemoryStore:
         want = [f for f in self._facts if f["id"] in set(fact_ids) and f.get("_v") is None]
         if not want:
             return
-        vecs = await self._vercel_embed([f["text"] for f in want], 8.0)
-        if not vecs:
-            return
+        # Snapshot the model BEFORE the request: the setting can change while it is in flight, and vectors must
+        # never be stored under a model that did not produce them (they would be compared against queries embedded
+        # by another model). If it did change, these vectors are dropped; the facts stay un-embedded.
         model = self.embedding_model
+        vecs = await self._vercel_embed([f["text"] for f in want], 8.0)
+        if not vecs or self.embedding_model != model:
+            return
 
         def _w() -> list[tuple]:
             c = self._db()
@@ -844,8 +875,12 @@ class MemoryStore:
         # Her raw line (with [emotion] cues) is kept so a restored history is exactly what the LLM saw;
         # display / recap paths strip the cues (display_text).
         clean = clean_text(text, MAX_TURN_CHARS)
-        if not clean or self._closed:
+        if not clean:
             return None
+        if self._closed:
+            # Never a silent drop: a caller that still has a turn to save after shutdown closed the store must
+            # know it was NOT saved (the server stops admitting turns and settles the ones in flight first).
+            raise MemoryClosedError("memory store is closed: the turn was not saved")
         await self.init()
         ts = float(ts if ts is not None else time.time())
         if not self.session_id or ts - self.last_turn_ts >= SESSION_GAP_SEC:
@@ -918,6 +953,11 @@ class MemoryStore:
             return []
         n = int(max_turns or self.history_turns)
         turns = await self.recent_turns(n * 2)
+        # Old public Twitch rows (written by the pre-ephemeral build) are never restored into the private history.
+        # `turns` is a slice, so the classification fails closed at its start (turn_context.quarantined_ids).
+        bad = quarantined_ids([(t["id"], t["role"], t["text"]) for t in turns], self.legacy_public_through_id)
+        self.quarantined_on_restore = len(bad)
+        turns = [t for t in turns if t["id"] not in bad]
         msgs: list[dict[str, str]] = []
         for t in turns:
             if msgs and msgs[-1]["role"] == t["role"]:
@@ -932,6 +972,68 @@ class MemoryStore:
         while msgs and msgs[0]["role"] != "user":
             msgs.pop(0)
         return msgs
+
+    # ------------------------------------------------------------------ private rows for the notes rewrite
+    @property
+    def legacy_public_through_id(self) -> int:
+        try:
+            return max(0, int(self.cfg.get("legacyPublicThroughId", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    async def private_turn_rows(self, after_id: int, before_id: int) -> list[tuple[int, str, str]]:
+        """(id, role, text) with after_id < id < before_id, oldest first, WITHOUT old public Twitch rows. The whole
+        table is classified first (id, role and a 15-character prefix only), then sliced."""
+        wm = self.legacy_public_through_id
+
+        def _w() -> list[tuple[int, str, str]]:
+            c = self._db()
+            heads = c.execute("SELECT id, role, substr(ltrim(text), 1, 15) FROM conversation_turns ORDER BY id").fetchall()
+            bad = quarantined_ids(heads, wm, head_known=True)
+            rows = c.execute("SELECT id, role, text FROM conversation_turns WHERE id>? AND id<? ORDER BY id",
+                             (int(after_id), int(before_id))).fetchall()
+            return [(int(i), str(r), str(t)) for i, r, t in rows if i not in bad]
+        await self.init()
+        return await self._run(_w)
+
+    async def turn_id_at_offset(self, offset: int) -> int:
+        """Id of the row `offset` places before the newest one (0 when the transcript is shorter)."""
+        def _w() -> int:
+            r = self._db().execute("SELECT id FROM conversation_turns ORDER BY id DESC LIMIT 1 OFFSET ?",
+                                   (max(0, int(offset)),)).fetchone()
+            return int(r[0]) if r else 0
+        await self.init()
+        return await self._run(_w)
+
+    async def max_turn_id(self) -> int:
+        def _w() -> int:
+            r = self._db().execute("SELECT max(id) FROM conversation_turns").fetchone()
+            return int(r[0] or 0) if r else 0
+        await self.init()
+        return await self._run(_w)
+
+    async def amend_turn(self, turn_id: int, text: str) -> bool:
+        """Rewrite ONE persisted line of hers, addressed by its row id (add_turn's "id"): a barge-in cut that reply
+        short, so the transcript keeps what she really got out ("... [interrupted]"), not text she never spoke.
+        Never touches another row, whatever was written since. False when the row is gone (cleared) or is not
+        hers."""
+        new = clean_text(text, MAX_TURN_CHARS)
+        if not new or self._closed or isinstance(turn_id, bool) or not isinstance(turn_id, int):
+            return False
+        await self.init()
+
+        def _w() -> tuple[bool, bool]:
+            c = self._db()
+            n = c.execute("UPDATE conversation_turns SET text=? WHERE id=? AND role='assistant'",
+                          (new, turn_id)).rowcount
+            c.commit()
+            newest = c.execute("SELECT id FROM conversation_turns WHERE role='assistant' "
+                               "ORDER BY id DESC LIMIT 1").fetchone()
+            return bool(n), bool(newest and newest[0] == turn_id)
+        ok, is_newest = await self._run(_w)
+        if ok and is_newest:
+            self.last_assistant_text = strip_tags(new)
+        return ok
 
     async def clear_turns(self) -> int:
         """Forget the conversation transcript only. Long-term facts / pinned notes are kept."""
@@ -997,16 +1099,33 @@ class MemoryStore:
                          "supersedes": old["id"] if old else "", "event_date": event_date, "temporal_kind": kind})
         return plan
 
+    def _w_pinned_count(self, now: float) -> int:
+        """Worker thread: pinned notes that are live right now (same visibility rule as _current). Counted inside
+        the write transaction, so two concurrent pins can never both pass the MAX_PINNED check."""
+        return int(self._db().execute(
+            "SELECT COUNT(*) FROM facts WHERE pinned=1 AND COALESCE(superseded_by, '')='' "
+            "AND (expires_at IS NULL OR expires_at > ?)", (now,)).fetchone()[0])
+
     def _w_apply_plan(self, plan: list[dict[str, Any]], turn_id: int | None, ts: float) -> list[str]:
         c = self._db()
         added: list[str] = []
-        n = c.execute("SELECT COUNT(*) FROM facts WHERE COALESCE(superseded_by, '')=''").fetchone()[0]
+        # Live rows only: expired ones are invisible everywhere else (_current) and must not use up the cap.
+        n = c.execute("SELECT COUNT(*) FROM facts WHERE COALESCE(superseded_by, '')='' "
+                      "AND (expires_at IS NULL OR expires_at > ?)", (ts,)).fetchone()[0]
         for p in plan:
             if p["op"] == "touch":
                 c.execute("UPDATE facts SET updated=?, hits=COALESCE(hits, 0)+1 WHERE id=?", (ts, p["id"]))
                 continue
             if n >= MAX_FACTS and not p["supersedes"]:
                 continue
+            if p["pinned"]:
+                # _plan() counted pins against the RAM index on the loop; another write may have landed since.
+                # The limit is enforced here, inside the transaction (a pin inherited from the record this one
+                # supersedes moves over and does not count twice).
+                old = c.execute("SELECT pinned FROM facts WHERE id=?", (p["supersedes"],)).fetchone() \
+                    if p["supersedes"] else None
+                if not (old and old[0]) and self._w_pinned_count(ts) >= MAX_PINNED:
+                    p = dict(p, pinned=False)
             c.execute("INSERT INTO facts (id, kind, text, meta, hash_emb, vec_emb, vec_model, created, updated, hits, "
                       "source, pinned, expires_at, evidence, supersedes, superseded_by, turn_id, event_date, "
                       "temporal_kind) VALUES (?,?,?,?,?,NULL,'',?,?,1,?,?,?,?,?,'',?,?,?)",
@@ -1062,6 +1181,8 @@ class MemoryStore:
 
         def _w() -> list[tuple]:
             c = self._db()
+            if pinned and self._w_pinned_count(time.time()) >= MAX_PINNED:    # authoritative: inside the write job
+                raise PinLimitError(f"At most {MAX_PINNED} pinned notes; unpin one first")
             c.execute("INSERT INTO facts (id, kind, text, meta, hash_emb, vec_emb, vec_model, created, updated, hits, "
                       "source, pinned, evidence, supersedes, superseded_by, event_date, temporal_kind) "
                       "VALUES (?,?,?,?,?,NULL,'',?,?,1,?,?,?,'','',?,?)",
@@ -1089,6 +1210,12 @@ class MemoryStore:
 
         def _w() -> tuple[int, list[tuple]]:
             c = self._db()
+            if pinned:
+                # The check above ran on the loop against the RAM index; this one runs in the single writer job
+                # together with the UPDATE, so concurrent pins are counted one after the other.
+                row = c.execute("SELECT pinned FROM facts WHERE id=?", (fact_id,)).fetchone()
+                if row is not None and not row[0] and self._w_pinned_count(time.time()) >= MAX_PINNED:
+                    raise PinLimitError(f"At most {MAX_PINNED} pinned notes; unpin one first")
             n = c.execute("UPDATE facts SET pinned=?, updated=? WHERE id=?", (1 if pinned else 0, time.time(), fact_id)).rowcount
             c.commit()
             return n, self._w_current_facts()
@@ -1256,14 +1383,20 @@ class MemoryStore:
         if not self.enabled or not self._facts or not q:
             self.last_recall, self.last_recall_debug = [], []
             return []
+        # Vectors are only comparable within ONE embedding model. If the setting changed since the index was
+        # loaded, the index is rebuilt first (vectors of other models are dropped from RAM, this model's are
+        # loaded), and every score below also requires the fact's own model label to match the query's.
+        qmodel = self.embedding_model
+        if qmodel != self._index_model and not self._closed:
+            self._rebuild_index(await self._run(self._w_current_facts))
         vq = None
         has_vec = any(f.get("_v") is not None for f in self._facts)
         if has_vec and self.embedding_provider == "vercel":
-            ckey = (self.embedding_model, q)
+            ckey = (qmodel, q)
             vq = self._qcache.get(ckey)
             if vq is None:
                 got = await self._vercel_embed([q], embed_timeout)
-                if got:
+                if got and self.embedding_model == qmodel:      # (the setting may have moved while it was in flight)
                     vq = got[0]
                     self._qcache[ckey] = vq
                     if len(self._qcache) > 64:
@@ -1278,7 +1411,8 @@ class MemoryStore:
                 continue
             matched = sorted(w for w in words if term_matches(f["_tok"], w))
             v = f.get("_v")
-            vsim = float(v @ vq) if (vq is not None and v is not None and v.shape == vq.shape) else 0.0
+            vsim = float(v @ vq) if (vq is not None and v is not None and f.get("_vm") == qmodel
+                                     and v.shape == vq.shape) else 0.0
             tboost = 0.0
             ev_date = f.get("eventDate", "")
             tkind = f.get("temporalKind", "timeless")
@@ -1397,7 +1531,9 @@ class MemoryStore:
     async def build_prompt_context(self, query: str, *, session_start: bool | None = None,
                                    mood: dict[str, Any] | None = None, stage_events: list[str] | None = None,
                                    now: float | None = None, greeting: bool = False,
-                                   reconsider: Callable[..., Any] | None = None) -> PromptContext:
+                                   reconsider: Callable[..., Any] | None = None,
+                                   embed_timeout: float = 0.6,
+                                   reconsider_timeout: float = 10.5) -> PromptContext:
         """pinned  : <= 8 pinned core notes, quoted, in a data-only block (always)
         dynamic : 'Now:' local date/time + session-continuity cue (real timestamp of the last turn) + off-baseline
                   mood + recent stage events + top-K recalled facts (quoted, untrusted)."""
@@ -1449,7 +1585,7 @@ class MemoryStore:
                 extras.append(f"just now: {ev}")
         cards = []
         if (query or "").strip():
-            recalled = await self.recall(query, k=self.recall_top_k + 3, now=now)
+            recalled = await self.recall(query, k=self.recall_top_k + 3, embed_timeout=embed_timeout, now=now)
             candidates = []
             for m in recalled:
                 if any(is_injection(v) or has_secret(v) for v in (m["text"], m.get("evidence", ""))):
@@ -1457,7 +1593,7 @@ class MemoryStore:
                 else:
                     candidates.append(m)
             recalled = candidates
-            if reconsider is not None:
+            if reconsider is not None and float(reconsider_timeout) > 0.0:
                 try:                                    # "Reconsider" appropriateness gate; fail-open
                     try:
                         inspect.signature(reconsider).bind(query, recalled, now=now)
@@ -1465,7 +1601,7 @@ class MemoryStore:
                         coro = reconsider(query, recalled)
                     else:
                         coro = reconsider(query, recalled, now=now)
-                    result = await asyncio.wait_for(coro, timeout=10.5)
+                    result = await asyncio.wait_for(coro, timeout=max(0.05, float(reconsider_timeout)))
                     recalled = list(result)
                 except Exception:
                     pass

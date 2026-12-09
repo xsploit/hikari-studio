@@ -12,7 +12,6 @@ import struct
 import cv2
 import numpy as np
 from PIL import Image
-from scipy.interpolate import splev, splprep
 
 
 def vector_smooth_alpha(
@@ -24,6 +23,8 @@ def vector_smooth_alpha(
     """Potrace-style corner-preserving cubic B-spline contour vectorization + 4x supersampled rasterization.
     Eliminates low-res pixel stair-stepping on anime body/face/arm/outfit/eyelash silhouettes while
     keeping sharp corners crisp and internal cel-shading 100% untouched."""
+    from scipy.interpolate import splev, splprep
+
     h, w = alpha_f32.shape
     mask = (alpha_f32 >= 0.48).astype(np.uint8) * 255
     contours, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
@@ -231,11 +232,17 @@ def _unpack_inp(path: Path) -> tuple[bytes, list[tuple[int, bytes]], bytes]:
     tex_count = int.from_bytes(raw[pos : pos + 4], "big")
     pos += 4
     textures: list[tuple[int, bytes]] = []
-    for _ in range(tex_count):
+    for i in range(tex_count):
+        # A slice past the end of `raw` is silently short in Python: without these checks a file cut off inside its
+        # last texture still "unpacked" with the right texture COUNT and a truncated image.
+        if pos + 5 > len(raw):
+            raise ValueError(f"Truncated INP: texture {i} of {tex_count} has no header")
         tlen = int.from_bytes(raw[pos : pos + 4], "big")
         pos += 4
         ttype = raw[pos]
         pos += 1
+        if pos + tlen > len(raw):
+            raise ValueError(f"Truncated INP: texture {i} declares {tlen} bytes, only {len(raw) - pos} are left")
         textures.append((ttype, raw[pos : pos + tlen]))
         pos += tlen
     trailing = raw[pos:]

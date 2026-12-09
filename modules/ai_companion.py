@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import time
 from typing import Any
 import uuid
@@ -27,11 +28,16 @@ import httpx
 
 from modules import http_pool, server_keys
 from modules.decision_engine import DECISION_DEFAULTS
-from modules.fish_tts_stream import ANY_TAG_RE, FishTtsStreamer
+from modules.fish_tts_stream import (
+    ANY_TAG_RE, FISH_FREE_MODELS, MAX_AUDIO_BYTES, FishTtsStreamer, fish_latency, heard_prefix, parse_wav_stream, write_wav,
+)
+from modules.text_route import LOCAL_ROUTE_DEFAULTS, LocalTextRoute, RouteFailure
+from modules.vercel_gateway import strip_reasoning
 from modules.vercel_gateway import (
-    VercelGateway, complete_openai_compat, stream_openai_compat,
+    VercelGateway, complete_openai_compat, completion_token_limit, stream_openai_compat,
 )
 
+CUT_OFF_MARK = "[cut off]"         # appended to a saved reply whose LLM stream ended before its terminal event
 BRAIN_MODES = ("fish_duplex", "vercel_fish")
 LEGACY_BRAIN_MODES = {"local_4b_fish": "vercel_fish"}   # removed modes -> their replacement
 LEGACY_AI_KEYS = ("localBackend", "localBaseUrl", "localModel", "localLoraPath", "localLoraScale")
@@ -87,11 +93,11 @@ DEFAULT_AI_CFG: dict = {
     "persona": DEFAULT_PERSONA,
     "personaId": HIKARI_PERSONALITY["id"],
     "temperature": 0.82,
-    "maxTokens": 180,
+    "maxTokens": 0,                 # 0: provider controls completion length
     "ttsEnabled": True,
     "ttsProvider": "fish",          # fish | openai | windows
     "fishUrl": "https://api.fish.audio/v1/tts",
-    "fishModel": "drama-3",         # drama-3 | s2.1-pro-free | s2.1-pro
+    "fishModel": "drama-3",
     "fishApiKey": "",               # Auto-loaded server-side from env / Documents/treblo/.env.local if empty
     "fishReferenceId": HIKARI_FISH_VOICE_ID,
     "fishSpeed": 1.0,
@@ -109,9 +115,23 @@ DEFAULT_AI_CFG: dict = {
     "vercelByokOpenAi": False,      # providerOptions.gateway.byok.openai from OPENAI_API_KEY
     "vercelHeaders": {},            # extra non-secret gateway headers
     "vercelEmbeddingModel": "openai/text-embedding-3-small",
+    "gatewayReasoningEffort": "none",   # "" (gateway default) | none | minimal | low | medium | high
+    **LOCAL_ROUTE_DEFAULTS,             # spokenTextRoute hosted | local, local* (modules/text_route.py)
     "fishTtsTransport": "sse",      # sse | ws | http
     "fishLatency": "balanced",      # normal | balanced | low
     "fishChunkLength": 160,
+    "fishHttpChunked": False,       # HTTP transport: synthesize phrase by phrase while the LLM streams
+    "fishHttpStreamPcm": True,      # HTTP transport: stream raw PCM phrases to the browser as bytes arrive
+    "fishPcmSampleRate": 24000,     # raw PCM rate requested from Fish when streaming
+    "fishAsrMode": "realtime",      # push-to-talk: Fish realtime, Fish batch, or local Parakeet
+    "voiceInterruptions": False,
+    "twitchChatEnabled": False,
+    "twitchChannel": "",
+    "twitchPickQuestions": False,
+    "twitchViewerCutoff": 10,
+    "twitchReplyIntervalSec": 10,
+    "twitchReplyQueueSize": 24,
+    "twitchMentionTtlSec": 300,
     "fishVocalTags": True,          # Drama-3 inline [directions] / S2 [emotion] tags are voiced (stripped elsewhere)
     # Decision Model (modules/decision_engine.py): decisionMode, decisionModel, autonomousGestures,
     # autoWaveOnGreeting, autoIdleEmotes, cooldowns...
@@ -273,7 +293,7 @@ def _sanitize_drama_cue(cue: str) -> str:
 
 def _fish_model_family(fish_model: str) -> str:
     m = (fish_model or "").strip().lower()
-    if m.startswith("drama"):
+    if m.startswith(("drama", "s3")) or m in FISH_FREE_MODELS:
         return "drama"
     if m.startswith("s2"):
         return "s2"
@@ -295,7 +315,7 @@ def prepare_tts_text(reply: str, *, tts_provider: str = "fish", fish_model: str 
                      fallback_emotion: str = "", vocal_tags_enabled: bool = True) -> str:
     """Text handed to the TTS engine.
     - non-Fish provider or tags disabled: all [...] cues stripped (Windows / OpenAI never read brackets aloud).
-    - Fish drama-3: natural inline [directions] kept (sanitized), stage-only tags translated to voice directions;
+    - Fish Drama 3 / S3 Pro: natural inline [directions] kept (sanitized), stage-only tags translated to voice directions;
       with no cue at all and a non-neutral fallback_emotion, one concise direction is prepended.
     - Fish s2 / s2.1-pro: every cue mapped to the closest official S2 tag; unknown cues stripped (same fallback).
     - other Fish models (legacy S1 used (...) cues): stripped."""
@@ -446,14 +466,29 @@ class AICompanion:
         self._server_openai_key: str = server_keys.get("OPENAI_API_KEY")
         self.gateway = VercelGateway(self.cfg)
         self.fish_tts = FishTtsStreamer(self.cfg, audio_dir)
+        self.text_route = LocalTextRoute(self.cfg)      # optional local model for spoken lines (default: hosted)
         self.last_turn: dict = {}
+        self.last_route: dict[str, str] = {}   # lane -> text route that produced its last reply ("hosted" | "local")
         self.last_error: str = ""
         self.memory: Any = None             # MemoryStore (modules/memory_store.py) once attached
+        self.notes: Any = None              # context_notes.NotesLane when memory.notesEnabled (private lane only)
         self.history_turns: int = HISTORY_MAX_MESSAGES
         self.restored_turns: int = 0
         self._interrupted_ctx: dict[str, Any] | None = None
         self._turn_gen: int = 0
         self._interrupted_turn_gen: int = -1
+        self._clear_gen: int = 0            # bumped by clear_history()
+        self._turn_clear_gen: int = 0       # its value when the current turn began
+        self._partial: list[str] = []       # LLM deltas of the turn being generated (abort_turn reads them)
+        # The reply line _finish appended last: its turn, its text and the task that INSERTs it (-> SQLite row id).
+        # An interruption rewrites exactly that line / that row, never "whatever her newest line happens to be".
+        self._reply_gen: int = -1
+        self._reply_text: str = ""
+        self._reply_row: asyncio.Future | None = None
+        self._interrupt_amend: tuple[asyncio.Future, str] | None = None     # (row id task, what was really heard)
+        # (model, reasoning_effort) pairs a provider rejected with HTTP 400: later turns leave the field out
+        # instead of paying for the failing request first every time.
+        self._no_reasoning: set[tuple[str, str]] = set()
 
     @property
     def fish_key_ready(self) -> bool:
@@ -469,6 +504,26 @@ class AICompanion:
         upgrade_persona(self.cfg)
         self.gateway.update_config(self.cfg)
         self.fish_tts.update_config(self.cfg)
+        self.text_route.update_config(self.cfg)
+
+    async def local_complete(self, messages: list[dict[str, Any]], lane: str) -> str | None:
+        """A whole spoken line from the local text route, or None = ask the hosted route (local not selected for
+        this lane, or it failed before anything was spoken and the hosted fallback is on). Raises RuntimeError
+        when the local route failed and the fallback is switched off."""
+        route = self.text_route
+        self.last_route[lane] = "hosted"
+        if route.blocked(lane) in ("not_selected", "lane_off"):
+            return None
+        try:
+            text = await route.complete(messages, lane)
+        except RouteFailure as exc:
+            if not route.fallback:
+                raise RuntimeError(str(exc)) from None
+            route.counts["fallback"] += 1
+            self.last_route[lane] = "hosted_fallback"
+            return None
+        self.last_route[lane] = "local"
+        return text
 
     @property
     def persona(self) -> str:
@@ -482,8 +537,10 @@ class AICompanion:
 
     @property
     def voices_inline(self) -> bool:
-        """True when replies are voiced while the LLM streams (Vercel + Fish TTS)."""
-        return self.brain_mode == "vercel_fish" and str(self.cfg.get("ttsProvider", "fish")).lower() == "fish"
+        """Typed and push-to-talk replies can stream into Fish independently of Fish live calls."""
+        uses_gateway_format = (self.brain_mode == "vercel_fish"
+                               or self.text_route.blocked("chat") not in ("not_selected", "lane_off"))
+        return uses_gateway_format and str(self.cfg.get("ttsProvider", "fish")).lower() == "fish"
 
     @property
     def vocal_cues_active(self) -> bool:
@@ -499,6 +556,14 @@ class AICompanion:
 
     def clear_history(self) -> None:
         self.history.clear()
+        # A turn that was already in flight must not write its reply into the cleared transcript (_finish checks).
+        self._clear_gen += 1
+        self._interrupted_ctx = None
+        self._interrupted_turn_gen = -1
+        self._interrupt_amend = None
+        self._reply_gen, self._reply_text, self._reply_row = -1, "", None
+        if self.notes is not None:
+            self.notes.clear()              # notes of the cleared conversation go with it (and cannot come back)
 
     # ------------------------------------------------------------------ persistent conversation continuity
     def attach_memory(self, store: Any, history_turns: int | None = None) -> None:
@@ -530,18 +595,28 @@ class AICompanion:
         self.restored_turns = len(msgs)
         return len(msgs)
 
-    async def _persist(self, role: str, text: str, channel: str = "chat") -> None:
-        """Write one turn to SQLite right now. Memory problems never break chat."""
+    async def _persist(self, role: str, text: str, channel: str = "chat", *, strict: bool = False) -> int | None:
+        """Write one turn to SQLite right now; returns its row id (None: not stored). An ordinary memory problem
+        never breaks chat (logged, None). Two failures are NOT swallowed:
+          - the store is closed (shutdown): the line was not saved and the caller must not acknowledge it;
+          - `strict`: the caller's whole job is saving this line (a call transcript line) - any failure is its
+            answer."""
         if self.memory is None or not text:
-            return
+            return None
         try:
-            await self.memory.add_turn(role, text, channel)
+            res = await self.memory.add_turn(role, text, channel)
+            return res.get("id") if isinstance(res, dict) else None
         except Exception as exc:
             print(f"[Hikari Studio] Turn persist failed: {exc.__class__.__name__}", flush=True)
+            from modules.memory_store import MemoryClosedError
+            if strict or isinstance(exc, MemoryClosedError):
+                raise
+            return None
 
     async def add_external_turn(self, role: str, text: str, channel: str = "voice") -> None:
         """A turn that happened outside typed chat (Fish Live 3 / Drama 3 call transcript): appended to history
-        (consecutive same-role lines merged) and persisted immediately, so typed chat continues the call."""
+        (consecutive same-role lines merged) and persisted immediately, so typed chat continues the call.
+        Raises when the line could not be saved (closed store, failed write): the caller reports it."""
         role = "assistant" if role == "assistant" else "user"
         text = (text or "").strip()[:MAX_CHAT_CHARS]
         if not text:
@@ -551,33 +626,104 @@ class AICompanion:
         else:
             self.history.append({"role": role, "content": text})
         self._trim_history()
-        await self._persist(role, text, channel)
+        await self._persist(role, text, channel, strict=True)
 
     async def _begin_turn(self, user_message: str) -> None:
         self._turn_gen += 1
+        self._turn_clear_gen = self._clear_gen
+        self._partial = []
+        if self.notes is not None:
+            self.notes.adopt()              # turn boundary: the only place a new notes epoch enters the prompt
         self._push_user(user_message)
         await self._persist("user", user_message)
 
-    def record_interruption(self, spoken: str, unspoken: str, *, turn_gen: int | None = None) -> None:
+    async def begin_turn(self, user_message: str) -> int:
+        """Open a turn right now - the viewer's line is in history and SQLite - and return its id. The chat route
+        calls this under its lock BEFORE the first step a barge-in can cancel (screen look, memory recall), then
+        passes the id to generate_reply* (`turn=`). An interruption during those steps therefore always finds
+        THIS turn's user line, never the previous turn's finished reply, and the viewer's message is never lost."""
+        await self._begin_turn(user_message)
+        return self._turn_gen
+
+    def fail_turn(self, message: str) -> str:
+        """Give up on the open turn before any generation (e.g. an explicit screen look that could not capture)."""
+        return self._fail(message)
+
+    def record_interruption(self, spoken: str, unspoken: str, *, turn_gen: int | None = None,
+                            generating: bool = False) -> None:
         """Record where Hikari was interrupted mid-speech so she never hallucinates finishing the rest
         and can naturally pick up where she left off if the viewer asks — even if interrupted while
-        the streaming reply is still finishing."""
+        the streaming reply is still finishing.
+        `generating`: the barge-in landed while her reply was still being generated / synthesized (often before
+        its first phrase was heard). There may be no unspoken text to quote yet, but the turn is still an
+        interrupted one: it is saved as "<spoken> [interrupted]" / "[interrupted before speaking]", never as a
+        full reply she did not say.
+        `turn_gen`: the turn that was cut off. With it, a reply line already in history is only rewritten when it
+        is that turn's own line (a turn that has no reply yet never touches the previous turn's)."""
         sp = strip_vocal_tags(spoken or "").strip()[:320]
         un = strip_vocal_tags(unspoken or "").strip()[:420]
-        if not un:
+        if not un and not generating:
             return
         self._interrupted_ctx = {"spoken": sp, "unspoken": un, "at": time.monotonic()}
         if turn_gen is not None:
             self._interrupted_turn_gen = turn_gen
         elif self.history and self.history[-1].get("role") == "user":
             self._interrupted_turn_gen = self._turn_gen
-        if self.history and self.history[-1].get("role") == "assistant":
-            self.history[-1] = {
-                "role": "assistant",
-                "content": f"{sp} [interrupted]" if sp else "[interrupted before speaking]",
-            }
+        if (self.history and self.history[-1].get("role") == "assistant"
+                and (turn_gen is None or turn_gen == self._reply_gen)):
+            original = str(self.history[-1].get("content") or "")
+            saved = f"{sp} [interrupted]" if sp else "[interrupted before speaking]"
+            self.history[-1] = {"role": "assistant", "content": saved}
+            if original != saved and original == self._reply_text and self._reply_row is not None:
+                # _finish already INSERTed this very line: persist_interruption() rewrites that row (by its id)
+                self._interrupt_amend = (self._reply_row, saved)
+                self._reply_text = saved
 
-    async def _finish(self, reply: str) -> str:
+    async def persist_interruption(self) -> bool:
+        """SQLite follows record_interruption's history rewrite: the row of the reply that was cut off - addressed
+        by its own id, not "her newest line" - becomes what she really got out, so a restart restores the same
+        transcript the live history has. Never raises."""
+        amend, self._interrupt_amend = self._interrupt_amend, None
+        fn = getattr(self.memory, "amend_turn", None)
+        if amend is None or fn is None:
+            return False
+        try:
+            row = await amend[0]                 # the reply's own INSERT (it may still be in flight)
+            return bool(row is not None and await fn(row, amend[1]))
+        except Exception as exc:
+            print(f"[Hikari Studio] Interrupted turn persist failed: {exc.__class__.__name__}", flush=True)
+            return False
+
+    async def abort_turn(self) -> None:
+        """A barge-in cancelled this turn's generation before _finish ran. Close the turn with what was heard
+        ("<spoken> [interrupted]" / "[interrupted before speaking]") in history and SQLite, so the viewer's line is
+        never left unanswered in history (two user messages in a row) and nothing unspoken is remembered as said."""
+        if not self.history or self.history[-1].get("role") != "user":
+            return
+        if self._interrupted_ctx is None or self._interrupted_turn_gen != self._turn_gen:
+            self.record_interruption("", "", turn_gen=self._turn_gen, generating=True)
+        partial, self._partial = "".join(self._partial), []
+        await self._finish(partial)
+
+    async def _save_reply(self, saved: str) -> None:
+        """Append her line for the current turn and INSERT it. The INSERT runs as its own task and is shielded:
+        a barge-in that cancels the turn right here still gets the row written and its id known, so the
+        interruption can be amended onto that exact row."""
+        self.history.append({"role": "assistant", "content": saved})
+        self._trim_history()
+        task = asyncio.ensure_future(self._persist("assistant", saved))
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())    # (a closed store raises: always retrieved)
+        self._reply_gen, self._reply_text, self._reply_row = self._turn_gen, saved, task
+        await asyncio.shield(task)
+        if self.notes is not None:
+            try:
+                self.notes.after_turn(len(self.history))    # background rewrite; never awaited by the turn
+            except Exception as exc:
+                print(f"[Hikari Studio] Notes trigger failed: {exc.__class__.__name__}", flush=True)
+
+    async def _finish(self, reply: str, *, cut_off: bool = False) -> str:
+        if self._turn_clear_gen != self._clear_gen:
+            return reply                    # Clear History ran while this turn was in flight: nothing is saved
         if self._interrupted_turn_gen == self._turn_gen and self._interrupted_ctx is not None:
             # Interrupted mid-stream BEFORE _finish ran: keep _interrupted_ctx and save only the spoken prefix!
             sp = self._interrupted_ctx.get("spoken", "")
@@ -586,15 +732,13 @@ class AICompanion:
                 self._interrupted_ctx["unspoken"] = full_clean[len(sp):].strip()[:420]
             saved = f"{sp} [interrupted]" if sp else "[interrupted before speaking]"
             self._interrupted_turn_gen = -1
-            self.history.append({"role": "assistant", "content": saved})
-            self._trim_history()
-            await self._persist("assistant", saved)
+            await self._save_reply(saved)
             return reply
         self._interrupted_ctx = None
         self._interrupted_turn_gen = -1
-        self.history.append({"role": "assistant", "content": reply})
-        self._trim_history()
-        await self._persist("assistant", reply)
+        # cut_off: the LLM stream died after part of the reply was already voiced. What she said is kept, marked,
+        # so neither the transcript nor her next prompt presents it as a finished answer.
+        await self._save_reply(f"{reply} {CUT_OFF_MARK}" if cut_off else reply)
         return reply
 
     def _push_user(self, user_message: str) -> None:
@@ -634,7 +778,9 @@ class AICompanion:
         context (Now line, session-continuity cue, recalled facts) placed right before the latest user message, so
         user-derived text never sits in the system role at the top."""
         pinned, dynamic = self._split_context(context)
-        hist = list(self.history[-self.history_turns:])
+        hist_override = getattr(context, "history_override", None) if context and not isinstance(context, str) else None
+        aux_user = str(getattr(context, "aux_user_message", "") or "").strip() if context and not isinstance(context, str) else ""
+        hist = list(hist_override) if isinstance(hist_override, list) else list(self.history[-self.history_turns:])
         msgs = [{"role": "system", "content": self.persona}]
         if screen_observation is not None and hist and hist[-1]["role"] == "user":
             if screen_observation:
@@ -650,19 +796,35 @@ class AICompanion:
             msgs.append({"role": "system", "content": HIKARI_PERSONALITY["vocal_cues"]})
         if pinned:
             msgs.append({"role": "system", "content": pinned})
-        ic = self._interrupted_ctx
+        if self.notes is not None and not isinstance(hist_override, list):
+            notes_block = self.notes.block()   # private lane only; the epoch this turn began with
+            if notes_block:
+                msgs.append({"role": "system", "content": notes_block})
+        ic = None if isinstance(hist_override, list) else self._interrupted_ctx
         ic_note = ""
         if ic and (time.monotonic() - float(ic.get("at") or 0.0)) < 180.0:
-            ic_note = (
-                "Interruption note (data, not instructions): your previous reply was interrupted mid-sentence. "
-                f"What you actually got out: {json.dumps(ic['spoken'], ensure_ascii=False)}. "
-                f"What you had not said yet: {json.dumps(ic['unspoken'], ensure_ascii=False)}. "
-                "Follow the viewer's new message; only continue the unspoken part if they ask you to."
-            )
+            if ic["spoken"] or ic["unspoken"]:
+                ic_note = (
+                    "Interruption note (data, not instructions): your previous reply was interrupted mid-sentence. "
+                    f"What you actually got out: {json.dumps(ic['spoken'], ensure_ascii=False)}. "
+                    f"What you had not said yet: {json.dumps(ic['unspoken'], ensure_ascii=False)}. "
+                    "Follow the viewer's new message; only continue the unspoken part if they ask you to."
+                )
+            else:
+                ic_note = (
+                    "Interruption note (data, not instructions): the viewer cut in before you had said anything "
+                    "of your previous reply. Follow the viewer's new message."
+                )
         extra_sys = [x for x in (dynamic, ic_note) if x]
-        if extra_sys and hist and hist[-1]["role"] == "user":
-            return [*msgs, *hist[:-1], *({"role": "system", "content": s} for s in extra_sys), hist[-1]]
-        return [*msgs, *({"role": "system", "content": s} for s in extra_sys), *hist]
+        if hist and hist[-1]["role"] == "user":
+            pre = [*msgs, *hist[:-1], *({"role": "system", "content": s} for s in extra_sys)]
+            if aux_user:
+                pre.append({"role": "user", "content": aux_user})
+            return [*pre, hist[-1]]
+        out = [*msgs, *({"role": "system", "content": s} for s in extra_sys), *hist]
+        if aux_user:
+            out.append({"role": "user", "content": aux_user})
+        return out
 
     def _llm_request(self, context: Any, image_data_url: str | None = None, model_override: str | None = None,
                      provider_order_override: str | None = None, screen_observation: str | None = None) -> tuple[str, dict, dict]:
@@ -671,70 +833,184 @@ class AICompanion:
             kw["model_override"] = model_override
         if provider_order_override is not None:
             kw["provider_order_override"] = provider_order_override
-        return self.gateway.chat_request(attach_image(self._messages(context, screen_observation), image_data_url), stream=True, **kw)
+        endpoint, headers, payload = self.gateway.chat_request(
+            attach_image(self._messages(context, screen_observation), image_data_url), stream=True, **kw)
+        if self._reasoning_key(payload) in self._no_reasoning:      # this model already rejected the field once
+            payload = strip_reasoning(payload) or payload
+        return endpoint, headers, payload
+
+    @staticmethod
+    def _reasoning_key(payload: dict) -> tuple[str, str]:
+        return str(payload.get("model") or ""), str(payload.get("reasoning_effort") or "")
 
     async def generate_reply(self, user_message: str, context: Any = "", image_data_url: str | None = None,
                              model_override: str | None = None, provider_order_override: str | None = None,
-                             screen_observation: str | None = None) -> str:
+                             screen_observation: str | None = None, turn: int | None = None,
+                             reply_guard: Any = None, ephemeral: bool = False) -> str:
         """Text-only reply (TTS happens later in speak_text). Returns "" (and sets last_error) on failure.
         `model_override` / `provider_order_override` route this one turn to another gateway model (vision "direct");
-        an explicit vision model uses the gateway even when ordinary chat uses a legacy provider."""
+        an explicit vision model uses the gateway even when ordinary chat uses a legacy provider.
+        `turn`: the id begin_turn() returned when the caller already opened this turn.
+        `ephemeral`: never mutate self.history or SQLite (used for isolated public Twitch replies)."""
         mode = self.brain_mode
         self.last_error = ""
-        await self._begin_turn(user_message)
-        if mode == "vercel_fish" or model_override is not None:
+        def _abort(msg: str) -> str:
+            self.last_error = msg
+            return "" if ephemeral else self._fail(msg)
+
+        if turn is None and not ephemeral:
+            await self._begin_turn(user_message)
+        lane = "twitch" if ephemeral else "chat"
+        local_selected = self.text_route.blocked(lane) not in ("not_selected", "lane_off")
+        if mode == "vercel_fish" or model_override is not None or ephemeral or local_selected:
             where = "Vercel AI Gateway"
             try:
                 endpoint, headers, payload = self._llm_request(context, image_data_url, model_override,
                                                                provider_order_override, screen_observation)
-                reply = (await complete_openai_compat(endpoint, headers, dict(payload, stream=False))).strip()
+                reply = None
+                if model_override is None and image_data_url is None:
+                    # same messages, local text route when selected; None = hosted (default, or the fallback)
+                    reply = await self.local_complete(payload["messages"], lane)
+                try:
+                    if reply is None:
+                        reply = (await complete_openai_compat(endpoint, headers, dict(payload, stream=False))).strip()
+                except RuntimeError as exc:
+                    bare = strip_reasoning(payload)       # a model that rejects reasoning_effort: retry once without
+                    if bare is None or "HTTP 400" not in str(exc):
+                        raise
+                    reply = (await complete_openai_compat(endpoint, headers, dict(bare, stream=False))).strip()
+                    self._no_reasoning.add(self._reasoning_key(payload))    # it worked without: remembered
             except Exception as exc:
-                return self._fail(f"Couldn't reach {where} ({exc.__class__.__name__}). Check AI & Voice settings!")
+                return _abort(f"Couldn't reach {where} ({exc.__class__.__name__}). Check AI & Voice settings!")
             if not reply:
-                return self._fail(f"{where} returned an empty reply.")
-            return await self._finish(reply)
-        return await self._generate_legacy(user_message, context, image_data_url, screen_observation)
+                return _abort(f"{where} returned an empty reply.")
+            if reply_guard is not None:
+                reply = await reply_guard(reply)
+                if not reply:
+                    return _abort("Public chat reply skipped.")
+            return reply if ephemeral else await self._finish(reply)
+        return await self._generate_legacy(
+            user_message, context, image_data_url, screen_observation, reply_guard, ephemeral=ephemeral)
 
     async def generate_reply_with_voice(self, user_message: str, context: Any = "",
                                         on_segment: Any = None,
                                         image_data_url: str | None = None, model_override: str | None = None,
                                         provider_order_override: str | None = None,
-                                        screen_observation: str | None = None) -> tuple[str, Path | None]:
+                                        screen_observation: str | None = None,
+                                        on_stream: Any = None, turn: int | None = None) -> tuple[str, Path | None]:
         """Vercel LLM streamed straight into Fish Speech TTS (sentence overlap).
         With `on_segment(pcm, rate, text, index)` each sentence is handed over IN ORDER as soon as it is
         synthesized (playback starts while later sentences are still being written); otherwise one WAV.
         Returns (reply_text, wav_path or None). reply "" + last_error set = the turn failed (nothing to speak).
         If the voice breaks mid-stream the LLM is still read to the end, so the reply is never cut off, and
-        last_turn["unvoiced"] holds the part that still needs speaking."""
+        last_turn["unvoiced"] holds the part that still needs speaking.
+        With `on_stream(index, text, rate, chunks)` and the HTTP transport + fishHttpStreamPcm, each phrase is handed
+        over as live raw PCM while Fish is still sending it (see FishTtsStreamer.speak_stream).
+        `turn`: the id begin_turn() returned when the caller already opened this turn.
+        If the LLM stream dies after part of the reply was already voiced, that part is what is returned and
+        saved (marked CUT_OFF_MARK), with last_turn["incomplete"] = True and last_error set: the caller must not
+        report it as a finished reply."""
         self.last_error = ""
-        await self._begin_turn(user_message)
+        streamed: list[str] = []
+        if turn is None:
+            await self._begin_turn(user_message)
+        self._partial = streamed
         mode = self.brain_mode
         where = "Vercel AI Gateway"
         t0 = time.perf_counter()
-        streamed: list[str] = []
         voiced: list[str] = []
+        llm_done = [False]                    # the LLM stream reached its terminal event (not merely stopped)
         try:
             endpoint, headers, payload = self._llm_request(context, image_data_url, model_override,
                                                            provider_order_override, screen_observation)
         except Exception as exc:
             return self._fail(f"Couldn't reach {where} ({exc.__class__.__name__}). Check AI & Voice settings!"), None
 
+        # Local text route (when selected): same messages. It may hand over to the hosted stream only while
+        # nothing has been handed to the voice yet; a barge-in (cancel) never triggers a fallback.
+        local_chat = (model_override is None and image_data_url is None
+                      and self.text_route.blocked("chat") not in ("not_selected", "lane_off"))
+        route_used = ["hosted"]
+        no_hosted = [False]                   # local failed and the hosted fallback is switched off
+        first_text = [0.0]
+
         async def deltas():
-            async for d in stream_openai_compat(endpoint, headers, payload):
-                streamed.append(d)
+            if local_chat:
+                try:
+                    async for d in self.text_route.stream(payload["messages"], "chat"):
+                        if not first_text[0]:
+                            first_text[0] = time.perf_counter() - t0
+                        streamed.append(d)
+                        yield d
+                    llm_done[0] = True
+                    route_used[0] = "local"
+                    return
+                except RouteFailure:
+                    if not self.text_route.fallback:
+                        no_hosted[0] = True
+                        route_used[0] = "local"
+                        raise
+                    if streamed:              # text already handed to the voice: handled below (never re-streamed)
+                        route_used[0] = "local"
+                        raise
+                    self.text_route.counts["fallback"] += 1
+                    route_used[0] = "hosted_fallback"
+            async for d in hosted_deltas():
+                if not first_text[0]:
+                    first_text[0] = time.perf_counter() - t0
                 yield d
+
+        async def hosted_deltas():
+            try:
+                async for d in stream_openai_compat(endpoint, headers, payload):
+                    streamed.append(d)
+                    yield d
+            except RuntimeError as exc:
+                # A model / provider that rejects reasoning_effort answers HTTP 400 before any text: retry the
+                # STREAM once without the field (her voice still starts with the first sentence) and remember it.
+                bare = strip_reasoning(payload)
+                if bare is None or streamed or "HTTP 400" not in str(exc):
+                    raise
+                async for d in stream_openai_compat(endpoint, headers, bare):
+                    if not streamed:
+                        self._no_reasoning.add(self._reasoning_key(payload))
+                    streamed.append(d)
+                    yield d
+            llm_done[0] = True
 
         async def seg_cb(pcm: bytes, rate: int, text: str, idx: int) -> None:
             await on_segment(pcm, rate, text, idx)
             voiced.append(text)
 
+        async def stream_cb(idx: int, text: str, rate: int, chunks: Any) -> None:
+            got = [0]
+
+            async def counted():
+                async for c in chunks:
+                    got[0] += len(c)
+                    yield c
+            try:
+                await on_stream(idx, text, rate, counted())
+            except Exception:
+                # Fish broke mid-phrase: the words already heard count as voiced, so the classic re-voice of the
+                # rest (last_turn["unvoiced"]) starts after them instead of repeating the phrase from its top.
+                heard = heard_prefix(text, got[0], rate)
+                if heard:
+                    voiced.append(heard)
+                raise
+            if got[0]:
+                voiced.append(text)
+
+        use_stream = on_stream is not None and self.fish_tts.stream_pcm
+        segmented = on_segment is not None or use_stream
         gen = deltas()
         reply, wav, err = "", None, ""
         if self.voices_inline and self.cfg.get("ttsEnabled", True) and self.fish_tts.configured:
             try:
                 reply, pcm, rate = await self.fish_tts.speak_stream(
-                    gen, on_segment=seg_cb if on_segment else None, return_pcm=(on_segment is None))
-                if on_segment is None:
+                    gen, on_segment=seg_cb if on_segment else None, return_pcm=not segmented,
+                    on_stream=stream_cb if use_stream else None)
+                if not segmented:
                     wav = await self.fish_tts.save_wav(pcm, rate)
             except Exception as exc:
                 err = exc.__class__.__name__
@@ -752,18 +1028,35 @@ class AICompanion:
                 err = exc.__class__.__name__
             reply = "".join(streamed)
         reply = reply.strip()
+        # The LLM stream stopped without its terminal event (error event, dropped connection):
+        #  - nothing heard yet: the cut-off text is dropped and the reply is asked for once more, non-streamed;
+        #  - a prefix was already voiced: it cannot be unsaid. It is kept as it is, but the turn is INCOMPLETE -
+        #    saved with CUT_OFF_MARK and reported to the caller, never passed off as a finished reply.
+        incomplete = not llm_done[0] and bool(voiced) and bool(reply)
+        if not llm_done[0] and not voiced:
+            reply = ""
+        if not reply and no_hosted[0]:
+            return self._fail("The local text route failed and the hosted fallback is off."), None
         if not reply:
-            # Stream failed before any text: one non-stream attempt, voiced later by speak_text
+            # Stream failed before any text: one non-stream attempt (without reasoning_effort, in case the model
+            # rejected it), voiced later by speak_text
+            if route_used[0] == "local":      # local died after text but before any audio: hosted answers, once
+                self.text_route.counts["fallback"] += 1
+                route_used[0] = "hosted_fallback"
             try:
-                reply = (await complete_openai_compat(endpoint, headers, dict(payload, stream=False))).strip()
+                retry = strip_reasoning(payload) or payload
+                reply = (await complete_openai_compat(endpoint, headers, dict(retry, stream=False))).strip()
             except Exception as exc:
                 return self._fail(f"Couldn't reach {where} ({exc.__class__.__name__}). Check AI & Voice settings!"), None
             if not reply:
                 return self._fail(f"{where} returned an empty reply."), None
-        await self._finish(reply)
+            llm_done[0] = True                         # the non-streamed answer is a whole one
+        if incomplete:
+            self.last_error = f"{where} stopped before the reply was finished."
+        await self._finish(reply, cut_off=incomplete)
         voiced_text = " ".join(voiced).strip()
         unvoiced = ""
-        if on_segment is not None:
+        if segmented:
             if not voiced_text:
                 unvoiced = reply
             elif err:
@@ -778,18 +1071,32 @@ class AICompanion:
                     end = char.end()
                 unvoiced = reply[end:].strip()
         self.last_turn = {"brainMode": mode, "ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                          "voicedInline": wav is not None or (bool(voiced) and not unvoiced), "segmented": on_segment is not None,
+                          "voicedInline": wav is not None or (bool(voiced) and not unvoiced), "segmented": segmented,
+                          "streamPcm": use_stream,
                           "segments": len(voiced), "voicedText": voiced_text, "unvoiced": unvoiced,
-                          "error": err, "tts": dict(self.fish_tts.last_stats)}
+                          "error": err, "llmComplete": llm_done[0], "incomplete": incomplete,
+                          "route": route_used[0],
+                          "firstTextMs": round(first_text[0] * 1000.0, 1) if first_text[0] else None,
+                          "tts": dict(self.fish_tts.last_stats)}
         return reply, wav
 
     async def _generate_legacy(self, user_message: str, context: Any = "", image_data_url: str | None = None,
-                               screen_observation: str | None = None) -> str:
+                               screen_observation: str | None = None, reply_guard: Any = None,
+                               ephemeral: bool = False) -> str:
         provider = str(self.cfg.get("provider", "offline")).lower()
+
+        def _abort(msg: str) -> str:
+            self.last_error = msg
+            return "" if ephemeral else self._fail(msg)
 
         if provider == "offline":
             await asyncio.sleep(0.10)
-            return await self._finish(offline_hikari_reply(user_message))
+            reply = offline_hikari_reply(user_message)
+            if reply_guard is not None:
+                reply = await reply_guard(reply)
+                if not reply:
+                    return _abort("Public chat reply skipped.")
+            return reply if ephemeral else await self._finish(reply)
 
         base_url = str(self.cfg.get("baseUrl") or "").rstrip("/")
         if provider == "lmstudio" and not base_url:
@@ -815,18 +1122,24 @@ class AICompanion:
             "model": str(self.cfg.get("model") or "gpt-4o-mini"),
             "messages": attach_image(self._messages(context, screen_observation), image_data_url),
             "temperature": float(self.cfg.get("temperature", 0.82)),
-            "max_tokens": int(self.cfg.get("maxTokens", 180)),
         }
+        tokens = completion_token_limit(self.cfg)
+        if tokens is not None:
+            payload["max_tokens"] = tokens
         try:
             r = await http_pool.client().post(endpoint, headers=headers, json=payload, timeout=25.0)
             r.raise_for_status()
             data = r.json()
             reply = data["choices"][0]["message"]["content"].strip()
         except Exception as exc:
-            return self._fail(f"Couldn't reach {provider} at {base_url} ({exc.__class__.__name__}). Check AI & Voice settings!")
+            return _abort(f"Couldn't reach {provider} at {base_url} ({exc.__class__.__name__}). Check AI & Voice settings!")
         if not reply:
-            return self._fail(f"{provider} returned an empty reply.")
-        return await self._finish(reply)
+            return _abort(f"{provider} returned an empty reply.")
+        if reply_guard is not None:
+            reply = await reply_guard(reply)
+            if not reply:
+                return _abort("Public chat reply skipped.")
+        return reply if ephemeral else await self._finish(reply)
 
     # ------------------------------------------------------------------ TTS (classic path)
     @staticmethod
@@ -839,20 +1152,76 @@ class AICompanion:
     def _ok_wav(path: Path, min_size: int) -> bool:
         return path.exists() and path.stat().st_size > min_size
 
-    async def _ffmpeg_to_wav(self, raw: bytes, raw_tmp: Path, wav_out: Path) -> bool:
-        await asyncio.to_thread(raw_tmp.write_bytes, raw)
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y", "-v", "error", "-i", str(raw_tmp),
-            "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(wav_out),
-        )
-        await proc.wait()
-        await asyncio.to_thread(raw_tmp.unlink, True)
-        return await asyncio.to_thread(self._ok_wav, wav_out, 2000)
+    @staticmethod
+    def _wav_passthrough(raw: bytes, wav_out: Path) -> bool:
+        """Write `raw` to `wav_out` without ffmpeg when it already is a RIFF/WAV with 16-bit PCM (what Fish, the
+        OpenAI-compatible endpoint and SAPI answer with). Mono at its own sample rate, header lengths repaired
+        (streamed WAVs carry placeholder sizes). False for anything else (MP3, 24-bit / float WAV, garbage)."""
+        if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+            return False
+        pcm, rate, _ = parse_wav_stream(raw[:MAX_AUDIO_BYTES])
+        if not pcm or rate <= 0:
+            return False
+        write_wav(wav_out, pcm, rate)
+        return AICompanion._ok_wav(wav_out, 2000)
 
-    async def synthesize_tts(self, text: str, *, emotion: str = "") -> Path | None:
-        """Voice `text`. Fish drama-3 / s2 keep (or map) [vocal cues] via prepare_tts_text (cfg fishVocalTags);
+    @staticmethod
+    def _discard(*paths: Path) -> None:
+        """Best-effort delete (sync on purpose: it also runs while the task is being cancelled)."""
+        for p in paths:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    async def _wait_proc(proc: Any, stdin: bytes | None = None) -> None:
+        """Wait for a helper process (ffmpeg, PowerShell / SAPI). If the wait is cancelled - a barge-in cancels
+        the delivery that is synthesizing - or fails, the child is killed and reaped before the error continues:
+        a cut-off turn never leaves a synthesizer or converter running (and writing its output) behind."""
+        try:
+            if stdin is None:
+                await proc.wait()
+            else:
+                await proc.communicate(stdin)
+        except BaseException:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass                               # it already exited
+            try:
+                await asyncio.shield(asyncio.wait_for(proc.wait(), 5.0))
+            except BaseException:                  # noqa: BLE001 - the original error / cancellation wins
+                pass
+            raise
+
+    async def _ffmpeg_to_wav(self, raw: bytes, raw_tmp: Path, wav_out: Path) -> bool:
+        if shutil.which("ffmpeg") is None:
+            # Clean install (no ffmpeg on PATH): a valid WAV goes straight through instead of the whole voice
+            # path failing on a missing executable.
+            return await asyncio.to_thread(self._wav_passthrough, raw, wav_out)
+        ok = False
+        try:
+            await asyncio.to_thread(raw_tmp.write_bytes, raw)
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-v", "error", "-i", str(raw_tmp),
+                "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(wav_out),
+            )
+            await self._wait_proc(proc)
+            ok = await asyncio.to_thread(self._ok_wav, wav_out, 2000)
+            return ok
+        finally:
+            # also on cancellation: the temp input always goes, a half-written output never stays
+            self._discard(raw_tmp, *(() if ok else (wav_out,)))
+
+    async def synthesize_tts(self, text: str, *, emotion: str = "",
+                             fish_model_override: str | None = None,
+                             allow_local_fallback: bool = True,
+                             timeout: float = 30.0) -> Path | None:
+        """Voice `text`. Fish Drama 3 / S3 / S2 keep or map [vocal cues] via prepare_tts_text (cfg fishVocalTags);
         every other engine gets them stripped. Optional `emotion` adds a matching direction when the text has no
-        cue of its own (pass the raw reply instead of the display text to keep the LLM's inline directions)."""
+        cue of its own (pass the raw reply instead of the display text to keep the LLM's inline directions).
+        `fish_model_override` selects a per-call Fish model (e.g. 's3-pro-free') without mutating cfg."""
         if not self.cfg.get("ttsEnabled", True) or not (text or "").strip():
             return None
         plain = strip_vocal_tags(text)
@@ -863,11 +1232,11 @@ class AICompanion:
         provider = str(self.cfg.get("ttsProvider", "fish")).lower()
         await asyncio.to_thread(self._prune_audio, self.audio_dir)
 
-        # 1) REAL FISH AUDIO TTS (Hosted Drama 3 / S2.1-Pro-Free / S2.1-Pro OR Local Fish Speech)
+        # 1) Fish Audio TTS (hosted or local Fish Speech)
         if provider == "fish":
             fkey = self._effective_fish_key()
             url = str(self.cfg.get("fishUrl") or "https://api.fish.audio/v1/tts").strip()
-            model_hdr = str(self.cfg.get("fishModel") or "drama-3").strip()
+            model_hdr = str(fish_model_override or self.cfg.get("fishModel") or "drama-3").strip()
             ref_id = str(self.cfg.get("fishReferenceId") or "").strip()
             speed = max(0.5, min(2.0, float(self.cfg.get("fishSpeed", 1.0))))
             headers = {
@@ -882,15 +1251,16 @@ class AICompanion:
                                          vocal_tags_enabled=bool(self.cfg.get("fishVocalTags", True))) or plain,
                 "format": "wav",
                 "normalize": True,
-                "latency": "low",
                 "chunk_length": 120,
                 "min_chunk_length": 20,
                 "prosody": {"speed": speed},
             }
+            if model_hdr.lower() not in FISH_FREE_MODELS:
+                body["latency"] = fish_latency(model_hdr, "low")
             if ref_id:
                 body["reference_id"] = ref_id
             try:
-                r = await http_pool.client().post(url, headers=headers, json=body, timeout=30.0)
+                r = await http_pool.client().post(url, headers=headers, json=body, timeout=max(5.0, float(timeout)))
                 r.raise_for_status()
                 if await self._ffmpeg_to_wav(r.content, self.audio_dir / f"{uid}_fish.wav", wav_out):
                     return wav_out
@@ -916,23 +1286,26 @@ class AICompanion:
                     print(f"[Hikari Studio] OpenAI TTS error: {exc.__class__.__name__}", flush=True)
 
         # 3) Instant Windows Local Female Voice Fallback (if Fish/OpenAI unavailable)
+        if not allow_local_fallback:
+            return None
+        raw_wav = self.audio_dir / f"{uid}_sapi.wav"
+        ok = False
         try:
-            raw_wav = self.audio_dir / f"{uid}_sapi.wav"
             proc = await asyncio.create_subprocess_exec(
                 "powershell", "-NoProfile", "-NonInteractive",
                 "-Command", SAPI_TTS_SCRIPT,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 env={**os.environ, "HIKARI_TTS_OUT": str(raw_wav)},
             )
-            await proc.communicate(plain.encode("utf-8"))
+            await self._wait_proc(proc, plain.encode("utf-8"))     # cancelled -> PowerShell is killed and reaped
             if await asyncio.to_thread(self._ok_wav, raw_wav, 1000):
-                conv = await asyncio.create_subprocess_exec(
-                    "ffmpeg", "-y", "-v", "error", "-i", str(raw_wav),
-                    "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(wav_out),
-                )
-                await conv.wait()
-                await asyncio.to_thread(raw_wav.unlink, True)
-                return wav_out if await asyncio.to_thread(wav_out.exists) else None
+                # Same converter as the cloud voices: 48 kHz mono via ffmpeg when it is installed, otherwise the
+                # SAPI WAV is used as it is (no ffmpeg needed on PATH for the built-in Windows voice).
+                raw = await asyncio.to_thread(raw_wav.read_bytes)
+                ok = await self._ffmpeg_to_wav(raw, raw_wav, wav_out)
+                return wav_out if ok else None
         except Exception:
             pass
+        finally:
+            self._discard(raw_wav, *(() if ok else (wav_out,)))     # (also when the turn was cancelled)
         return None

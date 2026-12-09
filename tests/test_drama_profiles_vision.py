@@ -56,7 +56,7 @@ class VocalTagTests(unittest.TestCase):
         self.assertEqual(prepare_tts_text("[sighs] Fine.", fish_model="drama-3", fallback_emotion="excited"), "[sighs] Fine.")
 
     def test_s2_maps_to_official_tags(self) -> None:
-        for model in ("s2.1-pro", "s2-pro", "s2.1-pro-free"):
+        for model in ("s2.1-pro", "s2-pro"):
             out = prepare_tts_text("[giggling softly, playful] Wait, really? [gasps, excited] No way! [wave] Bye!",
                                    fish_model=model)
             self.assertEqual(out, "[giggling] Wait, really? [gasps] No way! [happy] Bye!", model)
@@ -217,6 +217,16 @@ class SynthesizeTtsTests(unittest.TestCase):
     def test_fish_drama3_body_keeps_directions(self) -> None:
         body = self._run_tts({"ttsProvider": "fish", "fishModel": "drama-3"}, "[giggling softly] Hehe, hi!")
         self.assertEqual(body["text"], "[giggling softly] Hehe, hi!")
+        self.assertEqual(body["latency"], "low")
+
+    def test_fish_s3_body_keeps_directions_and_uses_supported_latency(self) -> None:
+        for model, latency in (("s3-pro", "low"), ("s3-pro-free", None), ("s2.1-pro-free", None)):
+            with self.subTest(model=model):
+                body = self._run_tts({"fishModel": model, "fishReferenceId": "hikari-voice"},
+                                     "[giggling softly] Hehe, hi!")
+                self.assertEqual(body["text"], "[giggling softly] Hehe, hi!")
+                self.assertEqual(body["reference_id"], "hikari-voice")
+                self.assertEqual(body.get("latency"), latency)
 
     def test_fish_drama3_emotion_fallback(self) -> None:
         body = self._run_tts({"ttsProvider": "fish", "fishModel": "drama-3"}, "Hehe, hi!", emotion="smug")
@@ -242,6 +252,22 @@ class SynthesizeTtsTests(unittest.TestCase):
             self.assertIsNone(run(ai.synthesize_tts("hello")))
             ai.update_config({"ttsEnabled": True})
             self.assertIsNone(run(ai.synthesize_tts("[wave]")))      # nothing to say
+
+
+class BatchAsrTests(unittest.TestCase):
+    def test_push_to_talk_uses_transcribe_2_pro(self) -> None:
+        duplex = FishDuplexController()
+        client = mock.Mock(post=mock.AsyncMock(return_value=_FakeResp(data={"text": " What   causes thunder? "})))
+        with mock.patch.object(duplex, "_get_key", return_value="test-key"), \
+             mock.patch.object(ai_companion.http_pool, "client", return_value=client):
+            text = run(duplex.transcribe_audio(b"mic audio", "mic.wav", "audio/wav"))
+        self.assertEqual(text, "What causes thunder?")
+        request = client.post.call_args.kwargs
+        self.assertEqual(request["headers"]["model"], "transcribe-2-pro")
+        self.assertEqual(request["files"]["audio"], ("mic.wav", b"mic audio", "audio/wav"))
+        self.assertEqual(request["data"], {
+            "ignore_timestamps": "true", "language": "en", "diarize": "false", "tag_audio_events": "false",
+        })
 
 
 # --------------------------------------------------------------------------- screen vision

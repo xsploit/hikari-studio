@@ -269,6 +269,7 @@ PROSODY_NOD_GAP = 0.22         # min seconds between prosody micro-nods (shrinks
 BACKCHANNEL_COOLDOWN = (2.2, 4.5)
 BACKCHANNEL_DUR = 1.15         # seconds of the attentive brow / lean / micro-smile envelope
 BACKCHANNEL_SECOND_NOD = 0.34  # second, softer nod of the double-nod
+BARGE_LISTEN_SEC = 8.0         # after a barge-in she keeps "listening" until the viewer has been silent this long
 
 
 def prepare_idle_clip(data: dict[str, Any]) -> dict[str, Any]:
@@ -326,6 +327,7 @@ def validate_motion_clip(data: Any) -> dict[str, Any]:
     dur = data.get("duration", frames / float(fps))
     if isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(dur):
         raise ValueError("Motion clip has an invalid duration")
+    data["duration"] = float(dur)                 # callers read clip["duration"]: a clip saved without one gets frames / fps
     return data
 
 
@@ -533,6 +535,7 @@ class RigController:
         self._motion_loop: bool = True
         self._motion_mix: float = 0.85
         self._motion_playing: bool = False
+        self._motion_gen: int = 0                 # bumped by every load / play / stop (see _motion_sample)
 
         # Idle loop clip (head / body / drift offsets layered under everything; see prepare_idle_clip)
         self._idle_clip: dict[str, Any] | None = None
@@ -773,7 +776,7 @@ class RigController:
         now = time.perf_counter()
         with self.lock:
             self._barge_until = now + 0.65
-            self._barge_listen_until = now + 8.0
+            self._barge_listen_until = now + BARGE_LISTEN_SEC
             self._avert_until = 0.0
             self.sp_nod.v += 14.0
             self._istate = "listening"
@@ -944,12 +947,14 @@ class RigController:
             self._motion_loop = bool(loop)
             self._motion_mix = _clamp(_ff(mix, 0.85), 0.0, 1.0)
             self._motion_playing = True
+            self._motion_gen += 1                 # a frame still sampling the previous clip must not stop this one
         return {"id": data["id"], "name": data["name"], "duration": data["duration"], "hasAudio": data.get("hasAudio", False)}
 
     def update_motion_playback(self, playing: bool | None = None, loop: bool | None = None, mix: float | None = None) -> None:
         with self.lock:
             if playing is not None:
                 self._motion_playing = bool(playing)
+                self._motion_gen += 1
                 if playing:
                     self._motion_start = time.perf_counter()
             if loop is not None:
@@ -961,6 +966,7 @@ class RigController:
         with self.lock:
             self._motion_playing = False
             self._motion_clip = None
+            self._motion_gen += 1
 
     def set_idle_clip(self, clip_path: Path | None, phrase_sec: float = DEFAULT_PHRASE_SEC) -> dict[str, Any]:
         """Install (or clear, with None) the looping idle clip. Validates before touching live state."""
@@ -1060,8 +1066,11 @@ class RigController:
         f = el - i0
         return {k: tr[i0] * (1.0 - f) + tr[i1] * f for k, tr in clip["tracks"].items()}
 
-    def _motion_sample(self, clip: dict[str, Any], start: float, loop: bool, t_now: float) -> dict[str, float]:
-        """Linearly interpolated sample of every playable track at t_now (mouth tracks are never sampled)."""
+    def _motion_sample(self, clip: dict[str, Any], start: float, loop: bool, t_now: float,
+                       gen: int | None = None) -> dict[str, float]:
+        """Linearly interpolated sample of every playable track at t_now (mouth tracks are never sampled).
+        `gen` = the clip generation this frame snapshotted: a finished one-shot only stops playback while that
+        generation is still current, so it can never stop a clip that was started in the meantime."""
         tracks = clip["tracks"]
         n_f = int(clip["frames"])
         el = (t_now - start) * float(clip.get("fps", 60.0))
@@ -1070,7 +1079,8 @@ class RigController:
                 el = el % n_f
             else:
                 with self.lock:
-                    self._motion_playing = False
+                    if gen is None or gen == self._motion_gen:
+                        self._motion_playing = False
                 el = n_f - 1
         el = max(0.0, min(n_f - 1.0, el))
         i0 = int(el)
@@ -1231,13 +1241,17 @@ class RigController:
             if temp is None:
                 self._temp_action = None
             em_id = self._emote_id
-            em_el = t_now - self._emote_start
+            # The emote clock is read under the same lock trigger_emote() writes it under: t_now was sampled before
+            # this frame's lip-sync work, so an emote triggered since then would look "not started yet" (negative
+            # elapsed) and be dropped on the spot.
+            em_el = max(0.0, time.perf_counter() - self._emote_start)
             em_dur = self._emote_dur
-            if em_id and (em_el < 0.0 or em_el > em_dur):
+            if em_id and em_el > em_dur:
                 self._emote_id = ""
                 em_id = ""
             mx_t, my_t = self.mouse_x, self.mouse_y
             m_clip = self._motion_clip if self._motion_playing else None
+            m_gen = self._motion_gen
             m_start = self._motion_start
             m_loop = self._motion_loop
             m_mix = self._motion_mix
@@ -1534,9 +1548,17 @@ class RigController:
         barge_env = math.sin(min(1.0, barge_rem / 0.65) * math.pi) if barge_rem > 0.0 else 0.0
 
         # Auto-release barge-in "listening" back to "idle" after 8 s of silence so she never stays stuck leaning in.
-        if self._barge_listen_until > 0.0 and t_now >= self._barge_listen_until:
-            self._barge_listen_until = 0.0
-            if self._istate == "listening" and not self._user_vad.speaking:
+        # The deadline is only dropped when it has done its job: while the viewer is still talking it is pushed out
+        # (the 8 s count silence, from the end of their speech), and it is cleared when the idle transition really
+        # happens - or when something else took her out of "listening". Clearing it at expiry while VAD was active
+        # left nothing to act on once the viewer went quiet: she stayed leaning in for good.
+        if self._barge_listen_until > 0.0:
+            if self._istate != "listening":
+                self._barge_listen_until = 0.0
+            elif self._user_vad.active:
+                self._barge_listen_until = max(self._barge_listen_until, t_now + BARGE_LISTEN_SEC)
+            elif t_now >= self._barge_listen_until:
+                self._barge_listen_until = 0.0
                 self._istate = "idle"
                 istate = "idle"
 
@@ -1676,7 +1698,6 @@ class RigController:
         # 4.7 Body bounce springs (emote kicks, onset beats, plugins): real motion -> physics anchors respond
         bounce_y = self.sp_chest_y.step(0.0, dt, 9.0, 0.30)
         bounce_x = self.sp_chest_x.step(0.0, dt, 8.0, 0.32)
-        squash = self.sp_eye_jelly.step(0.0, dt, 18.0, 0.5)
         body_y += 2.4 * bounce_y
         head_y += 1.1 * bounce_y
         body_x += 1.8 * bounce_x
@@ -1734,6 +1755,8 @@ class RigController:
         self._prev_eye_x = eye_x
         self._prev_eye_y = eye_y
         self._prev_blink_active = self._blink_active
+        # Stepped after this frame's impulses (emote kick, saccade dart, blink rebound), so a bounce shows at once.
+        squash = self.sp_eye_jelly.step(0.0, dt, 18.0, 0.5)
 
         # Subtle diagonal Angle Z in XY corners (Kuroama Nxd1BVrg49w) + layered Body Z2 counter-sway (X8J0rtkEuSs)
         head_z += -_clamp((head_x / 30.0) * (head_y / 24.0), -1.0, 1.0) * 6.5
@@ -1794,8 +1817,11 @@ class RigController:
         ang_r = self.sp_brow_angle_r.step(ang_base + 0.25 * w_t * (0.4 + 0.6 * tr), dt, 6.0, 0.9)
 
         # 7.0 Motion Lab clip: one interpolated sample of every playable track (feeds 7, 8 and the rig-fx layer)
-        clip_s = self._motion_sample(m_clip, m_start, m_loop, t_now) if m_clip is not None else None
-        clip_rich = clip_s is not None and "ArmRGesture" in clip_s
+        clip_s = self._motion_sample(m_clip, m_start, m_loop, t_now, m_gen) if m_clip is not None else None
+        # Rich (v2) clips track each wrist on its own: a clip may carry only one of the two gesture tracks.
+        rich_r = clip_s is not None and "ArmRGesture" in clip_s
+        rich_l = clip_s is not None and "ArmLGesture" in clip_s
+        clip_rich = rich_r or rich_l
 
         # 7. Raised wave arms (manual / emote / temp action) + speech gestures
         auto_gest = bool(rig_cfg.get("autoGestureOnSpeech", True))
@@ -1835,8 +1861,9 @@ class RigController:
             else:
                 g_l_tgt += 0.14 * math.sin(t_now * 1.7 + 0.8)
 
-        if clip_rich:                                  # tracked wrist wave sway while raised
+        if rich_r:                                     # tracked wrist wave sway while raised (each side on its own)
             g_r_tgt += 0.6 * m_mix * clip_s["ArmRGesture"] * arm_r_pose
+        if rich_l:
             g_l_tgt += 0.6 * m_mix * clip_s["ArmLGesture"] * arm_l_pose
         arm_r_gest = _clamp(self.sp_arm_r_gest.step(g_r_tgt, dt, 14.0, 0.85), -0.48, 0.92)
         arm_l_gest = _clamp(self.sp_arm_l_gest.step(g_l_tgt, dt, 14.0, 0.85), -0.48, 0.92)
@@ -2444,8 +2471,6 @@ class RigController:
                 p["Chest Y"] = (_clamp(self.sp_fb_chest_y.step(cy_tgt, dt, 15.5, 0.26), -1.0, 1.0), 0.0)
             if "Chest X" in p:
                 p["Chest X"] = (_clamp(self.sp_fb_chest_x.step(cx_tgt, dt, 13.5, 0.28), -1.0, 1.0), 0.0)
-            if "Eye Jelly" in p:
-                p["Eye Jelly"] = (_clamp(0.6 * squash, -0.22, 0.22), 0.0)
             if "Mouth Spring" in p and m_spring is not None:
                 p["Mouth Spring"] = (m_spring, 0.0)
             self.sp_fb_arm_swing.v += jiggle * (-v_bx * 0.05) * dt * 12.0
@@ -2454,6 +2479,17 @@ class RigController:
                 p["Arm R Swing"] = (swing, 0.0)
             if "Arm L Swing" in p:
                 p["Arm L Swing"] = (swing, 0.0)
+        # Scripted eye squash (emote kick, saccade dart, blink rebound), zero at rest. It cannot go to "Eye Jelly":
+        # that parameter is the output of a native SimplePhysics driver (node 21501), and while engine physics runs
+        # puppet.update() overwrites the value written here before any binding is evaluated. It goes to "Eye Pulse",
+        # the un-driven twin core/vfx_rig.py adds with the same iris / highlight deform bindings (deforms of
+        # different parameters on one mesh add up, so the pulse rides on top of the physics jiggle). A puppet built
+        # before the twin existed keeps the old script fallback: Eye Jelly, only while the driver is off.
+        pulse = (_clamp(0.6 * squash, -0.22, 0.22), 0.0)
+        if "Eye Pulse" in p:
+            p["Eye Pulse"] = pulse
+        elif not physics_on and "Eye Jelly" in p:
+            p["Eye Jelly"] = pulse
         self._prev_body_x = body_x
         self._prev_body_y = body_y
         self._prev_breath = breath_val

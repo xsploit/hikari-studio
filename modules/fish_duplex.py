@@ -1,10 +1,12 @@
-"""Native Fish Audio Full-Duplex Agent (Drama 3 default / Live 3) & Fast Fish ASR (transcribe-1).
+"""Native Fish Audio Full-Duplex Agent (Drama 3 default / Live 3) & batch Fish ASR.
 Runs 100% inside Hikari Studio — no separate port 8766 app required.
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -15,6 +17,8 @@ from modules.ai_companion import DEFAULT_PERSONA, resolve_local_fish_key
 
 AGENT_API = "https://api.fish.audio/v1/agent"
 ASR_API = "https://api.fish.audio/v1/asr"
+REQUEST_TIMEOUT = 12.0
+AGENT_CACHE_TTL_SEC = 600.0
 
 AGENT_IDENTITIES = {
     "drama-3": {
@@ -75,6 +79,12 @@ class FishDuplexController:
         self._session_voice_id: str = ""         # voice the active call actually started with ("" = agent default)
         self.voice_synced: bool = False
         self.last_voice_note: str = ""
+        self._pending_start_tasks: set[asyncio.Task] = set()
+        self._closing: bool = False
+        self._agent_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+
+    def mark_closing(self) -> None:
+        self._closing = True
 
     # ------------------------------------------------------------------ voice (ai.fishReferenceId)
     @property
@@ -142,13 +152,23 @@ class FishDuplexController:
         self._persona = (persona or "").strip()[:MAX_PERSONA_CHARS] or DEFAULT_PERSONA
 
     def set_key_override(self, key: str) -> None:
-        self._key_override = (key or "").strip()
+        cleaned = (key or "").strip()
+        if cleaned != self._key_override:
+            self._key_override = cleaned
+            self._agent_cache.clear()
 
     def _get_key(self) -> str:
         k = self._key_override or resolve_local_fish_key()
         if not k:
             raise RuntimeError("Fish Audio API key not found. Set FISH_API_KEY or Documents/treblo/.env.local.")
         return k
+
+    def _key_tag(self) -> str:
+        try:
+            k = self._get_key()
+        except Exception:
+            return ""
+        return hashlib.sha256(k.encode("utf-8")).hexdigest()[:16]
 
     @property
     def active_session_id(self) -> str | None:
@@ -161,7 +181,7 @@ class FishDuplexController:
     async def _req(self, method: str, path: str, body: dict | None = None) -> dict[str, Any]:
         key = self._get_key()
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-        r = await http_pool.client().request(method, f"{AGENT_API}{path}", headers=headers, json=body, timeout=12.0)
+        r = await http_pool.client().request(method, f"{AGENT_API}{path}", headers=headers, json=body, timeout=REQUEST_TIMEOUT)
         data = None
         try:
             data = r.json()
@@ -176,7 +196,12 @@ class FishDuplexController:
             raise FishAgentHTTPError(r.status_code, f"Fish Agent API HTTP {r.status_code}{reason}")
         return data if isinstance(data, dict) else {}
 
-    async def _find_private_agent(self, mode: str) -> dict[str, Any]:
+    async def _find_private_agent(self, mode: str, *, force: bool = False) -> dict[str, Any]:
+        cache_key = (self._key_tag(), mode)
+        if not force:
+            cached = self._agent_cache.get(cache_key)
+            if cached is not None and (time.monotonic() - cached[0]) < AGENT_CACHE_TTL_SEC:
+                return dict(cached[1])
         ident = AGENT_IDENTITIES.get(mode, AGENT_IDENTITIES["drama-3"])
         listed = await self._req("GET", "/agents")
         agents = listed.get("agents", [])
@@ -186,13 +211,31 @@ class FishDuplexController:
             and a.get("description") == ident["description"]
             and a.get("public_enabled") is False
         ]
-        if len(matches) == 1:
-            return matches[0]
-        # Graceful fallback: match by private name if description slightly differs
-        by_name = [a for a in agents if a.get("name") == ident["name"] and a.get("public_enabled") is False]
-        if len(by_name) == 1:
-            return by_name[0]
-        raise RuntimeError(f"Private Fish agent '{ident['name']}' not found on this Fish account.")
+        found: dict[str, Any] | None = matches[0] if len(matches) == 1 else None
+        if found is None:
+            # Graceful fallback: match by private name if description slightly differs
+            by_name = [a for a in agents if a.get("name") == ident["name"] and a.get("public_enabled") is False]
+            if len(by_name) == 1:
+                found = by_name[0]
+        if found is None:
+            raise RuntimeError(f"Private Fish agent '{ident['name']}' not found on this Fish account.")
+        self._agent_cache[cache_key] = (time.monotonic(), dict(found))
+        return dict(found)
+
+    async def warm_agent(self, mode: str = "drama-3") -> bool:
+        """Best-effort pre-warm of TLS + private agent lookup so pressing Call starts without waiting on GET /agents."""
+        if self._closing:
+            return False
+        try:
+            self._get_key()
+        except Exception:
+            return False
+        mode = "live-3" if mode == "live-3" else "drama-3"
+        try:
+            await self._find_private_agent(mode)
+            return True
+        except Exception:
+            return False
 
     async def start_session(self, mode: str = "drama-3", persona: str | None = None,
                             override_persona: bool = True, voice_id: str | None = None) -> dict[str, Any]:
@@ -201,68 +244,159 @@ class FishDuplexController:
         sync_voice) as `overrides.voice_id` (neither modifies the saved agent). If Fish rejects an override
         (400/422) the voice override is dropped first, then the persona, so the call still starts."""
         mode = "live-3" if mode == "live-3" else "drama-3"
-        async with self._lock:
-            if persona is not None:
-                self.set_persona(persona)
-            if voice_id is not None:
-                self.set_voice(voice_id)
-            session_voice, session_persona = self._voice_id, self._persona
-            if self._active_session_id:
-                try:
-                    detail = await self._req("GET", f"/sessions/{quote(self._active_session_id, safe='')}")
-                    if detail.get("status") != "completed":
-                        await self._end_locked()
-                except Exception:
-                    self._active_session_id = None
+        if self._closing:
+            raise asyncio.CancelledError()
+        abandoned = {"flag": False}
 
-            agent = await self._find_private_agent(mode)
-            body: dict[str, Any] = {
-                "agent_id": agent["agent_id"],
-                "record_audio": False,
-                "tool_events": False,
-            }
-            self.persona_synced = False
-            self.voice_synced = False
-            self.last_persona_note = "persona override disabled"
-            want_persona = bool(override_persona and session_persona)
-            want_voice = bool(session_voice)
-            self.last_voice_note = "no voice id; agent's saved voice" if not want_voice else ""
-            # attempts: both overrides -> persona only -> voice only -> none (only the combinations that apply)
-            attempts: list[tuple[bool, bool]] = []
-            for p, v in ((want_persona, want_voice), (want_persona, False), (False, want_voice), (False, False)):
-                if (p, v) not in attempts:
-                    attempts.append((p, v))
-            session: dict[str, Any] = {}
-            rejected: list[int] = []
-            for i, (p, v) in enumerate(attempts):
-                overrides: dict[str, Any] = {}
-                if p:
-                    overrides["system_prompt"] = session_persona
-                if v:
-                    overrides["voice_id"] = session_voice
-                try:
-                    session = await self._req("POST", "/sessions", {**body, "overrides": overrides} if overrides else body)
-                except FishAgentHTTPError as exc:
-                    if exc.status not in (400, 422) or i == len(attempts) - 1:
-                        raise
-                    rejected.append(exc.status)
-                    continue
-                self.persona_synced, self.voice_synced = p, v
-                break
-            if want_persona:
-                self.last_persona_note = ("Hikari persona passed as overrides.system_prompt" if self.persona_synced else
-                                          f"Fish rejected persona override ({rejected[-1] if rejected else '?'}); "
-                                          "using the agent's saved prompt")
-            if want_voice:
-                self.last_voice_note = ("voice passed as overrides.voice_id" if self.voice_synced else
-                                        "Fish rejected the voice override; using the agent's saved voice "
-                                        "(allow voice_id in the agent's overrides_allowed)")
-            if not session.get("session_id") or session.get("transport") != "livekit":
-                raise RuntimeError("Fish did not return a LiveKit session token.")
-            self._active_session_id = str(session["session_id"])
-            self._session_voice_id = session_voice if self.voice_synced else ""
-            self._active_mode = mode
-            return session
+        async def _do_start() -> dict[str, Any]:
+            cur = asyncio.current_task()
+            try:
+                async with self._lock:
+                    if abandoned["flag"] or self._closing:
+                        raise asyncio.CancelledError()
+                    if persona is not None:
+                        self.set_persona(persona)
+                    if voice_id is not None:
+                        self.set_voice(voice_id)
+                    session_voice, session_persona = self._voice_id, self._persona
+                    if self._active_session_id:
+                        try:
+                            detail = await self._req("GET", f"/sessions/{quote(self._active_session_id, safe='')}")
+                            if detail.get("status") != "completed":
+                                await self._end_locked()
+                        except Exception:
+                            self._active_session_id = None
+                    if abandoned["flag"] or self._closing:
+                        raise asyncio.CancelledError()
+
+                    agent = await self._find_private_agent(mode)
+                    if abandoned["flag"] or self._closing:
+                        raise asyncio.CancelledError()
+                    body: dict[str, Any] = {
+                        "agent_id": agent["agent_id"],
+                        "record_audio": False,
+                        "tool_events": False,
+                    }
+                    self.persona_synced = False
+                    self.voice_synced = False
+                    self.last_persona_note = "persona override disabled"
+                    want_persona = bool(override_persona and session_persona)
+                    want_voice = bool(session_voice)
+                    self.last_voice_note = "no voice id; agent's saved voice" if not want_voice else ""
+                    # attempts: both overrides -> persona only -> voice only -> none (only the combinations that apply)
+                    attempts: list[tuple[bool, bool]] = []
+                    for p, v in ((want_persona, want_voice), (want_persona, False), (False, want_voice), (False, False)):
+                        if (p, v) not in attempts:
+                            attempts.append((p, v))
+                    session: dict[str, Any] = {}
+                    rejected: list[int] = []
+                    refreshed_agent = False
+                    for i, (p, v) in enumerate(attempts):
+                        if abandoned["flag"] or self._closing:
+                            raise asyncio.CancelledError()
+                        overrides: dict[str, Any] = {}
+                        if p:
+                            overrides["system_prompt"] = session_persona
+                        if v:
+                            overrides["voice_id"] = session_voice
+                        try:
+                            session = await self._req("POST", "/sessions", {**body, "overrides": overrides} if overrides else body)
+                        except FishAgentHTTPError as exc:
+                            if exc.status in (404, 410) and not refreshed_agent:
+                                refreshed_agent = True
+                                self._agent_cache.pop((self._key_tag(), mode), None)
+                                agent = await self._find_private_agent(mode, force=True)
+                                if abandoned["flag"] or self._closing:
+                                    raise asyncio.CancelledError()
+                                body["agent_id"] = agent["agent_id"]
+                                try:
+                                    session = await self._req("POST", "/sessions",
+                                                              {**body, "overrides": overrides} if overrides else body)
+                                except FishAgentHTTPError as exc2:
+                                    if exc2.status not in (400, 422) or i == len(attempts) - 1:
+                                        raise
+                                    rejected.append(exc2.status)
+                                    continue
+                                self.persona_synced, self.voice_synced = p, v
+                                break
+                            if exc.status not in (400, 422) or i == len(attempts) - 1:
+                                raise
+                            rejected.append(exc.status)
+                            continue
+                        self.persona_synced, self.voice_synced = p, v
+                        break
+                    if want_persona:
+                        self.last_persona_note = ("Hikari persona passed as overrides.system_prompt" if self.persona_synced else
+                                                  f"Fish rejected persona override ({rejected[-1] if rejected else '?'}); "
+                                                  "using the agent's saved prompt")
+                    if want_voice:
+                        self.last_voice_note = ("voice passed as overrides.voice_id" if self.voice_synced else
+                                                "Fish rejected the voice override; using the agent's saved voice "
+                                                "(allow voice_id in the agent's overrides_allowed)")
+                    if not session.get("session_id") or session.get("transport") != "livekit":
+                        raise RuntimeError("Fish did not return a LiveKit session token.")
+                    sid = str(session["session_id"])
+                    if abandoned["flag"] or self._closing:
+                        # Shutdown cancelled the waiting caller while Fish was creating the session:
+                        # record and end it immediately instead of leaving a remote session open.
+                        self._active_session_id = sid
+                        self._session_voice_id = ""
+                        await self._end_session_id_locked(sid)
+                        raise asyncio.CancelledError()
+                    self._active_session_id = sid
+                    self._session_voice_id = session_voice if self.voice_synced else ""
+                    self._active_mode = mode
+                    return session
+            finally:
+                if cur is not None:
+                    self._pending_start_tasks.discard(cur)
+
+        task = asyncio.ensure_future(_do_start())
+        self._pending_start_tasks.add(task)
+        task.add_done_callback(self._pending_start_tasks.discard)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            abandoned["flag"] = True
+            raise
+
+    async def _end_session_id_locked(self, sid: str) -> bool:
+        try:
+            await self._req("POST", f"/sessions/{quote(sid, safe='')}/end")
+        except FishAgentHTTPError as exc:
+            if exc.status in (404, 409, 410):
+                if self._active_session_id == sid:
+                    self._active_session_id = None
+                    self._session_voice_id = ""
+                return True
+            return False
+        except Exception:
+            return False
+        if self._active_session_id == sid:
+            self._active_session_id = None
+            self._session_voice_id = ""
+        return True
+
+    async def settle_and_end_all(self, timeout: float = REQUEST_TIMEOUT + 3.0) -> bool:
+        """Let already-dispatched start requests finish so any newly returned session_id can be ended."""
+        self._closing = True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, float(timeout))
+        pending_ok = True
+        pending = [t for t in list(self._pending_start_tasks) if not t.done()]
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.shield(asyncio.gather(*pending, return_exceptions=True)),
+                                       max(0.05, deadline - loop.time()))
+            except asyncio.TimeoutError:
+                pending_ok = False
+        rem = max(0.2, deadline - loop.time())
+        try:
+            res = await asyncio.wait_for(self.end_session(), rem)
+            ended_ok = isinstance(res, dict) and res.get("ended") is True
+        except Exception:
+            ended_ok = False
+        return pending_ok and ended_ok
 
     async def _end_locked(self) -> None:
         if not self._active_session_id:
@@ -317,14 +451,14 @@ class FishDuplexController:
         return {"ok": True, "agentId": agent["agent_id"], "mode": mode, "draftUpdated": True, "published": published}
 
     async def transcribe_audio(self, audio_bytes: bytes, filename: str = "mic.webm", mime: str = "audio/webm") -> str:
-        """Ultra-fast Fish Audio ASR (POST https://api.fish.audio/v1/asr, model: transcribe-1)."""
+        """Transcribe a single speaker with Fish Audio's batch ASR endpoint."""
         key = self._get_key()
         headers = {
             "Authorization": f"Bearer {key}",
-            "model": "transcribe-1",
+            "model": "transcribe-2-pro",
         }
         files = {"audio": (filename, audio_bytes, mime)}
-        data = {"ignore_timestamps": "true", "language": "en"}
+        data = {"ignore_timestamps": "true", "language": "en", "diarize": "false", "tag_audio_events": "false"}
         r = await http_pool.client().post(ASR_API, headers=headers, files=files, data=data, timeout=20.0)
         r.raise_for_status()
         payload = r.json()

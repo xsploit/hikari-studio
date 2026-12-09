@@ -96,14 +96,35 @@ class Spring2nd:
         self.y = float(value)
         self.v = 0.0
 
+    MAX_SUBSTEPS = 64
+
     def step(self, target: float, dt: float, omega: float, zeta: float) -> float:
+        if not (math.isfinite(target) and math.isfinite(dt) and math.isfinite(omega) and math.isfinite(zeta)):
+            # Non-finite input (NaN config / broken clock): never integrate it into the state
+            if math.isfinite(target):
+                self.y = float(target)
+            elif not math.isfinite(self.y):
+                self.y = 0.0
+            self.v = 0.0
+            return self.y
         dt = max(1e-4, min(0.05, dt))
-        # Sub-step twice for stability at high omega
-        h = dt * 0.5
-        for _ in range(2):
+        # Adaptive sub-steps (at least the classic 2): keep omega * h * max(1, zeta) <= 0.45 so the explicit
+        # integrator stays stable on a stalled frame (dt clamps to 50 ms) with a stiff / over-damped spring.
+        n = max(2, math.ceil(dt * abs(omega) * max(1.0, zeta) / 0.45))
+        if n > self.MAX_SUBSTEPS:
+            # Far stiffer than one frame can resolve: it has settled within the frame, so snap (bounded CPU)
+            self.y = float(target)
+            self.v = 0.0
+            return self.y
+        h = dt / n
+        for _ in range(n):
             acc = omega * omega * (target - self.y) - 2.0 * zeta * omega * self.v
             self.v += acc * h
             self.y += self.v * h
+        if not (math.isfinite(self.y) and math.isfinite(self.v)):
+            # Poisoned state (inf / NaN from an earlier blow-up or a direct write): recover on the target
+            self.y = float(target)
+            self.v = 0.0
         return self.y
 
 
@@ -611,6 +632,7 @@ class UserVoiceActivity:
 # ===========================================================================
 # Live engine
 # ===========================================================================
+STREAM_BUF_INITIAL_SEC = 8         # first allocation of a live streamed track's buffer (it doubles when full)
 
 class LiveLipSyncEngine:
     def __init__(self) -> None:
@@ -637,6 +659,9 @@ class LiveLipSyncEngine:
         self._cues: list[dict] | None = None
         self._track_id: str = ""
         self._duration: float = 0.0
+        self._stream_open: bool = False          # live streamed track (Fish HTTP raw PCM) still receiving audio
+        self._stream_buf: np.ndarray | None = None   # its backing store (capacity doubles; _pcm = the valid prefix)
+        self._play_gen: int = 0                  # bumped by every track start / stop
 
         # Live microphone ring buffer
         self._mic_stream = None
@@ -887,17 +912,92 @@ class LiveLipSyncEngine:
                 return 0.0                       # interrupted while decoding in worker thread: do not resurrect!
             self._play_gen = cur_gen + 1
             self._pcm = pcm
+            self._stream_buf = None
             self._sr = sr
             self._cues = cues
             self._play_start = time.perf_counter()
             self._playing = True
             self._track_id = track_id or wav_path.name
             self._duration = dur
+            self._stream_open = False
             self.cfg["holdViseme"] = ""
         return dur
 
-    def sync_playback_time(self, elapsed_sec: float) -> None:
+    # ------------------------------------------------------------------ live streamed PCM track
+    def begin_stream(self, rate: int, track_id: str = "stream", lead_sec: float = 0.0) -> int:
+        """Start a growing playback track for raw PCM that is still arriving (Fish HTTP `format: pcm`). The browser's
+        WebAudio queue plays the same blocks on the same timeline: track time 0 = now, the first block after
+        `lead_sec`, each block right after the previous one (or "now" after an underrun). Returns the generation
+        that `append_stream_pcm` / `end_stream` must quote (a barge-in bumps it, so late blocks are dropped)."""
+        rate = int(rate) if int(rate or 0) > 0 else 24000
         with self.lock:
+            gen = int(getattr(self, "_play_gen", 0)) + 1
+            self._play_gen = gen
+            lead = int(max(0.0, lead_sec) * rate)
+            # Zero-filled backing store, grown by doubling in append_stream_pcm: appending a block is amortized O(1)
+            # instead of re-copying the whole reply for every ~40 ms block.
+            self._stream_buf = np.zeros(max(lead, rate * STREAM_BUF_INITIAL_SEC), dtype=np.float32)
+            self._pcm = self._stream_buf[:lead]
+            self._sr = rate
+            self._cues = None
+            self._play_start = time.perf_counter()
+            self._playing = True
+            self._stream_open = True
+            self._track_id = track_id
+            self._duration = len(self._pcm) / float(rate)
+            self.cfg["holdViseme"] = ""
+        return gen
+
+    def append_stream_pcm(self, raw_s16le: bytes, gen: int, rate: int | None = None, gap_sec: float = 0.0) -> float:
+        """Append s16le mono samples to the live track (odd trailing byte ignored). `gap_sec` of silence goes first
+        (phrase breath). Returns the track time in seconds where this block starts, or -1.0 if the track was
+        stopped / replaced (generation mismatch)."""
+        n_even = len(raw_s16le) & ~1
+        samples = np.frombuffer(raw_s16le[:n_even], dtype="<i2").astype(np.float32) / 32768.0
+        with self.lock:
+            if not self._stream_open or self._pcm is None or gen != int(getattr(self, "_play_gen", 0)):
+                return -1.0
+            sr = self._sr
+            if rate and int(rate) != sr and len(samples) > 1:
+                n = int(round(len(samples) * sr / float(rate)))
+                samples = np.interp(np.linspace(0, len(samples) - 1, max(1, n)), np.arange(len(samples)),
+                                    samples).astype(np.float32)
+            have = len(self._pcm)
+            pad = int(max(0.0, gap_sec) * sr)
+            behind = int((time.perf_counter() - self._play_start) * sr) - (have + pad)
+            if behind > 0:
+                pad += behind                     # underrun: like the browser queue, this block starts "now"
+            start = (have + pad) / float(sr)
+            need = have + pad + len(samples)
+            buf = self._stream_buf
+            if buf is None or need > len(buf):
+                # Grow geometrically. Frames that already hold the old view keep reading the old (unchanged) array.
+                grown = np.zeros(max(need, 2 * (len(buf) if buf is not None else 0)), dtype=np.float32)
+                grown[:have] = self._pcm
+                buf = self._stream_buf = grown
+            buf[have + pad:need] = samples        # (the pad itself is already zero: nothing was written past `have`)
+            self._pcm = buf[:need]
+            self._duration = len(self._pcm) / float(sr)
+            self._playing = True
+        return start
+
+    def end_stream(self, gen: int) -> None:
+        """No more blocks for this track: playback ends when its last sample has played."""
+        with self.lock:
+            if gen == int(getattr(self, "_play_gen", 0)):
+                self._stream_open = False
+
+    def stream_active(self, gen: int | None = None) -> bool:
+        with self.lock:
+            return self._stream_open and (gen is None or gen == int(getattr(self, "_play_gen", 0)))
+
+    def sync_playback_time(self, elapsed_sec: float, track_id: str | None = None) -> None:
+        """Re-anchor the playing track on the browser's audio clock. `track_id` (the `stream` a viewer echoes from
+        the speech / pcm_start event) must name the track that is playing now: a late report about the previous
+        reply never drags the new one's mouth off its audio. Untagged reports keep working (older pages)."""
+        with self.lock:
+            if track_id is not None and track_id != self._track_id:
+                return
             if self._playing and self._pcm is not None:
                 self._play_start = time.perf_counter() - max(0.0, float(elapsed_sec))
 
@@ -905,7 +1005,9 @@ class LiveLipSyncEngine:
         with self.lock:
             self._play_gen = int(getattr(self, "_play_gen", 0)) + 1
             self._playing = False
+            self._stream_open = False
             self._pcm = None
+            self._stream_buf = None
             self._cues = None
             self._track_id = ""
             self._duration = 0.0
@@ -981,9 +1083,14 @@ class LiveLipSyncEngine:
 
     def is_speaking(self) -> bool:
         with self.lock:
+            now = time.perf_counter()
+            # The playback clock keeps moving even when no view needs a lip-sync frame.
+            playing = self._playing and (
+                self._stream_open or (self._pcm is not None and now - self._play_start < len(self._pcm) / self._sr)
+            )
             return (
-                self._playing
-                or (time.perf_counter() - self._fish_last_rx) < 0.35
+                playing
+                or (now - self._fish_last_rx) < 0.35
                 or (bool(self.cfg.get("micEnabled")) and self.live_rms > float(self.cfg["noiseGate"]))
             )
 
@@ -1273,6 +1380,7 @@ class LiveLipSyncEngine:
             sr = self._sr
             cues = self._cues
             play_start = self._play_start
+            play_gen = int(getattr(self, "_play_gen", 0))
             mic_on = bool(cfg.get("micEnabled"))
             mic_ring = self._mic_ring.copy() if mic_on else None
             mic_pos = self._mic_pos
@@ -1314,7 +1422,16 @@ class LiveLipSyncEngine:
             elapsed = time.perf_counter() - play_start
             if elapsed >= len(pcm) / float(sr):
                 with self.lock:
-                    self._playing = False
+                    # Only the track this frame snapshotted may be retired: a newer one that started since the
+                    # snapshot (next phrase / next reply) keeps playing. A live stream waiting for its next block
+                    # stays "speaking". And the decision is re-made on the track as it is NOW, not on this frame's
+                    # snapshot: the producer may have appended the reply's last block and closed the stream (same
+                    # generation) since then - or audio_sync may have moved the anchor - and that tail still has
+                    # to be lip-synced.
+                    if play_gen == int(getattr(self, "_play_gen", 0)) and not self._stream_open:
+                        cur = self._pcm
+                        if cur is None or (time.perf_counter() - self._play_start) >= len(cur) / float(self._sr):
+                            self._playing = False
             else:
                 idx = int(elapsed * sr)
                 pros_frame, pros_sr = pcm[max(0, idx - int(PROSODY_WINDOW_SEC * sr)):idx], sr

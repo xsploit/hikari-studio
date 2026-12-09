@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -392,6 +393,36 @@ def test_engine_switch(tmp: Path) -> None:
         check("engine. switch back to Hikari", eng.param_names == hk_names)
         after = {p: sha(p) for p in (hk_copy, HIYORI)}
         check("engine. switch_model never replaces / overwrites files on disk", before == after and bad.exists())
+
+        previous = eng._proc
+        try:
+            eng.reload_model(bad)
+            check("engine. malformed Look candidate is rejected", False)
+        except RuntimeError:
+            check("engine. malformed Look candidate leaves the running process and file intact",
+                  eng._proc is previous and eng.param_names == hk_names and sha(hk_copy) == before[hk_copy])
+
+        candidate = tmp / "look.inp"
+        shutil.copyfile(HIYORI, candidate)
+        try:
+            with eng.prepare_reload(candidate) as install:
+                candidate.unlink()
+                install()
+            check("engine. missing prepared file rejects installation", False)
+        except FileNotFoundError:
+            check("engine. failed file replacement preserves the old renderer and canonical file",
+                  eng._proc is previous and eng.param_names == hk_names and sha(hk_copy) == before[hk_copy])
+
+        shutil.copyfile(HIYORI, candidate)
+        with eng.prepare_reload(candidate) as install:
+            pose = pa.inspect_puppet(hk_copy, "Hikari")
+            pkt = eng.render_packet(1 / 60, pose.recommended_camera, default_config()["shader"], True, pose.param_defaults)
+            check("engine. the current puppet still renders with the replacement ready",
+                  eng._proc is previous and eng.param_names == hk_names and len(pkt) > 1000)
+            install()
+        check("engine. prepared Look is installed at the canonical path and the old child exits",
+              eng._proc is not previous and previous.poll() is not None and eng.param_names != hk_names
+              and eng.model_path == hk_copy and sha(hk_copy) == before[HIYORI] and not candidate.exists())
     finally:
         eng.stop()
 
@@ -745,13 +776,14 @@ async def test_http(tmp: Path) -> None:
             self.model_path = Path(target)
             self._load(target)
 
-        def reload_model(self, candidate: Path) -> None:
-            self.reloads += 1
-            previous = self.model_path
-            self.model_path = candidate
-            self._load(candidate)
-            candidate.replace(previous)
-            self.model_path = previous
+        @contextmanager
+        def prepare_reload(self, candidate: Path):
+            def install() -> None:
+                self.reloads += 1
+                self._load(candidate)
+                candidate.replace(self.model_path)
+
+            yield install
 
     class FakeCustomizer:
         builds = 0
@@ -775,6 +807,8 @@ async def test_http(tmp: Path) -> None:
         _finish_switch = S._finish_switch
         select_model = S.select_model
         apply_customizer = S.apply_customizer
+        _apply_customizer = S._apply_customizer
+        spawn = S.spawn
         _reload_customizer = S._reload_customizer
         sync_rig_flags = S.sync_rig_flags
         param_inspector = S.param_inspector
@@ -791,6 +825,8 @@ async def test_http(tmp: Path) -> None:
             self._frame_lock = threading.Lock()
             self._model_lock = asyncio.Lock()
             self._customizer_lock = asyncio.Lock()
+            self._bg_tasks = set()
+            self._shutting_down = False
             self.active_model_id = "hikari"
             self._shutdown_task = None
             self._fish_ended_on_shutdown = True
@@ -908,6 +944,44 @@ async def test_http(tmp: Path) -> None:
                   sha(lib / "Mao.inp") == mao_sha and not list(tmp.glob("*.pending.inp")))
             r = await cl.post("/api/customizer/apply", json={"hairColor": "#ff77cc"})
             check("http. customizer with Hikari live uses reload_model (unchanged path)", r.status == 200 and rt.engine.reloads == 1)
+
+            def fail_activate_hiyori(model_id, path):
+                if model_id == "Hiyori":
+                    rt.engine.fail_next = True  # the engine's rollback to Hikari fails too
+                    raise RuntimeError("fixture could not map the library rig")
+                return rt_activate(model_id, path)
+
+            rt_activate = rt._activate_meta
+            rt._activate_meta = fail_activate_hiyori
+            r = await cl.post("/api/models/select", json={"id": "Hiyori"})
+            check("http. double switch failure leaves renderer on the library path and Hikari still selected",
+                  r.status == 500 and rt.active_model_id == "hikari" and rt.engine.model_path == lib / "Hiyori.inp")
+            r = await cl.post("/api/customizer/apply", json={"hairColor": "#ff88cc"})
+            check("http. Look recovers the Hikari engine path without overwriting the library file",
+                  r.status == 200 and rt.engine.model_path == hk_file and sha(lib / "Hiyori.inp") == lib_before["Hiyori.inp"]
+                  and rt.engine.reloads == 1)
+            rt._activate_meta = rt_activate
+
+            @contextmanager
+            def reload_during_shutdown(_candidate):
+                def install():
+                    rt._shutting_down = True
+                    raise RuntimeError("renderer stopped during the swap")
+                yield install
+
+            prepare_reload = rt.engine.prepare_reload
+            rt.engine.prepare_reload = reload_during_shutdown
+            try:
+                r = await cl.post("/api/customizer/apply", json={"hairColor": "#ff99cc"})
+                check("http. a Look swap interrupted by shutdown returns 503 and drops the candidate",
+                      r.status == 503 and (await r.json()).get("error") == "Hikari Studio is shutting down"
+                      and not list(tmp.glob("*.pending.inp")), r.status)
+                for endpoint in ("apply", "upload-vrm", "upload-eye", "upload-front-hair"):
+                    r = await cl.post(f"/api/customizer/{endpoint}")
+                    check(f"http. shutdown declines new Look requests at {endpoint}", r.status == 503, r.status)
+            finally:
+                rt._shutting_down = False
+                rt.engine.prepare_reload = prepare_reload
 
             # import: .inp upload
             fd = FormData()

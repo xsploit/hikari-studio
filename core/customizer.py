@@ -6,11 +6,15 @@
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import struct
 from typing import Any
+import uuid
 
 import cv2
 import numpy as np
@@ -1900,6 +1904,10 @@ def _tune_arm_and_mouth_rig(header: bytes) -> bytes:
 
 class CharacterCustomizer:
     """Caches base 4x-upscaled textures in RAM so applying ANY eye/hair/outfit tweak rebuilds the INP in ~0.25s!"""
+    # Premultiplied-image cache size. The HD parts are ~14 fixed keys; every uploaded custom front-hair image is a
+    # NEW file (new key, several MB premultiplied), so without a bound the cache grew by one image per upload.
+    PREMUL_CACHE_MAX = 24
+
     def __init__(self, src_inp: Path, cache_dir: Path, vrm_assets_dir: Path) -> None:
         self.src_inp = src_inp
         self.cache_dir = cache_dir
@@ -1928,9 +1936,13 @@ class CharacterCustomizer:
         mtime = img_path.stat().st_mtime
         cached = self._premul_cache.get(img_path)
         if cached is not None and cached[0] == mtime:
+            self._premul_cache[img_path] = self._premul_cache.pop(img_path)     # most recently used goes last
             return cached[1]
         data = _straight_png_to_premul(img_path)
+        self._premul_cache.pop(img_path, None)
         self._premul_cache[img_path] = (mtime, data)
+        while len(self._premul_cache) > self.PREMUL_CACHE_MAX:                  # least recently used goes first
+            self._premul_cache.pop(next(iter(self._premul_cache)))
         return data
 
     def _cached_header(self, tag: tuple[Any, ...], header: bytes, build: Any) -> bytes:
@@ -2012,10 +2024,57 @@ class CharacterCustomizer:
                 self.vrm_eyes["hi_l"] = hl
             return
         if DEFAULT_VRM_PATH.exists():
-            self.vrm_eyes = extract_vrm_eye_assets(DEFAULT_VRM_PATH, self.vrm_assets_dir)
+            self.import_vrm(DEFAULT_VRM_PATH)
 
     def import_vrm(self, vrm_path: Path) -> dict[str, str]:
-        self.vrm_eyes = extract_vrm_eye_assets(vrm_path, self.vrm_assets_dir)
+        """Staged install with rollback. The eye images are extracted into a private staging folder and every one of
+        them is fully decoded there; only a complete, valid set is published. Publishing is all-or-nothing: the live
+        files of the previous set (irises AND highlights) are first parked in staging, then the new files are moved
+        in; if any of those steps fails, what was moved in is removed and the parked files go back. So neither a VRM
+        that fails half-way (no iris, empty alpha, broken image) nor an I/O error between the first and the second
+        eye can leave one new eye next to one old eye. Highlights the new VRM does not have stay removed, so a
+        restart never pairs its irises with the previous model's highlights."""
+        stage = self.vrm_assets_dir / f".staging-{uuid.uuid4().hex[:8]}"
+        try:
+            staged = extract_vrm_eye_assets(vrm_path, stage)
+            if not {"iris_r", "iris_l"} <= staged.keys():
+                raise ValueError("VRM eye extraction is incomplete.")
+            for p in staged.values():
+                with Image.open(p) as im:
+                    im.load()                              # a truncated / undecodable file fails here, in staging
+                    if im.size[0] < 8 or im.size[1] < 8:
+                        raise ValueError("VRM eye image is too small.")
+            previous = stage / "previous"
+            previous.mkdir()
+            parked: list[tuple[Path, Path]] = []           # (live path, where it is parked)
+            installed: list[Path] = []
+            live: dict[str, Path] = {}
+            try:
+                for name in ("vrm_iris_r.png", "vrm_iris_l.png", "vrm_hi_r.png", "vrm_hi_l.png"):
+                    cur = self.vrm_assets_dir / name
+                    if cur.exists():
+                        os.replace(cur, previous / name)
+                        parked.append((cur, previous / name))
+                for key, p in staged.items():
+                    dest = self.vrm_assets_dir / p.name
+                    os.replace(p, dest)
+                    installed.append(dest)
+                    live[key] = dest
+            except BaseException:
+                for dest in installed:                     # roll back: the previous set returns as a whole
+                    try:
+                        dest.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                for cur, bak in parked:
+                    try:
+                        os.replace(bak, cur)
+                    except OSError:
+                        pass
+                raise
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        self.vrm_eyes = live
         return {k: str(v) for k, v in self.vrm_eyes.items()}
 
     def _ensure_base_hd(self) -> list[tuple[int, bytes]]:
@@ -2023,9 +2082,14 @@ class CharacterCustomizer:
             return self._base_hd_textures
         base_file = self.cache_dir / "Hikari-v28-BaseHD-v5.inp"
         if base_file.exists() and base_file.stat().st_mtime >= self.src_inp.stat().st_mtime:
-            _, texs, _ = _unpack_inp(base_file)
-            self._base_hd_textures = texs
-            return texs
+            try:
+                _, texs, _ = _unpack_inp(base_file)
+                if len(texs) != len(self._raw_textures):
+                    raise ValueError("texture count mismatch")
+                self._base_hd_textures = texs
+                return texs
+            except Exception as exc:              # unreadable cache (e.g. cut short by a crash): rebuild it below
+                print(f"[Hikari Studio] Base HD cache unreadable ({exc.__class__.__name__}) - rebuilding", flush=True)
 
         out = []
         for idx, (ttype, tdata) in enumerate(self._raw_textures):
@@ -2052,7 +2116,14 @@ class CharacterCustomizer:
                     ref_size = Image.open(io.BytesIO(out[dst_l][1])).size
                     out[dst_l] = (0, _mirror_premul_png_h(r_png, target_size=ref_size))
 
-        base_file.write_bytes(_pack_inp(self._header_json, out, self._trailing))
+        # Atomic: written next to the cache, then renamed over it. A crash / full disk mid-write can no longer leave
+        # a truncated cache with a fresh mtime that every later start would trust.
+        tmp = base_file.with_name(f"{base_file.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_bytes(_pack_inp(self._header_json, out, self._trailing))
+            os.replace(tmp, base_file)
+        finally:
+            tmp.unlink(missing_ok=True)
         self._base_hd_textures = out
         return out
 
@@ -2294,3 +2365,98 @@ class CharacterCustomizer:
         tmp.write_bytes(_pack_inp(header, out_texs, self._trailing))
         tmp.replace(out_inp)
         return out_inp
+
+
+CUSTOM_MODEL_CACHE_VERSION = 1
+
+
+def _custom_model_meta_path(out_inp: Path) -> Path:
+    return out_inp.with_name(f"{out_inp.name}.meta.json")
+
+
+def custom_model_fingerprint(src_inp: Path, vrm_assets_dir: Path, cfg: dict[str, Any]) -> str:
+    """Deterministic hash of customizer config, code files, and all texture/model inputs."""
+    norm_cfg = {**DEFAULT_CUSTOMIZER_CFG, **(cfg or {})}
+    custom_dir = Path(__file__).resolve().parent
+    candidates: list[tuple[str, Path]] = [
+        ("src_inp", src_inp),
+        ("customizer.py", custom_dir / "customizer.py"),
+        ("vfx_rig.py", custom_dir / "vfx_rig.py"),
+        ("wardrobe.py", custom_dir / "wardrobe.py"),
+        ("texture_upscaler.py", custom_dir / "texture_upscaler.py"),
+        ("front_hair", DEFAULT_FRONT_HAIR_HD),
+        ("back_hair", DEFAULT_BACK_HAIR_HD),
+        ("collar", COLLAR_PREVIEW_INP),
+    ]
+    for name in ("vrm_iris_r.png", "vrm_iris_l.png", "vrm_hi_r.png", "vrm_hi_l.png"):
+        candidates.append((f"vrm/{name}", vrm_assets_dir / name))
+    for prefix, folder, pattern in (
+        ("hd_parts", HD_PARTS_DIR, "*.png"),
+        ("hd_wave", HD_WAVE_DIR, "*.png"),
+        ("wardrobe", ASSETS_DIR / "wardrobe", "*"),
+    ):
+        if folder.is_dir():
+            for p in sorted(folder.glob(pattern)):
+                if p.is_file():
+                    candidates.append((f"{prefix}/{p.name}", p))
+    for key in ("customEyePath", "customFrontHairPath"):
+        raw = str(norm_cfg.get(key) or "").strip()
+        if raw:
+            candidates.append((key, Path(raw)))
+
+    files: list[list[Any]] = []
+    for label, path in candidates:
+        try:
+            st = path.stat()
+            if path.is_file():
+                files.append([label, st.st_mtime_ns, st.st_size])
+            else:
+                files.append([label, None, None])
+        except OSError:
+            files.append([label, None, None])
+
+    payload = json.dumps({"v": CUSTOM_MODEL_CACHE_VERSION, "cfg": norm_cfg, "files": files},
+                         sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def custom_model_cache_valid(out_inp: Path, src_inp: Path, vrm_assets_dir: Path, cfg: dict[str, Any]) -> bool:
+    """True when `out_inp` exists, has a valid TRNSRTS header, and matches the current config & inputs."""
+    try:
+        meta_path = _custom_model_meta_path(out_inp)
+        if not out_inp.is_file() or not meta_path.is_file():
+            return False
+        with out_inp.open("rb") as fh:
+            if fh.read(8) != b"TRNSRTS\x00":
+                return False
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or meta.get("version") != CUSTOM_MODEL_CACHE_VERSION:
+            return False
+        st = out_inp.stat()
+        if meta.get("out_size") != st.st_size or meta.get("out_mtime_ns") != st.st_mtime_ns:
+            return False
+        return meta.get("fingerprint") == custom_model_fingerprint(src_inp, vrm_assets_dir, cfg)
+    except Exception:
+        return False
+
+
+def write_custom_model_cache_meta(out_inp: Path, src_inp: Path, vrm_assets_dir: Path, cfg: dict[str, Any]) -> None:
+    """Persist cache sidecar metadata atomically alongside `out_inp` (best-effort)."""
+    try:
+        st = out_inp.stat()
+        fp = custom_model_fingerprint(src_inp, vrm_assets_dir, cfg)
+        meta = {
+            "version": CUSTOM_MODEL_CACHE_VERSION,
+            "fingerprint": fp,
+            "out_size": st.st_size,
+            "out_mtime_ns": st.st_mtime_ns,
+        }
+        meta_path = _custom_model_meta_path(out_inp)
+        tmp = meta_path.with_name(f"{meta_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, meta_path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError:
+        pass

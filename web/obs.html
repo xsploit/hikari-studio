@@ -13,13 +13,16 @@
   <script type="module">
     import { AvatarGLRenderer } from '/static/js/stage.js';
     const canvas = document.getElementById('avatar-canvas');
-    const glr = new AvatarGLRenderer(canvas);
+    const glr = new AvatarGLRenderer(canvas, { preserveDrawingBuffer: true });
     const params = new URLSearchParams(location.search);
+    const voice = params.get('voice') === '1' ? new Audio() : null;
+    if (voice) document.body.appendChild(voice);
     let stageCfg = { avatarX: 0.5, avatarY: 0.0, avatarScale: 1.0, room: 'transparent' };
     let ws = null;
     let reconnectTimer = null;
     let sawConfigSync = false;   // once the server broadcasts config_sync, the fallback resync stops for good
     let resyncTimer = null;
+    let stageRev = 0;            // bumped by every stage update (and every snapshot request): see syncState()
 
     // Framing (avatarX / avatarY / avatarScale) is read on every frame from stageCfg; room drives the chroma backdrop.
     function applyStage(stage) {
@@ -30,8 +33,12 @@
     }
 
     async function syncState() {
+      // An HTTP snapshot is only applied if nothing newer arrived while it was in flight: a live config_sync (or a
+      // later snapshot request) supersedes it, so a slow answer can never put the framing back to an older state.
+      const rev = ++stageRev;
       try {
         const st = await (await fetch('/api/state', { cache: 'no-store' })).json();
+        if (rev !== stageRev) return;
         applyStage(st?.config?.stage);
       } catch { /* server restarting — the socket reconnect will retry */ }
     }
@@ -51,7 +58,7 @@
     function connectWs() {
       try { ws?.close(); } catch {}
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const sock = new WebSocket(`${proto}//${location.host}/ws`);
+      const sock = new WebSocket(`${proto}//${location.host}/ws?view=obs${voice ? '&voice=1' : ''}`);
       ws = sock;
       sock.binaryType = 'arraybuffer';
       sock.onopen = () => { syncState(); }; // resync framing after every (re)connect
@@ -62,14 +69,22 @@
           if (msg.type === 'config_sync') {
             sawConfigSync = true;
             clearTimeout(resyncTimer);
+            stageRev++;                        // newer than any /api/state answer still in flight
             applyStage(msg.config?.stage);
+          } else if (msg.type === 'model_changed') {
+            glr.dropPending();                 // never draw a queued frame of the puppet that just left the stage
+          } else if (voice && msg.type === 'speech' && /^\/uploads\/audio\/tts_[a-zA-Z0-9_-]+\.wav$/.test(msg.audioUrl)) {
+            voice.src = msg.audioUrl;
+            voice.play().catch(() => {});
+          } else if (voice && msg.type === 'interrupt') {
+            voice.pause();
           }
           return;
         }
         await glr.drawPacket(ev.data, stageCfg, 0, 0);
       };
       sock.onerror = () => { try { sock.close(); } catch {} };
-      sock.onclose = () => { if (ws === sock) scheduleReconnect(); };
+      sock.onclose = () => { if (ws === sock) { voice?.pause(); scheduleReconnect(); } };
     }
 
     document.addEventListener('visibilitychange', () => { if (!document.hidden) syncState(); });

@@ -18,6 +18,10 @@ HOOK_NAMES = (
     "on_user_message",        # (ctx, payload: dict[str, Any]) -> None
     "on_ai_reply",            # (ctx, payload: dict[str, Any]) -> None
     "on_external_trigger",    # (ctx, payload: dict[str, Any]) -> dict | None
+    "on_twitch_message_approved",  # (ctx, payload: dict[str, Any]) -> None
+    "on_studio_start",        # (ctx, None) -> None
+    "on_studio_stop",         # (ctx, None) -> None
+    "on_prompt_context",      # (ctx, payload: dict[str, Any]) -> str | None
 )
 
 
@@ -54,6 +58,11 @@ class HookRegistry:
             for e in lst:
                 if e.plugin_id == plugin_id:
                     e.enabled = enabled
+
+    def has_enabled(self, hook_name: str) -> bool:
+        """True when at least one enabled handler is registered for the hook (a provider exists, whatever it
+        would answer). The context harness uses it to tell "no provider" from "provider says: nothing current"."""
+        return any(e.enabled for e in self._hooks.get(hook_name, ()))
 
     def emit_sync(self, hook_name: str, ctx: Any, data: Any) -> None:
         """Zero-allocation hot-path dispatcher for 60 FPS frame & shader hooks."""

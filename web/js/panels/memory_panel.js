@@ -472,6 +472,12 @@ export function renderMemoryPanel(store) {
         checked: mem.persistHistory ?? true, onChange: (v) => set({ persistHistory: v }) }),
       toggle({ label: 'Auto-remember facts', desc: 'Extract preferences, projects, and details immediately — no sleep cycle needed',
         checked: mem.autoExtract ?? true, onChange: (v) => set({ autoExtract: v }) }),
+      toggle({ label: 'Private running notes',
+        desc: 'Summarize older private chat and voice turns in the background through AI Gateway.',
+        checked: mem.notesEnabled === true, onChange: (v) => set({ notesEnabled: v }) }),
+      toggle({ label: 'On-air history',
+        desc: 'Save Hikari’s Twitch replies, commentary, and confirmed game results separately.',
+        checked: mem.onAirLedger ?? true, onChange: (v) => set({ onAirLedger: v }) }),
       slider({ label: 'Context window', desc: 'Recent turns reloaded when Hikari starts', min: 4, max: 60, step: 2,
         value: mem.historyTurns ?? 24, def: 24, suffix: ' turns', onInput: (v) => set({ historyTurns: v }) }),
       more({ id: 'memory.advanced', title: 'Advanced', desc: 'Embedding provider and recall depth' }, [

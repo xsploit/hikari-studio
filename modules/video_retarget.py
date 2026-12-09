@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any
+import uuid
 
 import cv2
 import numpy as np
@@ -317,8 +319,18 @@ def _open_video(video_path: Path) -> tuple[cv2.VideoCapture, float, int]:
 def analyze_video(video_path: Path, max_seconds: float = MAX_SECONDS) -> dict[str, Any]:
     """Track a clip. Returns per-source-frame tracks, overlay geometry and tracker metrics."""
     cap, fps, _total = _open_video(Path(video_path))
+    try:
+        return _analyze_capture(cap, fps, max_seconds)
+    finally:
+        cap.release()       # on every exit path: a tracker error must not keep the (uploaded temp) file open
+
+
+def _analyze_capture(cap: cv2.VideoCapture, fps: float, max_seconds: float) -> dict[str, Any]:
     max_frames = int(round(fps * max_seconds))
-    frames_small: list[np.ndarray] = []        # 1/4-res masks for the arm pass (static background)
+    # Arm pass, static background: per-pixel count of the frames whose 1/4-res arm mask was set. Accumulated while
+    # the frames stream by, instead of keeping every mask and stacking them as float32 afterwards (that stack
+    # alone was ~2.7 GiB for a 3-minute clip at 60 fps).
+    static_hits: np.ndarray | None = None
     hand_cands: list[list[tuple[float, float, float]]] = []   # per frame: (hand x, hand top y, sharpness)
     edge_ref = 1.0                             # the subject's own edge sharpness (seed face)
     geo: list[dict[str, Any] | None] = []
@@ -395,8 +407,7 @@ def analyze_video(video_path: Path, max_seconds: float = MAX_SECONDS) -> dict[st
             for k in raw:
                 raw[k].append(float("nan"))
             geo.append(None)
-            frames_small.append(np.zeros((AH // 4, ANALYSIS_W // 4), np.uint8))
-            hand_cands.append([])
+            hand_cands.append([])                      # (no arm mask before the lock: it counts as all-zero)
             idx += 1
             continue
 
@@ -404,6 +415,7 @@ def analyze_video(video_path: Path, max_seconds: float = MAX_SECONDS) -> dict[st
         mx, my = seed["mid"]
 
         # ---- face lock
+        frame_locked = True                            # the seed frame is the reference itself
         if idx != seed["frame"]:
             M_new, okf = face_lock.track(prev_gray, gray, M_f)
             cur_inl = face_lock.last_inliers if okf else 0
@@ -428,6 +440,7 @@ def analyze_video(video_path: Path, max_seconds: float = MAX_SECONDS) -> dict[st
                 face_lock.last_inliers = max(face_lock.last_inliers, cur_inl)
             if not okf:
                 lost += 1
+            frame_locked = bool(okf)
             M_f = M_new
             if torso_lock is not None:
                 M_t, _okt = torso_lock.track(prev_gray, gray, M_t)   # miss -> KLT prediction, re-refined next frame
@@ -441,7 +454,7 @@ def analyze_video(video_path: Path, max_seconds: float = MAX_SECONDS) -> dict[st
         raw["cy"].append(fcy)
         raw["scale"].append(scale)
         raw["roll"].append(rot)
-        raw["locked"].append(1.0)
+        raw["locked"].append(1.0 if frame_locked else 0.0)     # per frame: a lost frame coasts on the prediction
 
         # ---- canonical (reference-space) face measurements
         canon = cv2.warpAffine(bgr, M_f, (ANALYSIS_W, AH), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
@@ -545,7 +558,11 @@ def analyze_video(video_path: Path, max_seconds: float = MAX_SECONDS) -> dict[st
                     -rot, 0, 360, 0, -1)
         ncx, ncy = _apply(M_f, mx, my + 1.2 * d)
         cv2.rectangle(sk_full, (int(ncx - 0.75 * d * scale), int(ncy)), (int(ncx + 0.75 * d * scale), AH), 0, -1)
-        frames_small.append(cv2.resize(sk_full, (ANALYSIS_W // 4, AH // 4), interpolation=cv2.INTER_AREA))
+        small = cv2.resize(sk_full, (ANALYSIS_W // 4, AH // 4), interpolation=cv2.INTER_AREA)
+        if static_hits is None:                        # sized by the first locked frame (as the stack was)
+            static_hits = np.zeros(small.shape, np.int32)
+        if small.shape == static_hits.shape:           # a frame of another size counts as all-zero
+            static_hits += small > 0
         # hand candidates: skin blobs with the subject's crisp outline (blurred / bokeh background lamps fail)
         cands = []
         nn, lab, st, cen = cv2.connectedComponentsWithStats(sk_full, 8)
@@ -573,7 +590,6 @@ def analyze_video(video_path: Path, max_seconds: float = MAX_SECONDS) -> dict[st
             "scale": scale,
         })
         idx += 1
-    cap.release()
 
     n = len(geo)
     if n < 4:
@@ -677,9 +693,8 @@ def analyze_video(video_path: Path, max_seconds: float = MAX_SECONDS) -> dict[st
         shrug = np.zeros(n)
 
     # ---- arms (post pass): remove static skin-coloured background, then hand elevation per side
-    stack = np.stack([m if m.shape == frames_small[first].shape else np.zeros_like(frames_small[first])
-                      for m in frames_small]).astype(np.float32)
-    static = (stack > 0.5).mean(axis=0) > 0.75
+    # set in more than 75 % of ALL frames (pre-lock frames count as unset): the same value the full stack gave
+    static = static_hits.astype(np.float64) / n > 0.75
     arm_r_raw = np.zeros(n)
     arm_l_raw = np.zeros(n)
     hand_r_x = np.full(n, np.nan)
@@ -745,7 +760,9 @@ def analyze_video(video_path: Path, max_seconds: float = MAX_SECONDS) -> dict[st
         "BrowLY": brow_l, "BrowRY": brow_r, "StageX": stage_x, "StageY": stage_y, "StageZoom": stage_zoom,
         "ShoulderShrug": shrug, "ArmRGesture": arm_r_g, "ArmLGesture": arm_l_g,
     }
-    locked = np.isfinite(np.asarray(raw["locked"], np.float64))
+    # Share of ALL frames in which the face lock really held (frames before the first lock and frames where
+    # tracking was lost count as not locked) - not merely "frames after the seed".
+    locked = np.asarray(raw["locked"], np.float64) > 0.5
     metrics = {
         "frames": n, "fps": fps, "lockRate": round(float(locked.mean()), 4), "firstLockFrame": int(first),
         "relocks": relocks, "lostFrames": lost, "torso": bool(has_torso),
@@ -767,14 +784,97 @@ def _fallback_center(n: int, fps: float) -> dict[str, Any]:
             "metrics": {"frames": n, "fps": fps, "lockRate": 0.0, "firstLockFrame": -1}, "analysisSize": None}
 
 
+def _claim_clip_id(out_dir: Path, base: str) -> str:
+    """A clip id nobody else has: `base`, else `base_2`, `base_3`, ... The id is claimed atomically by creating
+    its (still empty) `<id>.json` exclusively, so two extractions of the same file name running at the same time
+    can never pick the same id."""
+    for i in range(1, 10_000):
+        cid = base if i == 1 else f"{base}_{i}"
+        try:
+            with open(out_dir / f"{cid}.json", "x", encoding="utf-8"):
+                return cid
+        except FileExistsError:
+            continue
+    cid = f"{base}_{uuid.uuid4().hex[:8]}"
+    (out_dir / f"{cid}.json").touch()
+    return cid
+
+
+def _write_clip(path: Path, clip_data: dict[str, Any]) -> None:
+    """Whole file or nothing: written next to the target, then renamed over it (a crash / full disk mid-write never
+    leaves a half clip that a later load or the idle loop would choke on)."""
+    tmp = path.with_name(f".{path.stem}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(clip_data), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+# Clip ids that belong to built-in content (POST /api/motion/demo). An upload is never given one of them - a file
+# named Hikari_v28_Demo.mp4 becomes `Hikari_v28_Demo_upload` - so the built-in clip and a viewer's clip can never be
+# the same file.
+RESERVED_CLIP_IDS = frozenset({"Hikari_v28_Demo"})
+
+
+def _clip_owner(path: Path) -> str | None:
+    """The `owner` a clip file was written with ("" for viewer uploads / older clips); None if it is unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return str(data.get("owner") or "") if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _owned_clip_id(out_dir: Path, base: str, owner: str) -> tuple[str, bool]:
+    """(id, claimed) for a built-in clip that is replaced in place: the first of `base`, `base_2`, ... that is
+    either free (claimed now) or already written by `owner`. A clip somebody else owns - a viewer's upload, or a
+    clip from before ownership was recorded - is skipped, never overwritten."""
+    for i in range(1, 10_000):
+        cid = base if i == 1 else f"{base}_{i}"
+        path = out_dir / f"{cid}.json"
+        try:
+            with open(path, "x", encoding="utf-8"):
+                return cid, True
+        except FileExistsError:
+            if _clip_owner(path) == owner:
+                return cid, False
+    raise FileExistsError(f"no free clip id for {base}")
+
+
 def extract_motion_from_video(video_path: Path, out_dir: Path, name: str | None = None,
-                              max_seconds: float = MAX_SECONDS) -> dict:
-    """Analyze a video clip and save a 60 FPS general-motion clip JSON (no audio / mouth: live lip-sync owns it)."""
+                              max_seconds: float = MAX_SECONDS, *, unique: bool = True, owner: str = "") -> dict:
+    """Analyze a video clip and save a 60 FPS general-motion clip JSON (no audio / mouth: live lip-sync owns it).
+    `unique` (default): the clip gets its own id (`name`, else `name_2`, ...) and never overwrites an existing
+    clip - which may be playing or installed as the idle loop; reserved built-in ids are never handed out.
+    unique=False replaces a clip in place: with `owner` (built-in content) only a clip that owner wrote, without
+    it `<name>.json` whatever it is."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     clip_id = (name or Path(video_path).stem).strip().replace(" ", "_")
     safe_id = "".join(c for c in clip_id if c.isalnum() or c in ("-", "_"))[:48] or f"clip_{int(time.time())}"
+    claimed = False
+    if unique:
+        if safe_id in RESERVED_CLIP_IDS:
+            safe_id = f"{safe_id}_upload"
+        safe_id, claimed = _claim_clip_id(out_dir, safe_id), True
+    elif owner:
+        safe_id, claimed = _owned_clip_id(out_dir, safe_id, owner)
+    try:
+        return _extract_to(Path(video_path), out_dir / f"{safe_id}.json", safe_id, name, max_seconds, owner)
+    except BaseException:
+        if claimed:                                # nothing was written: drop the empty claim
+            try:
+                claim = out_dir / f"{safe_id}.json"
+                if claim.stat().st_size == 0:
+                    claim.unlink()
+            except OSError:
+                pass
+        raise
 
+
+def _extract_to(video_path: Path, out_path: Path, safe_id: str, name: str | None, max_seconds: float,
+                owner: str = "") -> dict:
     res = analyze_video(Path(video_path), max_seconds=max_seconds)
     n = res["frames"]
     fps = res["fps"]
@@ -800,5 +900,7 @@ def extract_motion_from_video(video_path: Path, out_dir: Path, name: str | None 
         "trackerMetrics": res["metrics"],
         "tracks": tracks,
     }
-    (out_dir / f"{safe_id}.json").write_text(json.dumps(clip_data), encoding="utf-8")
+    if owner:
+        clip_data["owner"] = owner                 # built-in content: only its owner may replace this file
+    _write_clip(out_path, clip_data)
     return {k: v for k, v in clip_data.items() if k != "tracks"}

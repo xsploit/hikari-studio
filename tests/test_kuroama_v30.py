@@ -62,10 +62,16 @@ def test_kuroama_v30_rig_bindings_and_zero_rest() -> None:
         pup = json.loads(new_h[12:])
         by_name = {pr["name"]: pr for pr in pup.get("param", [])}
 
-    # 1. Required Kuroama v30 params exist with deform bindings
+    # 1. Required Kuroama v30 params exist with deform bindings (+ coupled resting arm & raised shoulder root)
     for name in ("Angle X Cheek Squish", "Cheek L PY1", "Cheek R PY1", "Arm R Fit", "Arm L Fit"):
         assert name in by_name, f"missing Kuroama param {name}"
         assert any(b.get("param_name") == "deform" for b in by_name[name]["bindings"]), f"{name} missing deform"
+    for name, rest_arm, raised_root in (("Arm R Fit", 1046, 50006), ("Arm L Fit", 1000, 50015)):
+        bs = {(b["node"], b["param_name"]) for b in by_name[name]["bindings"]}
+        assert (rest_arm, "deform") in bs, f"{name} missing resting arm {rest_arm} deform"
+        assert (raised_root, "transform.t.x") in bs and (raised_root, "transform.t.y") in bs, (
+            f"{name} missing raised root {raised_root} shoulder translation"
+        )
 
     # 2. Mouth Shrug now binds to ArtMeshFace (1011) for cheek squish while keeping VB Mouth bindings
     ms = by_name["Mouth Shrug"]

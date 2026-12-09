@@ -3,9 +3,15 @@
  * Uses @fishaudio/agent-client + RemotePcm AudioWorklet -> streams 48kHz Int16 PCM directly
  * over ws://127.0.0.1:8800/ws/fish-pcm into Hikari v28's 60 FPS VBridger lip-sync!
  */
-import { AgentSession } from './vendor/fish-agent-client.js';
 
 const SAMPLE_RATE = 48000;
+const SILENCE_TAIL_FRAMES = 25; // ~500 ms hangover after speech before muting silent uplink
+
+let _sdkPromise = null;
+function loadAgentSdk() {
+  if (!_sdkPromise) _sdkPromise = import('./vendor/fish-agent-client.js');
+  return _sdkPromise;
+}
 
 export class FishCallManager {
   constructor({ onState, onMessage, onError } = {}) {
@@ -39,6 +45,10 @@ export class FishCallManager {
     }).catch(() => {});
   }
 
+  preload() {
+    loadAgentSdk().catch(() => {});
+  }
+
   _emitState() {
     this.onState({
       connected: this.connected,
@@ -49,12 +59,17 @@ export class FishCallManager {
     });
   }
 
-  async _setupPcmPipeline(room) {
+  async _preparePcmPipeline() {
+    // Created synchronously in connect() so browser user-gesture activation applies immediately.
     const context = new AudioContext({ sampleRate: SAMPLE_RATE });
-    let node;
+    const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(`${wsProto}//${location.host}/ws/fish-pcm`);
+    let node = null;
     try {
-      await context.resume();
-      await context.audioWorklet.addModule('/static/js/pcm-worklet.js');
+      await Promise.all([
+        context.resume(),
+        context.audioWorklet.addModule('/static/js/pcm-worklet.js'),
+      ]);
       node = new AudioWorkletNode(context, 'remote-pcm', {
         channelCount: 1,
         channelCountMode: 'explicit',
@@ -64,13 +79,16 @@ export class FishCallManager {
       });
       node.connect(context.destination);
     } catch (err) {
+      try { socket.close(); } catch {}
       await context.close().catch(() => {});
       throw err;
     }
 
-    const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const socket = new WebSocket(`${wsProto}//${location.host}/ws/fish-pcm`);
     const tracks = new Map();
+    let attachedRoom = null;
+    let pcmBuf = new Int16Array(960);
+    let silentTail = 0;
+    let disconnected = false;
 
     const attach = (track) => {
       if (track?.kind !== 'audio' || tracks.has(track)) return;
@@ -86,26 +104,40 @@ export class FishCallManager {
     node.port.onmessage = ({ data }) => {
       if (socket.readyState !== WebSocket.OPEN || socket.bufferedAmount >= 64000) return;
       const samples = new Float32Array(data);
-      const pcm = new DataView(new ArrayBuffer(samples.length * 2));
+      let peak = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const a = Math.abs(samples[i]);
+        if (a > peak) peak = a;
+      }
+      if (peak >= 1e-4) silentTail = SILENCE_TAIL_FRAMES;
+      else if (silentTail > 0) silentTail -= 1;
+      else return;
+      if (pcmBuf.length !== samples.length) pcmBuf = new Int16Array(samples.length);
       for (let i = 0; i < samples.length; i++) {
         const v = Math.max(-1, Math.min(1, samples[i]));
-        pcm.setInt16(i * 2, Math.round(v * (v < 0 ? 32768 : 32767)), true);
+        pcmBuf[i] = Math.round(v * (v < 0 ? 32768 : 32767));
       }
-      socket.send(pcm.buffer);
+      socket.send(pcmBuf);
     };
-
-    room.on('trackSubscribed', attach);
-    room.on('trackUnsubscribed', detach);
-    for (const p of room.remoteParticipants.values()) {
-      for (const pub of p.audioTrackPublications.values()) attach(pub.track);
-    }
 
     return {
       context,
       node,
+      attachRoom: (room) => {
+        attachedRoom = room;
+        room.on('trackSubscribed', attach);
+        room.on('trackUnsubscribed', detach);
+        for (const p of room.remoteParticipants.values()) {
+          for (const pub of p.audioTrackPublications.values()) attach(pub.track);
+        }
+      },
       disconnect: () => {
-        room.off('trackSubscribed', attach);
-        room.off('trackUnsubscribed', detach);
+        if (disconnected) return;
+        disconnected = true;
+        if (attachedRoom) {
+          attachedRoom.off('trackSubscribed', attach);
+          attachedRoom.off('trackUnsubscribed', detach);
+        }
         for (const t of tracks.keys()) detach(t);
         node.port.onmessage = null;
         try { socket.close(); } catch {}
@@ -124,14 +156,22 @@ export class FishCallManager {
     this.agentMode = 'connecting';
     this._emitState();
 
+    // Start SDK load, AudioContext/AudioWorklet/WS prep, and Fish session creation in parallel.
+    const sdkP = loadAgentSdk();
+    let prepErr = null;
+    const prepP = this._preparePcmPipeline().catch((e) => { prepErr = e; return null; });
     let session = null;
     let output = null;
+    let outputOwned = false;
     try {
-      const resp = await fetch('/api/fish/session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: this.mode }),
-      });
+      const [{ AgentSession }, resp] = await Promise.all([
+        sdkP,
+        fetch('/api/fish/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: this.mode }),
+        }),
+      ]);
       const sessionToken = await resp.json();
       if (!resp.ok || sessionToken.error) {
         throw new Error(sessionToken.error || 'Could not start Fish Audio session.');
@@ -171,12 +211,15 @@ export class FishCallManager {
 
       const room = session.getRoom();
       if (!room) throw new Error('Fish session did not provide a LiveKit room.');
-      output = await this._setupPcmPipeline(room);
+      output = await prepP;
+      if (!output) throw (prepErr || new Error('Could not initialize audio worklet pipeline.'));
       if (stale()) {
         output.disconnect();
         return;
       }
+      output.attachRoom(room);
       this.output = output;
+      outputOwned = true;
 
       if (startMicOn) {
         try {
@@ -194,12 +237,13 @@ export class FishCallManager {
       this._emitState();
     } catch (err) {
       if (stale()) {
-        if (output && output !== this.output) output.disconnect();
         if (session && session !== this.session) await session.end().catch(() => {});
         return;
       }
       await this.disconnect().catch(() => {});
       this.onError(err?.message || String(err));
+    } finally {
+      if (!outputOwned) prepP.then((p) => p?.disconnect?.());
     }
   }
 

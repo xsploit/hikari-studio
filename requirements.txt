@@ -9,4 +9,6 @@ scipy>=1.12,<2
 sounddevice>=0.4.6,<1
 # Optional: faster screen capture fallback & direct WS TTS streaming
 mss>=9.0,<11
-websockets>=12.0,<16
+# 15.x exactly: fish_asr_stream / fish_tts_stream call connect(additional_headers=..., proxy=None), which older
+# releases reject (extra_headers / no proxy argument) - realtime push-to-talk ASR would fail on a fresh install.
+websockets>=15,<16

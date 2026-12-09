@@ -8,6 +8,7 @@ import asyncio
 import copy
 import json
 import re
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,11 @@ from typing import Any
 from core.customizer import DEFAULT_CUSTOMIZER_CFG, EYE_STYLE_PRESETS
 from core.puppet_adapter import sanitize_model_cameras, valid_model_id
 from modules.ai_companion import BRAIN_MODES, DEFAULT_AI_CFG, LEGACY_AI_KEYS, LEGACY_BRAIN_MODES, upgrade_persona
-from modules.vercel_gateway import is_vision_model_id
-from modules.fish_tts_stream import FISH_TRANSPORTS
+from modules.text_route import sanitize_local_route_patch
+from modules.vercel_gateway import DEFAULT_REASONING_EFFORT, REASONING_EFFORTS, is_vision_model_id
+from modules.fish_tts_stream import DEFAULT_STREAM_PCM_RATE, FISH_TRANSPORTS, PCM_SAMPLE_RATES
+from modules.fish_asr_stream import ASR_MODES
+from modules.twitch_chat import normalize_channel
 from modules.memory_store import DEFAULT_MEMORY_CFG, LEGACY_MEMORY_KEYS
 from modules.ambient_presence import DEFAULT_AMBIENT_CFG
 from modules.lipsync import DEFAULT_LIPSYNC_CFG, DEFAULT_PARAM_MAP, DEFAULT_VISEMES, LIPSYNC_ENGINES, MFCC_SCORING
@@ -46,6 +50,7 @@ def _id_list(value: Any, limit: int = 12) -> list[str]:
 def sanitize_ai_brain_patch(values: dict[str, Any]) -> dict[str, Any]:
     """Validate brain / voice / gateway fields of an `ai` patch; the masked secret is ignored."""
     out = dict(values)
+    sanitize_local_route_patch(out)
     if "brainMode" in out:
         m = str(out["brainMode"] or "").lower()
         m = LEGACY_BRAIN_MODES.get(m, m)
@@ -55,6 +60,35 @@ def sanitize_ai_brain_patch(values: dict[str, Any]) -> dict[str, Any]:
         out["fishTtsTransport"] = t if t in FISH_TRANSPORTS else "sse"
     if "fishLatency" in out and out["fishLatency"] not in ("normal", "balanced", "low"):
         out["fishLatency"] = "balanced"
+    if "gatewayReasoningEffort" in out:
+        e = str(out["gatewayReasoningEffort"] if out["gatewayReasoningEffort"] is not None else "").strip().lower()
+        out["gatewayReasoningEffort"] = e if e in REASONING_EFFORTS else DEFAULT_REASONING_EFFORT
+    if "fishAsrMode" in out:
+        a = str(out["fishAsrMode"] or "").lower()
+        out["fishAsrMode"] = a if a in ASR_MODES else "realtime"
+    if "twitchChannel" in out:
+        out["twitchChannel"] = normalize_channel(out["twitchChannel"])
+    for k in ("voiceInterruptions", "twitchChatEnabled", "twitchPickQuestions"):
+        if k in out and not isinstance(out[k], bool):
+            out.pop(k)
+    for k, lo, hi in (
+        ("twitchViewerCutoff", 0, 200),
+        ("twitchReplyIntervalSec", 0, 120),
+        ("twitchReplyQueueSize", 8, 100),
+        ("twitchMentionTtlSec", 30, 600),
+    ):
+        if k in out:
+            value = _finite_number(out[k])
+            out[k] = int(max(lo, min(hi, value))) if value is not None else DEFAULT_AI_CFG[k]
+    for k in ("fishHttpChunked", "fishHttpStreamPcm"):
+        if k in out and not isinstance(out[k], bool):
+            out.pop(k)
+    if "fishPcmSampleRate" in out:
+        try:
+            r = int(out["fishPcmSampleRate"])
+        except (TypeError, ValueError):
+            r = DEFAULT_STREAM_PCM_RATE
+        out["fishPcmSampleRate"] = r if r in PCM_SAMPLE_RATES else DEFAULT_STREAM_PCM_RATE
     for k in ("vercelProviderOrder", "vercelFallbackModels"):
         if k in out:
             out[k] = _id_list(out[k], 6 if k == "vercelFallbackModels" else 12)
@@ -376,6 +410,16 @@ def sanitize_memory_patch(values: dict[str, Any]) -> dict[str, Any]:
             out["recallTopK"] = max(1, min(12, int(values["recallTopK"])))
         except (TypeError, ValueError):
             out["recallTopK"] = DEFAULT_MEMORY_CFG["recallTopK"]
+    for k in ("onAirLedger", "notesEnabled"):             # context harness switches (strict booleans)
+        if k in values and isinstance(values[k], bool):
+            out[k] = values[k]
+    if "notesModel" in values:
+        out["notesModel"] = str(values["notesModel"] or "").strip()[:200]
+    if "legacyPublicThroughId" in values:
+        try:
+            out["legacyPublicThroughId"] = max(0, int(values["legacyPublicThroughId"]))
+        except (TypeError, ValueError):
+            out["legacyPublicThroughId"] = 0
     return out
 
 
@@ -614,7 +658,7 @@ def default_config() -> dict[str, Any]:
             "autoBreath": True,
             "breathAmp": 1.0,
             "idleSway": 1.0,
-            "idleClip": "",              # Motion Lab clip id looped as her idle (whole-body sway / torso / drift)
+            "idleClip": "Neuro_Idle",    # Motion Lab clip id looped as her idle (whole-body sway / torso / drift)
             "idleClipMix": 1.0,
             "idleMotionGraph": True,     # walk the idle clip as a pose-matched motion graph (False = classic linear loop)
             "idlePhraseSec": 4.5,        # target motion-phrase length for the idle motion graph (3..6 s)
@@ -663,18 +707,63 @@ def _deep_merge(base: dict, patch: dict) -> dict:
     return base
 
 
+def _check_shape(defaults: dict, saved: dict, where: str = "") -> None:
+    """Raise ValueError unless `saved` keeps the container structure of `defaults`: wherever the defaults hold an
+    object (a section such as `ai`, or a nested one such as `lipsync.paramMap`), a saved value under that key must
+    be an object too. Only containers are checked - scalar values are the sanitizers' business, and keys the
+    defaults do not know are left alone."""
+    for key, dv in defaults.items():
+        if isinstance(dv, dict) and key in saved:
+            sv = saved[key]
+            if not isinstance(sv, dict):
+                raise ValueError(f"settings {where}{key} must be an object, not {type(sv).__name__}")
+            _check_shape(dv, sv, f"{where}{key}.")
+
+
 class ConfigStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._save_lock = threading.Lock()
+        self._seq_lock = threading.Lock()   # orders snapshots; never held across disk I/O
+        self._save_seq = 0                  # last snapshot taken
+        self._written_seq = 0               # newest snapshot that reached disk
         self.data: dict[str, Any] = default_config()
         self.load()
+
+    def _preserve_corrupt(self, exc: BaseException) -> None:
+        """An existing settings file that cannot be loaded is moved aside as `<name>.corrupt` BEFORE defaults
+        take over, so the next save cannot destroy it. The newest unreadable copy always owns that name; the one
+        it displaces is kept once as `<name>.corrupt.1`. Contents are never printed (they may hold API keys)."""
+        bad = self.path.with_name(self.path.name + ".corrupt")
+        try:
+            if bad.exists():
+                bad.replace(bad.with_name(bad.name + ".1"))
+            try:
+                self.path.replace(bad)
+            except OSError:                       # e.g. briefly locked on Windows: a copy still saves the bytes
+                shutil.copy2(self.path, bad)
+            print(f"[Hikari Studio] {self.path.name} could not be loaded ({exc.__class__.__name__}) - kept as "
+                  f"{bad.name}, starting from defaults", flush=True)
+        except OSError as err:
+            print(f"[Hikari Studio] {self.path.name} could not be loaded ({exc.__class__.__name__}) and could not "
+                  f"be preserved ({err.__class__.__name__})", flush=True)
 
     def load(self) -> None:
         if self.path.exists():
             try:
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
+                if not isinstance(saved, dict):
+                    raise ValueError("settings root is not a JSON object")
+                # Valid JSON is not enough: {"ai": []} would replace the whole default `ai` dictionary in the merge
+                # below and the first ai.get(...) at startup would crash. Structurally wrong settings take the same
+                # road as unparsable ones (kept as .corrupt, defaults used).
+                _check_shape(self.data, saved)
                 if isinstance(saved, dict):
+                    ai = saved.get("ai")
+                    if isinstance(ai, dict):
+                        for key in ("twitchViewerCutoff", "twitchReplyIntervalSec"):
+                            if key in ai:
+                                ai[key] = sanitize_ai_brain_patch({key: ai[key]})[key]
                     for sec in FRAME_SECTIONS:                # a bad value already on disk can't break frames
                         if isinstance(saved.get(sec), dict):
                             saved[sec] = sanitize_section(sec, saved[sec], self.data.get(sec) if sec != "visemes" else None)
@@ -685,8 +774,8 @@ class ConfigStore:
                     if "ambient" in saved:
                         saved["ambient"] = sanitize_ambient_patch(saved["ambient"])
                     _deep_merge(self.data, saved)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._preserve_corrupt(exc)
         migrated = migrate_legacy(self.data)
         # Upgrade a saved legacy generic persona to Hikari-chan's verbatim personality
         # (custom user personas are left untouched) and persist it once.
@@ -697,19 +786,30 @@ class ConfigStore:
             except Exception:
                 pass
 
-    def _write(self, text: str) -> None:
+    def _snapshot(self) -> tuple[str, int]:
+        """(text, seq): the sequence number is taken together with the snapshot, so a higher seq is newer state."""
+        with self._seq_lock:
+            self._save_seq += 1
+            return json.dumps(self.data, indent=2), self._save_seq
+
+    def _write(self, text: str, seq: int | None = None) -> None:
         with self._save_lock:
+            if seq is not None and seq <= self._written_seq:
+                return                            # a newer snapshot already landed: never roll the file back
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(text, encoding="utf-8")
             tmp.replace(self.path)
+            if seq is not None:
+                self._written_seq = seq
 
     def save(self) -> None:
-        self._write(json.dumps(self.data, indent=2))
+        self._write(*self._snapshot())
 
     async def save_async(self) -> None:
-        """Snapshot on the loop (consistent, ~1 ms), write on a worker thread (no disk I/O on the loop)."""
-        text = json.dumps(self.data, indent=2)
-        await asyncio.to_thread(self._write, text)
+        """Snapshot on the loop (consistent, ~1 ms), write on a worker thread (no disk I/O on the loop).
+        Writes are ordered by snapshot sequence: whichever thread wins the lock, the newest state ends on disk."""
+        text, seq = self._snapshot()
+        await asyncio.to_thread(self._write, text, seq)
 
     def patch(self, section: str, values: dict[str, Any]) -> dict[str, Any]:
         if section not in self.data:

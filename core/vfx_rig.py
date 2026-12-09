@@ -970,7 +970,7 @@ def apply_vfx_rig(header: bytes, tid_of: dict[str, int], sizes: dict[str, tuple[
 # =================================================================================================================
 PRO_PARAM_IDS = {"Stage X": 54200, "Stage Y": 54201, "Stage Zoom": 54202, "Pupil Shrink": 54203, "Shoulder Shrug": 54204,
                  "Stage Roll": 54205, "Angle X Cheek Squish": 54206, "Cheek L PY1": 54207, "Cheek R PY1": 54208,
-                 "Arm R Fit": 54209, "Arm L Fit": 54210}
+                 "Arm R Fit": 54209, "Arm L Fit": 54210, "Eye Pulse": 54211}
 PUPPET_ROOT = 1
 STAGE_X = 80.0                    # +-units of whole-body sway at Stage X = +-1
 STAGE_Y = (45.0, -55.0)           # t.y at Stage Y = -1 (crouch, down) / +1 (hop, UP: Inochi2D y points down)
@@ -1187,6 +1187,46 @@ def apply_pro_transforms(puppet: dict[str, Any], iris_pngs: dict[str, bytes]) ->
 
     # ---- 5. Kuroama v30 Head & Soft-Volume Pass (3D eyeballs, nose tip projection, cheek squish + jiggle, arm-up fit)
     apply_kuroama_v30(puppet, by_id, parent, params)
+    # ---- 6. Eye Pulse: the script-driven twin of the physics-owned Eye Jelly (before the VFX followers are built,
+    #         so the eye star / heart highlights inherit it from the iris like every other iris deform)
+    add_eye_pulse(puppet)
+
+
+EYE_JELLY, EYE_PULSE = "Eye Jelly", "Eye Pulse"
+
+
+def physics_driven_params(puppet: dict[str, Any]) -> set[int]:
+    """uuids of the parameters a SimplePhysics node writes (the engine overwrites script values for these)."""
+    out: set[int] = set()
+    stack = [puppet.get("nodes") or {}]
+    while stack:
+        n = stack.pop()
+        if n.get("type") == "SimplePhysics" and n.get("param") is not None:
+            out.add(int(n["param"]))
+        stack.extend(n.get("children", ()))
+    return out
+
+
+def add_eye_pulse(puppet: dict[str, Any]) -> dict[str, Any] | None:
+    """Eye Jelly is the OUTPUT of a SimplePhysics driver ("Eye Jelly -> ParamEyeBallForm", node 21501). While
+    engine physics runs, puppet.update() replaces whatever the script wrote to it before bindings are evaluated, so
+    a scripted squash (saccade dart, blink rebound, emote kick) never reached the eyes. Eye Pulse is an UN-DRIVEN
+    parameter carrying a copy of Eye Jelly's bindings - the same iris / catchlight / sparkle meshes, the same
+    deform - that no physics node targets. Returns it (None when the puppet has no Eye Jelly)."""
+    params = puppet.setdefault("param", [])
+    by_name = {p["name"]: p for p in params}
+    src = by_name.get(EYE_JELLY)
+    if src is None:
+        return None
+    if EYE_PULSE in by_name:
+        return by_name[EYE_PULSE]
+    twin = _new_param(EYE_PULSE, PRO_PARAM_IDS[EYE_PULSE])
+    twin.update(is_vec2=bool(src.get("is_vec2", False)), merge_mode=src.get("merge_mode", "Additive"),
+                min=list(src["min"]), max=list(src["max"]), defaults=list(src.get("defaults", [0.0, 0.0])),
+                axis_points=copy.deepcopy(src["axis_points"]), bindings=copy.deepcopy(src.get("bindings", [])))
+    assert twin["uuid"] not in physics_driven_params(puppet), "Eye Pulse must stay un-driven"
+    params.append(twin)
+    return twin
 
 
 # =================================================================================================================
@@ -1400,15 +1440,21 @@ def apply_kuroama_v30(puppet: dict[str, Any], by_id: dict[int, dict[str, Any]],
                         V[i, :, :, 0] += ddx[None, :]
                     b["values"] = np.round(V, 4).tolist()
 
-    # ---- 6c. Arm R Fit / Arm L Fit (Kuroama Fit-Jacket coupling): single-side topwear & collar lift when raising an arm
-    for side, pname in (("R", "Arm R Fit"), ("L", "Arm L Fit")):
+    # ---- 6c. Arm R Fit / Arm L Fit (Kuroama Fit-Jacket coupling): lift torso, resting arm, lineart & raised root together
+    for side, pname, rest_arm, raised_root in (("R", "Arm R Fit", 1046, 50006), ("L", "Arm L Fit", 1000, 50015)):
         fp = _ensure_param(params, pname, 0)
         sg = 1.0 if side == "L" else -1.0
-        for nid in SHRUG_TORSO:
+        for nid in SHRUG_TORSO + (rest_arm,):
             nd = by_id.get(nid)
             if nd is None or not nd.get("mesh", {}).get("verts"):
                 continue
             w = _world_rest(nd, parent)
-            f = shrug_field(w, arm=False) * _ss(-10.0, 32.0, w[:, 0] * sg)
+            f = shrug_field(w, arm=(nid == rest_arm)) * _ss(-10.0, 32.0, w[:, 0] * sg)
             lift = np.stack([sg * 2.4 * f, -6.2 * f], 1)
             _bind_deform(fp, nid, [np.zeros_like(lift), lift])
+        rn = by_id.get(raised_root)
+        if rn is not None:
+            piv = _world_rest({"uuid": raised_root, "mesh": {"verts": [0.0, 0.0]}, "transform": rn.get("transform", {})}, parent)
+            f_piv = float(shrug_field(piv, arm=True)[0] * _ss(-10.0, 32.0, piv[:, 0] * sg)[0])
+            _bind(fp, raised_root, "transform.t.x", [0.0, sg * 2.4 * f_piv])
+            _bind(fp, raised_root, "transform.t.y", [0.0, -6.2 * f_piv])

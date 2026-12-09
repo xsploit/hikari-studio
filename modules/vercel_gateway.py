@@ -7,6 +7,12 @@ AiSdkGatewayProvider.ts) and treblo/lib/ai-gateway.ts:
     refused and replaced by the default (WebWaifu4 isPremiumCostModelId / pickProviderModel).
   * providerOptions.gateway: order / only / models (fallback models) / byok, exactly as the gateway
     expects; providerOptions.openai: reasoningEffort 'minimal' + reasoningSummary 'auto' for gpt-5.
+  * reasoning: ai.gatewayReasoningEffort ("" = gateway default | none | minimal | low | medium | high, default
+    "none" for fast voice turns) becomes the top-level `reasoning_effort` of the CHAT MODEL's own gateway turns
+    (VercelGateway.chat_request without a model override and not JSON mode). Never on local Ollama / llama-server /
+    legacy LM Studio bodies, the Vision Eye / direct-vision override model, decision or memory-extraction JSON
+    calls. OpenAI gpt-5* keep providerOptions.openai and never get "none" (they keep "minimal"). A gateway HTTP 400
+    is retried once without the field.
   * streaming via SSE `data:` chunks; embeddings via /v1/embeddings (openai/text-embedding-3-small).
 All network I/O uses the shared pooled client (modules.http_pool).
 """
@@ -142,13 +148,34 @@ def provider_only(cfg: dict[str, Any]) -> list[str]:
     return _id_list(raw)
 
 
-def build_provider_options(cfg: dict[str, Any], model: str, *, byok_allowed: bool = False) -> dict[str, Any] | None:
+REASONING_EFFORTS = ("", "none", "minimal", "low", "medium", "high")
+DEFAULT_REASONING_EFFORT = "none"
+
+
+def reasoning_effort(cfg: dict[str, Any]) -> str:
+    """ai.gatewayReasoningEffort, validated ("" = leave it to the gateway / model default)."""
+    raw = cfg.get("gatewayReasoningEffort", DEFAULT_REASONING_EFFORT)
+    v = str(raw if raw is not None else "").strip().lower()
+    return v if v in REASONING_EFFORTS else DEFAULT_REASONING_EFFORT
+
+
+def strip_reasoning(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The same body without `reasoning_effort` (None when it had none): the one-shot retry for a model / provider
+    that rejects the field."""
+    if "reasoning_effort" not in payload:
+        return None
+    return {k: v for k, v in payload.items() if k != "reasoning_effort"}
+
+
+def build_provider_options(cfg: dict[str, Any], model: str, *, byok_allowed: bool = False,
+                           effort: str = "") -> dict[str, Any] | None:
     """providerOptions for the gateway body (createProviderOptions in AiSdkGatewayProvider.ts,
     plus the gateway routing controls order / only / models). The BYOK OpenAI key is only placed in
     a body bound for the official gateway host (`byok_allowed`)."""
     provider_options: dict[str, Any] = {}
     if is_openai_gpt5_model(model):
-        provider_options["openai"] = {"reasoningEffort": "minimal", "reasoningSummary": "auto"}
+        provider_options["openai"] = {"reasoningEffort": effort if effort in ("minimal", "low", "medium", "high")
+                                      else "minimal", "reasoningSummary": "auto"}
     gateway: dict[str, Any] = {}
     order = _id_list(cfg.get("vercelProviderOrder"))
     only = provider_only(cfg)
@@ -194,21 +221,35 @@ def resolve_gateway_key(cfg: dict[str, Any]) -> str:
     return str(cfg.get("vercelApiKey") or "").strip() or server_keys.gateway_key()
 
 
+def completion_token_limit(cfg: dict[str, Any], override: int | None = None) -> int | None:
+    """A zero or missing Studio cap leaves the limit to the provider."""
+    try:
+        tokens = int(override if override is not None else cfg.get("maxTokens", 0))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return tokens if tokens > 0 else None
+
+
 def build_chat_payload(cfg: dict[str, Any], messages: list[dict[str, str]], *, stream: bool,
                        max_tokens: int | None = None, temperature: float | None = None,
-                       json_mode: bool = False, byok_allowed: bool = False) -> dict[str, Any]:
+                       json_mode: bool = False, byok_allowed: bool = False,
+                       reasoning: bool = False) -> dict[str, Any]:
+    """`reasoning=True` (the chat model's own turns) applies ai.gatewayReasoningEffort; otherwise the body is
+    exactly as before (gateway default reasoning)."""
     model = pick_gateway_model(cfg.get("vercelModel"))
-    tokens = int(max_tokens if max_tokens is not None else cfg.get("maxTokens", 180))
+    tokens = completion_token_limit(cfg, max_tokens)
     payload: dict[str, Any] = {"model": model, "messages": messages, "stream": stream}
-    if is_openai_gpt5_model(model):
-        # gpt-5 family: fixed temperature; leave room for (minimal) reasoning tokens
-        payload["max_tokens"] = tokens + 256
-    else:
-        payload["max_tokens"] = tokens
+    gpt5 = is_openai_gpt5_model(model)
+    if tokens is not None:
+        payload["max_tokens"] = tokens + 256 if gpt5 else tokens
+    if not gpt5:
         payload["temperature"] = float(temperature if temperature is not None else cfg.get("temperature", 0.82))
+    effort = reasoning_effort(cfg) if reasoning else ""
+    if effort and not (effort == "none" and is_openai_gpt5_model(model)):
+        payload["reasoning_effort"] = effort
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
-    po = build_provider_options(cfg, model, byok_allowed=byok_allowed)
+    po = build_provider_options(cfg, model, byok_allowed=byok_allowed, effort=effort)
     if po:
         payload["providerOptions"] = po
     return payload
@@ -216,22 +257,38 @@ def build_chat_payload(cfg: dict[str, Any], messages: list[dict[str, str]], *, s
 
 # --------------------------------------------------------------------------- transport
 async def _iter_sse_deltas(resp: httpx.Response) -> AsyncIterator[str]:
+    """Text deltas of one chat-completions SSE body. The stream must END properly - a `[DONE]` line or a choice
+    with a `finish_reason` - otherwise it was cut off somewhere (dropped connection, proxy timeout) and the text so
+    far is not the whole reply: that raises, exactly like an `error` event, instead of passing for a complete one."""
+    finished = False
     async for line in resp.aiter_lines():
         if not line or not line.startswith("data:"):
             continue
         data = line[5:].strip()
         if data == "[DONE]":
+            finished = True
             break
         try:
             obj = json.loads(data)
         except Exception:
             continue
-        if isinstance(obj, dict) and obj.get("error"):
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("error"):
             raise RuntimeError("LLM stream reported an error")
         for ch in obj.get("choices") or []:
+            if not isinstance(ch, dict):
+                continue
             delta = (ch.get("delta") or {}).get("content")
             if isinstance(delta, str) and delta:
                 yield delta
+            reason = ch.get("finish_reason")
+            if reason == "error":
+                raise RuntimeError("LLM stream reported an error")
+            if reason:
+                finished = True
+    if not finished:
+        raise RuntimeError("LLM stream ended before its terminal event")
 
 
 async def stream_openai_compat(endpoint: str, headers: dict[str, str], payload: dict[str, Any],
@@ -294,6 +351,7 @@ class VercelGateway:
         """(endpoint, headers, payload). `model_override` / `provider_order_override` target a one-off model (e.g.
         vision.model + vision.providerOrder) without mutating self.cfg; None = the configured chat model."""
         cfg = override_cfg(self.cfg, model_override, provider_order_override)
+        kw.setdefault("reasoning", model_override is None and not kw.get("json_mode"))
         return (f"{self.base_url}/chat/completions", gateway_headers(self.cfg, self._key()),
                 build_chat_payload(cfg, messages, stream=stream, byok_allowed=self.official, **kw))
 
@@ -307,9 +365,10 @@ class VercelGateway:
         try:
             return await complete_openai_compat(endpoint, headers, payload)
         except RuntimeError as exc:
-            # treblo ai-gateway.ts: retry once without response_format if a model rejects it
-            if json_mode and "HTTP 400" in str(exc):
+            # treblo ai-gateway.ts: retry once without response_format / reasoning_effort if a model rejects it
+            if "HTTP 400" in str(exc) and (json_mode or "reasoning_effort" in payload):
                 payload.pop("response_format", None)
+                payload.pop("reasoning_effort", None)
                 return await complete_openai_compat(endpoint, headers, payload)
             raise
 
@@ -347,8 +406,10 @@ def local_chat_request(cfg: dict[str, Any], messages: list[dict[str, str]]) -> t
         "model": str(cfg.get("localModel") or "hikari-sleep-4b"),
         "messages": messages,
         "temperature": float(cfg.get("temperature", 0.82)),
-        "max_tokens": int(cfg.get("maxTokens", 180)),
     }
+    tokens = completion_token_limit(cfg)
+    if tokens is not None:
+        payload["max_tokens"] = tokens
     if backend == "llama-server" and str(cfg.get("localLoraPath") or "").strip():
         # llama-server loads adapters with --lora at start; per-request scale selects it.
         payload["lora"] = [{"id": 0, "scale": float(cfg.get("localLoraScale", 1.0))}]

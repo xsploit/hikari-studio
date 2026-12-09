@@ -1,5 +1,5 @@
 /** Hikari Studio — client bootstrap: stage renderers, Codex-style Settings modal, quick emotes,
- *  head-pat/poke interaction, built-in Fish Drama 3 / Live 3 call, Fish ASR push-to-talk & 60 FPS WebSocket bridge. */
+ *  head-pat/poke interaction, built-in Fish Drama 3 / Live 3 call, push-to-talk & 60 FPS WebSocket bridge. */
 import { AvatarGLRenderer, ProceduralRoomRenderer } from './stage.js';
 import { FishCallManager } from './fish_call.js';
 import { renderStagePanel, renderPresetsSection } from './panels/stage_panel.js';
@@ -14,6 +14,10 @@ import { renderPluginsPanel } from './panels/plugins_panel.js';
 import { renderMemoryPanel } from './panels/memory_panel.js';
 import { EMOTES, emoteGrid, firePill, loadEmotes } from './panels/emotes.js';
 import { extractSearchEntries, findSearchTarget, searchSettings } from './ui.js';
+import {
+  CaptureGate, PTT_MAX_PCM_BYTES, PcmClock, PttLedger, RecorderBudget, SnapshotGate, VoiceInterruption,
+  mayFlushVision, planVisionChange,
+} from './guards.js';
 
 const TABS = {
   general:  { title: 'General & Stage',    sub: 'Room, OBS output, atmosphere, framing and presets.',
@@ -92,6 +96,10 @@ const store = {
       }, 350);
     }
     if (section === 'stage' && values.room) this.setRoomTitle(values.room);
+    // Every vision change - eye popover, Settings panel, any future control - goes through ONE handler that
+    // stops / restarts Eye Watch and its display capture (set in boot(): onVisionSettingsChanged).
+    if (section === 'vision') this.onPatchVision?.();
+    if (section === 'ai' && 'voiceInterruptions' in values) this.onVoiceInterruptionsChange?.();
   },
 
   setRoomTitle(room) {
@@ -131,6 +139,10 @@ const store = {
     this.fishStatus = st.fishStatus || {};
     this.setRoomTitle(this.config.stage.room);
     this.setPuppetBadge(this.config.stage.activeModel || 'hikari', this.config.stage.activeModelName);
+    // A full state (profile activation, the snapshot after a reconnect) may carry other vision settings: Eye Watch
+    // reacts through the same single handler as every other vision change (a no-op when nothing changed).
+    this.onPatchVision?.();
+    this.onVoiceInterruptionsChange?.();
   },
 
   async playSample() {
@@ -142,6 +154,9 @@ const store = {
     if (this.fishCall.connected || this.fishCall.connecting) {
       await this.fishCall.disconnect();
     } else {
+      // The call owns the microphone: a push-to-talk turn that is recording (or still starting) is dropped first -
+      // mic tracks stopped, /ws/asr closed - so two captures never run side by side.
+      this.releasePtt?.();
       const mode = this.config?.ai?.fishAgentMode || 'drama-3';
       await this.fishCall.connect(mode, true);
     }
@@ -222,6 +237,7 @@ async function boot() {
   }
 
   /* ───────── Built-in full-duplex Fish Drama 3 / Live 3 ───────── */
+  let prevCallStructural = '';
   store.fishCall = new FishCallManager({
     onState: (st) => {
       btnFishCall.classList.toggle('connecting', Boolean(st.connecting));
@@ -253,7 +269,11 @@ async function boot() {
         }).catch(() => {});
       }
       lastFishSession = sessionId;
-      softRerender(store);
+      const structural = `${Boolean(st.connected)}|${Boolean(st.connecting)}|${Boolean(st.micMuted)}|${st.mode || ''}`;
+      if (structural !== prevCallStructural) {
+        prevCallStructural = structural;
+        softRerender(store);
+      }
     },
     onMessage: async ({ role, text }) => {
       if (!text) return;
@@ -557,11 +577,39 @@ async function boot() {
   });
 
   /* ───────── Room animation loop (60 FPS procedural environment & particles) ───────── */
+  let previewVisible = true;
+  let roomFrame = 0;
+
   function animRoom(now) {
     roomRenderer.render(now * 0.001, store.config.stage, ptrX, ptrY);
-    requestAnimationFrame(animRoom);
+    roomFrame = requestAnimationFrame(animRoom);
   }
-  requestAnimationFrame(animRoom);
+
+  function sendPreviewVisibility() {
+    if (store.ws?.readyState === WebSocket.OPEN) {
+      store.ws.send(JSON.stringify({ type: 'stage_visibility', visible: previewVisible }));
+    }
+  }
+
+  function syncPreviewVisibility() {
+    const visible = !document.hidden && window.__hikariDesktopVisible !== false;
+    if (visible === previewVisible) return;
+    previewVisible = visible;
+    avatarRenderer.setPaused(!visible);
+    roomRenderer.setPaused(!visible);
+    if (visible) {
+      roomFrame = requestAnimationFrame(animRoom);
+    } else {
+      cancelAnimationFrame(roomFrame);
+      roomFrame = 0;
+    }
+    sendPreviewVisibility();
+  }
+
+  document.addEventListener('visibilitychange', syncPreviewVisibility);
+  window.addEventListener('hikari-desktop-visibility', syncPreviewVisibility);
+  roomFrame = requestAnimationFrame(animRoom);
+  syncPreviewVisibility();
 
   /* ───────── Stage interaction: look-at, Shift/right-drag move, wheel scale, head-pat & poke ───────── */
   // On-screen rect of the avatar quad — mirrors AvatarGLRenderer.drawPacket's NDC placement.
@@ -688,16 +736,138 @@ async function boot() {
   }, { passive: false });
 
   /* ───────── Synchronized voice audio playback + interrupt ───────── */
+  let wavStream = '';            // lip-sync track id of the WAV in <audio> (the speech event's `stream`)
   audioEl.addEventListener('timeupdate', () => {
-    if (!audioEl.paused) store.sendWs({ type: 'audio_sync', time: audioEl.currentTime });
+    // Tagged with the track it reports on: the server ignores a late report about a clip it already replaced.
+    if (!audioEl.paused) store.sendWs({ type: 'audio_sync', time: audioEl.currentTime, stream: wavStream });
   });
   audioEl.addEventListener('ended', () => {
     if (!store.fishCall.connected) btnInterrupt.hidden = true;
   });
+  for (const event of ['playing', 'pause', 'ended']) audioEl.addEventListener(event, syncVoiceMonitor);
+
+  /* ───────── Live raw-PCM voice: Fish HTTP `format: pcm` phrases streamed as they arrive ─────────
+   * pcm_start / pcm_chunk / pcm_end (base64 s16le mono) from the server's SegmentPlayer. Blocks are scheduled
+   * back to back on one WebAudio timeline that mirrors the server lip-sync track exactly (lead, phrase gap,
+   * underrun = play now), and `audio_sync` keeps the mouth locked to what is heard. */
+  const pcmVoice = {
+    ctx: null, stream: '', clock: new PcmClock(), gap: 0, seg: null, segStarted: false,
+    sources: new Set(), syncTimer: 0,
+    context() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        try { this.ctx = new AC({ latencyHint: 'interactive' }); } catch { return null; }
+      }
+      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+      return this.ctx;
+    },
+    flush() {
+      for (const src of this.sources) { try { src.onended = null; src.stop(); } catch { /* already ended */ } }
+      this.sources.clear();
+    },
+    stop() {
+      this.flush();
+      this.stream = '';
+      this.seg = null;
+      clearInterval(this.syncTimer);
+      this.syncTimer = 0;
+      syncVoiceMonitor();
+    },
+    start(msg) {
+      const ctx = this.context();
+      if (!ctx) return;
+      if (msg.stream !== this.stream) {            // a new reply replaces whatever was still queued
+        this.stop();
+        audioEl.pause();
+        this.stream = msg.stream;
+        this.clock.begin(ctx.currentTime, performance.now(), Number(msg.lead) || 0);
+        this.syncTimer = setInterval(() => this.sync(), 200);
+      }
+      this.gap = Number(msg.gap) || 0;
+      this.seg = { text: msg.text || '', tag: msg.tag || 'hikari', rate: Number(msg.rate) || 24000 };
+      this.segStarted = false;
+      btnInterrupt.hidden = false;
+    },
+    chunk(msg) {
+      if (!this.ctx || !this.seg || msg.stream !== this.stream || typeof msg.data !== 'string') return;
+      const running = this.ctx.state === 'running';
+      const bin = running ? atob(msg.data) : '';
+      const n = bin.length >> 1;
+      if (running && !n) return;
+      const gap = this.segStarted ? 0 : this.gap;
+      const now = this.ctx.currentTime;
+      const slot = this.clock.schedule(running, now, performance.now(), n / this.seg.rate, gap);
+      if (slot.drop) {
+        // Suspended (no user gesture yet / tab frozen): the context clock stands still, so every block queued now
+        // would start at the same instant and burst out together later, far behind the lip-sync. The block is
+        // dropped and - at the start of the stall - what was already scheduled is stopped too. audio_sync stays
+        // silent meanwhile (PcmClock.syncTime), so the frozen clock is never reported to the server. Playback
+        // resumes, re-anchored to real time, with the first block after the context runs again.
+        if (slot.flush) this.flush();
+        this.context();
+        if (!this.segStarted) {
+          this.segStarted = true;
+          if (this.seg.text) showSubtitle(this.seg.tag, this.seg.text, Math.max(3, this.seg.text.length / 13) + 1.5);
+        }
+        return;
+      }
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        let v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8);
+        if (v >= 0x8000) v -= 0x10000;
+        f[i] = v / 32768;
+      }
+      const buf = this.ctx.createBuffer(1, n, this.seg.rate);
+      buf.copyToChannel(f, 0);
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.ctx.destination);
+      const at = slot.at;                          // (underrun: "now", like the server's lip-sync track)
+      src.start(at);
+      this.sources.add(src);
+      btnInterrupt.hidden = false;                 // (an underrun hid it when the queue ran dry: she is audible again)
+      syncVoiceMonitor();
+      src.onended = () => {
+        this.sources.delete(src);
+        if (!this.sources.size && !store.fishCall?.connected && this.ctx.currentTime >= this.clock.nextTime - 0.01) {
+          btnInterrupt.hidden = true;
+          syncVoiceMonitor();
+        }
+      };
+      if (!this.segStarted) {
+        this.segStarted = true;
+        const { text, tag } = this.seg;
+        const delay = Math.max(0, (at - now) * 1000);
+        if (text) setTimeout(() => { if (this.stream === msg.stream) showSubtitle(tag, text, Math.max(3, text.length / 13) + 1.5); }, delay);
+      }
+    },
+    sync() {
+      if (!this.ctx || !this.stream) return;
+      const t = this.ctx.currentTime;
+      const running = this.ctx.state === 'running';
+      if (running && !this.sources.size && t > this.clock.nextTime + 3) {   // long finished: stop reporting
+        clearInterval(this.syncTimer);
+        this.syncTimer = 0;
+        return;
+      }
+      // What the viewer hears now, as track time - or null: a suspended context's clock is frozen, and reporting
+      // it would make the server re-anchor the lip-sync to that same spot five times a second.
+      const time = this.clock.syncTime(running, t, this.ctx.outputLatency || this.ctx.baseLatency || 0);
+      // `stream` names the reply this clock belongs to (the server drops a report about one it already replaced)
+      if (time !== null) store.sendWs({ type: 'audio_sync', time, stream: this.stream });
+    },
+  };
+  // Browsers only start audio after a user gesture: unlock the PCM voice context on the first one.
+  const unlockPcmVoice = () => { pcmVoice.context(); };
+  window.addEventListener('pointerdown', unlockPcmVoice, { once: true, capture: true });
+  window.addEventListener('keydown', unlockPcmVoice, { once: true, capture: true });
 
   function showSpeech(msg) {
     if (msg.text) showSubtitle(msg.tag || 'hikari', msg.text, (msg.duration || 4) + 2);
     if (msg.audioUrl) {
+      pcmVoice.stop();                             // a WAV segment owns playback (and audio_sync) now
+      wavStream = typeof msg.stream === 'string' ? msg.stream : '';
       audioEl.src = msg.audioUrl;
       audioEl.currentTime = 0;
       audioEl.play().catch(() => {});
@@ -707,30 +877,45 @@ async function boot() {
 
   /* ───────── WebSocket bridge with auto-reconnect ───────── */
   let wsEverConnected = false;
+  // Guards the /api/state snapshot fetched after a reconnect: it is applied only on the socket that asked for it
+  // and only if no newer state (config_sync, model_changed, a full `state`) arrived over the socket meanwhile.
+  const stateGate = new SnapshotGate();
   function connectWs() {
-    const ws = new WebSocket(`ws://${location.host}/ws`);
+    const ws = new WebSocket(`ws://${location.host}/ws${previewVisible ? '' : '?frames=paused'}`);
     ws.binaryType = 'arraybuffer';
     store.ws = ws;
     ws.onopen = () => {
       const reconnected = wsEverConnected;
       wsEverConnected = true;
       wsOnline = true;
+      sendPreviewVisibility();
+      syncHostMic(true);
       updateStatus();
       if (reconnected) {
+        const ticket = stateGate.begin(ws);
         fetch('/api/state', { cache: 'no-store' }).then((r) => r.json()).then((d) => {
+          if (!stateGate.accepts(ticket, store.ws)) return;     // superseded: a slow answer never rolls state back
           if (d?.config) { store.applyState(d); store.rerenderPanel(); }
         }).catch(() => {});
       }
     };
     ws.onmessage = async (ev) => {
       if (typeof ev.data !== 'string') {
+        // Queues the packet (newest-packet slot) and returns at once; decode + draw run inside the renderer.
         await avatarRenderer.drawPacket(ev.data, store.config.stage, ptrX, ptrY);
         return;
       }
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === 'telemetry') {
-        document.getElementById('hud-fps').textContent = `${msg.fps} FPS`;
+        // Headline = avatar frames THIS window really drew in the last second. msg.fps is only the server's
+        // dispatch rate (packets handed to the socket), which can read 60 while fewer frames are drawn.
+        const drawn = avatarRenderer.frameStats();
+        const hudFps = document.getElementById('hud-fps');
+        hudFps.textContent = `${drawn.fps} FPS · srv ${msg.fps}`;
+        hudFps.title = `Avatar drawn here: ${drawn.fps} draws/s (P95 interval ${drawn.p95.toFixed(1)} ms, `
+          + `${drawn.superseded} superseded, ${drawn.failed} failed of ${drawn.received} packets) · `
+          + `server dispatch: ${msg.fps} FPS`;
         document.getElementById('hud-viseme').textContent = `Viseme: ${msg.viseme}`;
         store.telemetry = { viseme: msg.viseme, bands: msg.bands || [] };
         store.hooks = msg.hooks || store.hooks;
@@ -743,35 +928,438 @@ async function boot() {
           }
         }
       } else if (msg.type === 'speech') {
-        showSpeech(msg);
+        if (!pttLive?.voiceGate) showSpeech(msg);
+      } else if (msg.type === 'pcm_start') {
+        if (!pttLive?.voiceGate) pcmVoice.start(msg);
+      } else if (msg.type === 'pcm_chunk') {
+        if (!pttLive?.voiceGate) pcmVoice.chunk(msg);
+      } else if (msg.type === 'pcm_end') {
+        /* the phrase is complete; its scheduled blocks keep playing */
       } else if (msg.type === 'interrupt') {
         audioEl.pause();
+        pcmVoice.stop();
         if (!store.fishCall.connected) btnInterrupt.hidden = true;
+      } else if (msg.type === 'chat_error' && msg.incomplete) {
+        // The LLM stream died after part of the reply was already voiced: what she said stays, but the turn is
+        // reported as cut off instead of passing for a finished answer. (A turn that failed outright also sends a
+        // `speech` event with its error text, so only the incomplete case is shown from here.)
+        showSubtitle('chat error', String(msg.error || 'The reply was cut off.'), 6.0);
       } else if (msg.type === 'config_sync') {
+        stateGate.bump();
         // Keep locally-set sections an older server doesn't know about yet (e.g. memory).
         if (store.config?.memory && msg.config && !msg.config.memory) msg.config.memory = store.config.memory;
         store.config = msg.config;
+        store.onPatchVision?.();                   // vision switched off / re-pointed from another tab
+        store.onVoiceInterruptionsChange?.();
+      } else if (msg.type === 'model_changed') {
+        stateGate.bump();
+        // Another puppet is on stage (switched here, in another tab, by a profile or after a delete): adopt its
+        // id, framing and parameter list right away, and never draw a frame of the previous puppet that was
+        // still being decoded.
+        avatarRenderer.dropPending();
+        if (Array.isArray(msg.paramsMeta)) store.paramsMeta = msg.paramsMeta;
+        if (store.config?.stage && typeof msg.activeModel === 'string') store.config.stage.activeModel = msg.activeModel;
+        if (store.config?.camera && msg.camera && typeof msg.camera === 'object') Object.assign(store.config.camera, msg.camera);
+        store.setPuppetBadge(msg.activeModel || 'hikari');
+        if (['look', 'motion', 'advanced'].includes(store.activeTab)) store.rerenderPanel();   // puppet-specific pages
       } else if (msg.type === 'profiles') {
         store.profiles = Array.isArray(msg.profiles) ? msg.profiles : store.profiles;
         if (store.activeTab === 'look') store.rerenderPanel();
       } else if (msg.type === 'state' && msg.state?.config) {
+        stateGate.bump();
         // A Character Profile was activated (maybe from another tab): adopt the full state.
         store.activeProfileId = typeof msg.profileId === 'string' ? msg.profileId : '';
         store.applyState(msg.state);
         store.rerenderPanel();
       }
     };
-    ws.onclose = () => { wsOnline = false; updateStatus(); setTimeout(connectWs, 1000); };
+    ws.onclose = () => {
+      wsOnline = false;
+      // The studio is gone (restart / dropped viewer): whatever was queued would keep playing with a frozen mouth
+      // and its audio_sync timer would keep ticking. Stop the PCM sources + timer and pause the WAV.
+      pcmVoice.stop();
+      audioEl.pause();
+      stopVoiceMonitor();
+      if (pttLive?.voiceGate) cancelPtt();
+      if (!store.fishCall?.connected) btnInterrupt.hidden = true;
+      updateStatus();
+      setTimeout(connectWs, 1000);
+    };
   }
   connectWs();
+  setTimeout(() => store.fishCall?.preload?.(), 1200);
 
   /* ───────── Bottom bar: call, mic (push-to-talk / call mute), chat, interrupt ───────── */
   btnFishCall.addEventListener('click', () => store.toggleFishCall());
 
-  let pttRecorder = null;
-  let pttChunks = [];
-  let pttStream = null;
+  // Push-to-talk ownership (guards.js PttLedger). A turn is registered the moment it holds mic tracks and stays in
+  // the ledger - cancellable - through worklet loading, recording AND transcription. A Fish Live Call takes the
+  // microphone exclusively: ptt.cancelAll() releases every turn at once, and a transcript is only ever dispatched
+  // through ptt.settle(turn), which is false for a turn that was cancelled in the meantime.
+  const ptt = new PttLedger();
   let pttStarting = false;
+  let pttLive = null;            // realtime turn that holds the mic now (Fish streaming ASR over /ws/asr)
+  let pttRec = null;             // MediaRecorder turn that holds the mic now (batch mode / worklet fallback)
+  let voiceMonitor = null;      // idle capture during reply playback, promoted to pttLive on speech
+  let voiceMonitorStarting = false;
+  let voiceMonitorBlocked = false;
+  let hostMicReported = false;
+  let hostChatDispatches = 0;
+  // While /ws/asr is open the SERVER owns the batch fallback (it answers `final` or `error`). This is only the
+  // last resort for a socket that went silent: longer than the server's worst case (6 s commit + 20 s batch).
+  const PTT_FINAL_WAIT_MS = 30000;
+  const PTT_SERVER_BATCH_WAIT_MS = 45000;        // after the server took the fallback: wait, never re-upload
+
+  function syncHostMic(force = false) {
+    const monitorTurn = voiceMonitor?.live?.turn;
+    const active = pttStarting || hostChatDispatches > 0 || [...ptt.turns].some((turn) => turn !== monitorTurn);
+    if (!force && active === hostMicReported) return;
+    hostMicReported = active;
+    store.sendWs({ type: 'host_mic', active });
+  }
+
+  /** Drop every push-to-talk turn - starting, recording or waiting for its transcript - without sending anything:
+   *  mic tracks stopped, /ws/asr closed, a batch upload aborted (store.toggleFishCall calls this first). */
+  function cancelPtt() {
+    stopVoiceMonitor();
+    ptt.cancelAll();                             // -> teardownLive / teardownRec of every turn
+    pttLive = null;
+    pttRec = null;
+    btnMic.classList.remove('active');
+    syncHostMic();
+  }
+  store.releasePtt = cancelPtt;
+
+  const replyAudible = () => pcmVoice.sources.size > 0
+    || (!audioEl.paused && !audioEl.ended && audioEl.readyState >= 2);
+
+  function canWatchForInterruptions() {
+    return store.config?.ai?.voiceInterruptions === true && document.visibilityState === 'visible'
+      && document.hasFocus() && !store.fishCall?.connected && !store.fishCall?.connecting
+      && !pttStarting && !pttLive && !pttRec && replyAudible();
+  }
+
+  function stopVoiceMonitor() {
+    const monitor = voiceMonitor;
+    voiceMonitor = null;
+    if (monitor?.live) {
+      teardownLive(monitor.live);
+      ptt.drop(monitor.live.turn);
+    }
+  }
+
+  function syncVoiceMonitor() {
+    if (!canWatchForInterruptions()) {
+      stopVoiceMonitor();
+      return;
+    }
+    if (voiceMonitor || voiceMonitorStarting || voiceMonitorBlocked || ptt.turns.size) return;
+    const asrMode = store.config.ai.fishAsrMode || 'realtime';
+    const monitor = { live: null, gate: new VoiceInterruption(), realtime: asrMode === 'realtime' };
+    voiceMonitor = monitor;
+    voiceMonitorStarting = true;
+    const superseded = () => voiceMonitor !== monitor || !canWatchForInterruptions();
+    startLivePtt(superseded, asrMode === 'parakeet', monitor).then((live) => {
+      if (!live && voiceMonitor === monitor) stopVoiceMonitor();
+    }).catch(() => {
+      if (voiceMonitor !== monitor) return;
+      voiceMonitorBlocked = true;   // don't reopen a failing permission prompt on every outgoing audio chunk
+      stopVoiceMonitor();
+    }).finally(() => {
+      voiceMonitorStarting = false;
+      if (voiceMonitor !== monitor) syncVoiceMonitor();
+    });
+  }
+
+  function syncVoiceFocus() {
+    if (pttLive?.voiceGate && (document.visibilityState !== 'visible' || !document.hasFocus())) cancelPtt();
+    syncVoiceMonitor();
+  }
+
+  store.onVoiceInterruptionsChange = () => {
+    if (store.config?.ai?.voiceInterruptions !== true) {
+      voiceMonitorBlocked = false;
+      if (pttLive?.voiceGate) cancelPtt();
+    }
+    syncVoiceMonitor();
+  };
+  window.addEventListener('focus', syncVoiceFocus);
+  window.addEventListener('blur', syncVoiceFocus);
+  window.addEventListener('pagehide', cancelPtt);
+  document.addEventListener('visibilitychange', syncVoiceFocus);
+
+  async function handleTranscript(r) {
+    if (r && r.ok && r.text) {
+      showSubtitle('you', r.text, 3.5);
+      await sendChatText(r.text);
+    } else {
+      showSubtitle('stt', r?.error || 'No speech detected.', 3.5);
+    }
+  }
+
+  /** The only way a push-to-talk transcript (realtime `final` or a batch /api/stt answer) leaves the page. */
+  async function dispatchTranscript(turn, r) {
+    if (!ptt.settle(turn)) return;               // cancelled meanwhile (a call owns the mic now) or already done
+    hostChatDispatches += 1;                     // keep host priority until the chat endpoint takes the correction
+    try {
+      await handleTranscript(r);
+    } finally {
+      hostChatDispatches -= 1;
+      syncHostMic();
+    }
+  }
+
+  /** The turn ends with a message instead of a transcript. */
+  function failTurn(turn, text) {
+    if (!ptt.live(turn)) return;
+    ptt.drop(turn);
+    syncHostMic();
+    showSubtitle('stt', text, 3.5);
+  }
+
+  // 16 kHz s16le mono from the mic context's rate (linear interpolation, carried across blocks).
+  function makeDownsampler(inRate, outRate = 16000) {
+    const step = inRate / outRate;
+    let t = 0;
+    let last = 0;
+    return (x) => {
+      const n = x.length;
+      if (!n) return new Int16Array(0);
+      const out = new Int16Array(Math.ceil(n / step) + 2);
+      let k = 0;
+      while (t < n - 1) {
+        const i = Math.floor(t);
+        const fr = t - i;
+        const a = i < 0 ? last : x[i];
+        const b = x[i + 1];
+        const v = Math.max(-1, Math.min(1, a + (b - a) * fr));
+        out[k++] = v < 0 ? v * 0x8000 : v * 0x7fff;
+        t += step;
+      }
+      t -= n;
+      last = x[n - 1];
+      return out.slice(0, k);
+    };
+  }
+
+  function pcm16ToWav(chunks, rate = 16000) {
+    const bytes = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+    const buf = new ArrayBuffer(44 + bytes);
+    const v = new DataView(buf);
+    const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + bytes, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    str(36, 'data'); v.setUint32(40, bytes, true);
+    const body = new Uint8Array(buf, 44);
+    let off = 0;
+    for (const c of chunks) { body.set(new Uint8Array(c.buffer, c.byteOffset, c.byteLength), off); off += c.byteLength; }
+    return new Blob([buf], { type: 'audio/wav' });
+  }
+
+  function releaseLiveCapture(live) {
+    try { live.src?.disconnect(); live.node?.disconnect(); } catch { /* already gone */ }
+    if (live.node) live.node.port.onmessage = null;
+    live.stream?.getTracks().forEach((t) => t.stop());
+    live.ctx?.close().catch(() => {});
+  }
+
+  /** Everything a realtime turn holds: mic tracks, audio graph, /ws/asr, its timer, a batch upload in flight. */
+  function teardownLive(live) {
+    live.released = true;
+    clearTimeout(live.timer);
+    releaseLiveCapture(live);
+    try {
+      if (live.ws?.readyState === WebSocket.OPEN) live.ws.send(JSON.stringify({ type: 'cancel' }));
+      live.ws?.close();
+    } catch { /* closed */ }
+    live.abort?.abort();
+    if (pttLive === live) pttLive = null;
+  }
+
+  // Submit a recorded turn locally or retry a failed Fish stream, unless the server owns the retry.
+  async function transcribeCapture(live) {
+    const turn = live.turn;
+    if (!ptt.live(turn) || live.uploading) return;
+    clearTimeout(live.timer);
+    if (!ptt.mayUpload(turn)) { failTurn(turn, 'Transcription failed.'); return; }
+    live.uploading = true;
+    try { live.ws?.close(); } catch { /* closed */ }
+    if (!live.bytes) { failTurn(turn, 'No speech detected.'); return; }
+    try {
+      const fd = new FormData();
+      fd.append('audio', pcm16ToWav(live.chunks), 'mic.wav');
+      live.abort = new AbortController();        // cancelPtt() aborts the upload with the turn
+      const url = live.local ? '/api/stt?mode=parakeet' : '/api/stt';
+      const r = await (await fetch(url, { method: 'POST', body: fd, signal: live.abort.signal })).json();
+      await live.interruption;
+      await dispatchTranscript(turn, r);
+    } catch (err) {
+      failTurn(turn, err?.message || 'Transcription failed.');
+    }
+  }
+
+  /** Start a realtime turn. Resolves to the turn's record, or null when it was superseded / cancelled while it
+   *  was starting (a call took the mic, or the viewer clicked again); throws when capture cannot be set up. */
+  async function startLivePtt(superseded, local, monitor = null) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC || !window.AudioWorkletNode) throw new Error('No AudioWorklet');
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    if (superseded()) {                          // a call took the mic while the permission prompt was open
+      stream.getTracks().forEach((t) => t.stop());
+      return null;
+    }
+    const live = { stream, ctx: null, node: null, src: null, ws: null, chunks: [], bytes: 0, queue: [],
+                   released: false, uploading: false, abort: null, timer: 0, turn: null, local,
+                   voiceGate: monitor?.gate, interruption: null };
+    // Registered NOW - the mic tracks exist - not when the worklet has finished loading: a Fish call that starts
+    // during the load releases this capture at once through the ledger.
+    live.turn = ptt.open(() => teardownLive(live));
+    if (monitor) monitor.live = live;
+    else pttLive = live;
+    try {
+      live.ctx = new AC({ latencyHint: 'interactive', ...(monitor && { sampleRate: 48000 }) });
+      await live.ctx.audioWorklet.addModule('/static/js/pcm-worklet.js');
+      if (!ptt.live(live.turn)) return null;     // cancelled / stopped during the load (already torn down)
+      live.src = live.ctx.createMediaStreamSource(stream);
+      live.node = new AudioWorkletNode(live.ctx, 'remote-pcm');
+      const mute = live.ctx.createGain();
+      mute.gain.value = 0;
+      live.src.connect(live.node);
+      live.node.connect(mute).connect(live.ctx.destination);   // keeps the worklet pulled; never audible
+    } catch (err) {
+      const mine = ptt.live(live.turn);
+      teardownLive(live);
+      ptt.drop(live.turn);
+      if (!mine) return null;
+      throw err;
+    }
+    if (!monitor) live.turn.state = 'recording';
+    const down = makeDownsampler(live.ctx.sampleRate);
+    live.node.port.onmessage = (e) => {
+      if (live.released) return;
+      let pcm = down(new Float32Array(e.data));
+      if (!pcm.length) return;
+      if (monitor && voiceMonitor === monitor) {
+        if (superseded()) { stopVoiceMonitor(); return; }
+        // Keep 350 ms of local pre-roll so waiting for sustained voice preserves the first syllable.
+        live.chunks.push(pcm);
+        live.bytes += pcm.byteLength;
+        while (live.bytes - live.chunks[0].byteLength >= 11200) live.bytes -= live.chunks.shift().byteLength;
+        if (live.voiceGate.feed(pcm) !== 'start') return;
+        voiceMonitor = null;
+        pttLive = live;
+        live.turn.state = 'recording';
+        syncHostMic();
+        live.interruption = interruptSpeech().catch(() => {});
+        btnMic.classList.add('active');
+        showSubtitle('listening', 'Listening…', 7.0);
+        if (monitor.realtime) {
+          live.queue = [...live.chunks];
+          connectLiveAsr(live);
+        }
+        return;
+      }
+      // 2-minute cap: keep (and send) only what still fits, then release the mic and commit the turn. Without it
+      // a mic left open kept buffering audio the server had long stopped accepting.
+      const PTT_MAX_BYTES = PTT_MAX_PCM_BYTES;
+      const room = PTT_MAX_BYTES - live.bytes;
+      if (room <= 0) return;
+      if (pcm.byteLength > room) pcm = pcm.slice(0, room >> 1);
+      live.chunks.push(pcm);
+      live.bytes += pcm.byteLength;
+      if (live.ws?.readyState === WebSocket.OPEN) live.ws.send(pcm.buffer);
+      else if (live.ws) live.queue.push(pcm);
+      if (live.bytes >= PTT_MAX_BYTES && pttLive === live) {
+        stopLivePtt();
+        showSubtitle('stt', 'Two-minute limit reached — transcribing…', 6.0);
+      } else if (live.voiceGate?.feed(pcm) === 'stop' && pttLive === live) {
+        stopLivePtt();
+      }
+    };
+    if (!local && !monitor) connectLiveAsr(live);
+    return live;
+  }
+
+  function connectLiveAsr(live) {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws/asr`);
+    ws.binaryType = 'arraybuffer';
+    live.ws = ws;
+    ws.onopen = () => {
+      for (const pcm of live.queue) ws.send(pcm.buffer);
+      live.queue = [];
+      if (live.released) ws.send(JSON.stringify({ type: 'stop' }));
+    };
+    ws.onmessage = async (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      const turn = live.turn;
+      if (!ptt.live(turn)) return;               // cancelled (a call owns the mic) or already dispatched
+      if (msg.type === 'draft' && msg.text) {
+        showSubtitle('you', msg.text, 6.0);
+      } else if (msg.type === 'limit') {
+        // The server reached its cap first and is committing the turn: let go of the mic, its `final` follows.
+        if (pttLive === live) stopLivePtt();
+      } else if (msg.type === 'fallback') {
+        // Realtime failed and the SERVER is running batch ASR on the audio it kept. From here on this page must
+        // not upload that audio as well: the blind-retry timer is disarmed (it used to stay armed and fire a
+        // second /api/stt upload while the server's transcription was still running), and a socket that closes
+        // now ends the turn with an error instead of an upload.
+        ptt.serverFallback(turn);
+        clearTimeout(live.timer);
+        live.timer = setTimeout(() => failTurn(turn, 'Transcription timed out.'), PTT_SERVER_BATCH_WAIT_MS);
+        showSubtitle('fish asr', 'Transcribing…', 25.0);
+      } else if (msg.type === 'final') {
+        clearTimeout(live.timer);
+        if (pttLive === live) {                    // (a final that arrives while the mic is still open)
+          pttLive = null;
+          live.released = true;
+          releaseLiveCapture(live);
+          btnMic.classList.remove('active');
+        }
+        ws.onclose = null;
+        try { ws.close(); } catch { /* closed */ }
+        await live.interruption;
+        await dispatchTranscript(turn, { ok: true, text: msg.text });
+      } else if (msg.type === 'error') {
+        if (msg.fallback !== false) {
+          live.wsFailed = true;
+          if (live.released) transcribeCapture(live);
+        } else {
+          clearTimeout(live.timer);
+          failTurn(turn, msg.error || 'Transcription failed.');
+        }
+      }
+    };
+    ws.onclose = () => {
+      if (!ptt.live(live.turn)) return;
+      live.wsFailed = true;
+      if (live.released) transcribeCapture(live);      // (ends with an error, not an upload, if the server owned it)
+    };
+  }
+
+  /** Release the mic of the realtime turn. The turn itself stays in the ledger until its transcript arrives. */
+  function stopLivePtt() {
+    const live = pttLive;
+    pttLive = null;
+    if (!live) return;
+    live.released = true;
+    live.turn.state = 'transcribing';
+    releaseLiveCapture(live);
+    btnMic.classList.remove('active');
+    showSubtitle('stt', 'Transcribing…', 6.0);
+    if (live.wsFailed || !live.ws || live.ws.readyState > WebSocket.OPEN) {
+      transcribeCapture(live);
+      return;
+    }
+    if (live.ws.readyState === WebSocket.OPEN) live.ws.send(JSON.stringify({ type: 'stop' }));
+    // The server answers `final` (realtime, or its own batch fallback) or `error`. A fixed 8 s timer here used to
+    // upload the same audio to /api/stt while the server's slow commit / batch fallback was still running.
+    live.timer = setTimeout(() => transcribeCapture(live), PTT_FINAL_WAIT_MS);
+  }
 
   async function sendChatText(message, { includeScreen = false } = {}) {
     if (!message) return;
@@ -785,14 +1373,23 @@ async function boot() {
     showSubtitle(look ? 'looking' : 'thinking', look ? 'Looking at your screen…' : '…', 10.0);
     btnVision.classList.toggle('busy', look);
     try {
+      const payload = look ? { message, includeScreen: true } : { message };
+      // Source "browser" = this page's own display picker: the server never captures the desktop in its place, so
+      // a look at the screen can only use a frame sent from here (while the share is running).
+      if ((store.config?.vision?.source || 'desktop') === 'browser' && store.config?.vision?.enabled !== false) {
+        const frame = grabBrowserFrameDataUrl();
+        if (frame) payload.imageDataUrl = frame;
+      }
       const response = await fetch('/api/chat', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(look ? { message, includeScreen: true } : { message }),
+        body: JSON.stringify(payload),
       });
-      if (!response.ok) {
-        const result = await response.json().catch(() => ({}));
-        throw new Error(result.error || `Studio returned HTTP ${response.status}`);
-      }
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || `Studio returned HTTP ${response.status}`);
+      // HTTP 200 can still carry a problem the viewer has to see: an explicit look at the screen that could not
+      // capture (visionError / visionStatus - she answers that she could not see it) is shown here. A reply that
+      // was cut off mid-stream arrives as the `chat_error` broadcast (every tab, see the socket handler).
+      if (result.visionError) showSubtitle('vision', String(result.visionError), 5.0);
     } catch (error) {
       showSubtitle('chat error', error.message, 6);
     } finally {
@@ -812,25 +1409,45 @@ async function boot() {
   const btnVisionPopSettings = document.getElementById('btn-vision-pop-settings');
 
   let visionWatching = false;
+  let visionGen = 0;             // bumped by Stop / Start / source change: a tick still in flight is then discarded
+  let visionEpoch = null;        // watch-session epoch issued by the server at Start (null: no session yet)
   let visionTimer = null;
   let visionTickInFlight = false;
   let visionLastSentText = '';
-  let pendingFishVisionObs = '';
+  let pendingFishVision = null;  // { text, gen, source }: an observation queued while she is mid-sentence
   let suppressSilentFishUntil = 0;
   let browserStream = null;
   let browserVideo = null;
   let browserCanvas = null;
+  const visionState = () => {
+    const v = store.config?.vision || {};
+    return { enabled: v.enabled, source: v.source || 'desktop', intervalSec: Number(v.intervalSec || 10) };
+  };
+  let visionApplied = visionState();   // the settings Eye Watch is acting on (see onVisionSettingsChanged)
 
   function flushPendingFishVision() {
-    if (!pendingFishVisionObs || !store.fishCall?.connected) return;
-    if (store.fishCall.sendSilentContext(pendingFishVisionObs)) {
+    const p = pendingFishVision;
+    if (!p || !store.fishCall?.connected) return;
+    // Rechecked at flush time: an observation queued before Stop, before Screen Vision was switched off or before
+    // the source changed describes a view the viewer took away - it is dropped, never sent into the call.
+    const now = visionState();
+    if (!mayFlushVision(p, { watching: visionWatching, gen: visionGen, source: now.source, enabled: now.enabled })) {
+      pendingFishVision = null;
+      return;
+    }
+    if (store.fishCall.sendSilentContext(p.text)) {
       suppressSilentFishUntil = Date.now() + 3500;
-      visionLastSentText = pendingFishVisionObs;
-      pendingFishVisionObs = '';
+      visionLastSentText = p.text;
+      pendingFishVision = null;
     }
   }
 
+  // Guards the display picker: a getDisplayMedia() that resolves after Stop / a source change / vision off (or
+  // after a newer picker was opened) must not leave its tracks running (guards.js CaptureGate).
+  const captureGate = new CaptureGate();
+
   function stopBrowserCaptureStream() {
+    captureGate.invalidate();                      // a picker that is still open is superseded from here on
     if (browserStream) {
       try { browserStream.getTracks().forEach((t) => t.stop()); } catch {}
       browserStream = null;
@@ -848,8 +1465,13 @@ async function boot() {
       showSubtitle('vision', 'Browser screen picker unavailable here — pick a window or monitor instead', 4.5);
       return false;
     }
+    // The capture generation is taken BEFORE the picker opens and checked when it resolves: the viewer may press
+    // Stop, change the source or switch Screen Vision off while the picker is still on screen.
+    const ticket = captureGate.begin();
     try {
-      browserStream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 2, max: 5 } }, audio: false });
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 2, max: 5 } }, audio: false });
+      if (!captureGate.adopt(ticket, stream)) return false;     // superseded: every track was stopped right there
+      browserStream = stream;
       const track = browserStream.getVideoTracks()[0];
       if (track) track.addEventListener('ended', () => { if (visionWatching && (store.config?.vision?.source === 'browser')) stopVisionWatch(true); });
       browserVideo = document.createElement('video');
@@ -857,9 +1479,9 @@ async function boot() {
       browserVideo.playsInline = true;
       browserVideo.srcObject = browserStream;
       await browserVideo.play();
-      return true;
+      return captureGate.current(ticket);          // (released while the preview started: already stopped)
     } catch {
-      stopBrowserCaptureStream();
+      if (captureGate.current(ticket)) stopBrowserCaptureStream();   // (never tear down a newer picker's capture)
       return false;
     }
   }
@@ -931,21 +1553,46 @@ async function boot() {
     const vcfg = store.config?.vision || {};
     if (vcfg.enabled === false) { stopVisionWatch(false); return; }
     visionTickInFlight = true;
+    const gen = visionGen;
     btnVision.classList.add('busy');
     try {
       const src = vcfg.source || 'desktop';
       const srcLabel = vcfg.sourceLabel || 'Primary Monitor';
-      const payload = { source: src, sourceLabel: srcLabel, force: Boolean(force) };
+      // Every watch session has an epoch the server issued at Start. It travels with each tick (in the query, so
+      // the server can refuse a stale frame before it even reads the upload, and in the body): a frame that was
+      // still uploading when Stop was pressed can no longer switch the watch back on.
+      if (visionEpoch === null) {
+        const started = await fetch('/api/vision/observe', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ start: true }),
+        }).then((r) => r.json()).catch(() => ({}));
+        if (gen !== visionGen || !visionWatching) return;
+        if (!Number.isFinite(started.epoch)) {
+          if (force && started.error) showSubtitle('vision', started.error, 4.5);
+          return;
+        }
+        visionEpoch = started.epoch;
+      }
+      const epoch = visionEpoch;
+      const payload = { source: src, sourceLabel: srcLabel, force: Boolean(force), epoch };
       if (src === 'browser') {
         const dataUrl = grabBrowserFrameDataUrl();
         if (!dataUrl) return;
         payload.imageDataUrl = dataUrl;
       }
-      const resp = await fetch('/api/vision/observe', {
+      const resp = await fetch(`/api/vision/observe?epoch=${encodeURIComponent(epoch)}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       const res = await resp.json().catch(() => ({}));
+      // Stopped, restarted or pointed at another source while this tick was in flight: its observation describes
+      // a view the viewer already took away. It is neither shown nor passed to the call.
+      if (gen !== visionGen || !visionWatching) return;
+      if (res.stale) {
+        // The server no longer knows this session (settings changed elsewhere, server restart): the next tick
+        // opens a new one. Nothing from this tick is used.
+        if (visionEpoch === epoch) visionEpoch = null;
+        return;
+      }
       if (!resp.ok || !res.ok) {
         if (force && res.error) showSubtitle('vision', res.error, 4.5);
         return;
@@ -958,10 +1605,11 @@ async function boot() {
           if (store.fishCall.sendSilentContext(res.description)) {
             suppressSilentFishUntil = Date.now() + 3500;
             visionLastSentText = res.description;
-            pendingFishVisionObs = '';
+            pendingFishVision = null;
           } else {
-            // She is mid-sentence — queue and deliver silently once she stops speaking.
-            pendingFishVisionObs = res.description;
+            // She is mid-sentence — queue and deliver silently once she stops speaking (flushPendingFishVision
+            // rechecks that this watch session, source and Screen Vision itself are still the same / on).
+            pendingFishVision = { text: res.description, gen, source: src };
           }
         } else {
           visionLastSentText = res.description;
@@ -989,10 +1637,16 @@ async function boot() {
     if ((vcfg.source || 'desktop') === 'browser') {
       const ok = await ensureBrowserCaptureStream();
       if (!ok) return;
+      // The picker was open for a while: only start if the settings still ask for the browser picker.
+      const now = visionState();
+      if (now.enabled === false || now.source !== 'browser') { stopBrowserCaptureStream(); return; }
     }
     visionWatching = true;
+    visionGen += 1;
+    visionEpoch = null;                            // the first tick opens a new session on the server
+    visionApplied = visionState();
     visionLastSentText = '';
-    pendingFishVisionObs = '';
+    pendingFishVision = null;
     syncVisionUi();
     const iv = Math.max(3, Math.min(120, Number(vcfg.intervalSec || 10)));
     const lbl = vcfg.sourceLabel || 'Primary Monitor';
@@ -1003,7 +1657,9 @@ async function boot() {
 
   function stopVisionWatch(notify = true) {
     visionWatching = false;
-    pendingFishVisionObs = '';
+    visionGen += 1;
+    visionEpoch = null;
+    pendingFishVision = null;
     if (visionTimer) { clearInterval(visionTimer); visionTimer = null; }
     stopBrowserCaptureStream();
     btnVision.classList.remove('busy');
@@ -1041,31 +1697,54 @@ async function boot() {
     else startVisionWatch();
   });
   btnVisionPopSettings?.addEventListener('click', () => { closeVisionPop(); openSettings('voice'); });
-  visionSourceSel?.addEventListener('change', async () => {
+  visionSourceSel?.addEventListener('change', () => {
     const src = visionSourceSel.value || 'desktop';
     const lbl = visionSourceSel.options[visionSourceSel.selectedIndex]?.textContent || src;
-    store.patch('vision', { source: src, sourceLabel: lbl });
-    if (src !== 'browser') stopBrowserCaptureStream();
-    syncVisionUi();
-    if (visionWatching) {
-      if (src === 'browser' && !(await ensureBrowserCaptureStream())) { stopVisionWatch(false); return; }
-      visionLastSentText = '';
-      runVisionTick(true);
-    }
+    store.patch('vision', { source: src, sourceLabel: lbl });      // -> onVisionSettingsChanged
   });
   visionIntervalSel?.addEventListener('change', () => {
     const iv = Math.max(3, Math.min(120, Number(visionIntervalSel.value) || 10));
-    store.patch('vision', { intervalSec: iv });
-    syncVisionUi();
-    if (visionWatching) scheduleVisionLoop();
+    store.patch('vision', { intervalSec: iv });                    // -> onVisionSettingsChanged
   });
   document.addEventListener('pointerdown', (e) => {
     if (visionPop && !visionPop.hidden && !visionPop.contains(e.target) && !btnVision.contains(e.target)) {
       closeVisionPop();
     }
   });
-  // Keep watch loop synced if the user edits intervalSec / source from Settings panel
-  store.onPatchVision = () => { syncVisionUi(); if (visionWatching) scheduleVisionLoop(); };
+  /** ONE handler for every change of the vision settings, wherever it came from - the eye popover, the Settings
+   *  panel, another tab (config_sync). The Settings panel used to only re-arm the timer: switching away from the
+   *  browser picker left its display tracks running, switching to it never opened the picker, and an observation
+   *  already queued for the Fish call was still delivered after Screen Vision was switched off. */
+  async function onVisionSettingsChanged() {
+    const next = visionState();
+    const plan = planVisionChange(visionApplied, next, visionWatching);
+    visionApplied = next;
+    if (plan.clearQueued) pendingFishVision = null;
+    if (plan.stop) {
+      stopVisionWatch(false);                      // timer, display capture, server session, queued context
+      return;
+    }
+    if (plan.closeBrowser) stopBrowserCaptureStream();
+    if (plan.restart) {
+      visionGen += 1;                              // a tick still describing the previous source is discarded
+      visionEpoch = null;                          // ... and the new source gets a new watch session
+      visionLastSentText = '';
+      if (plan.openBrowser) {
+        const gen = visionGen;                     // the watch generation this picker is opened for
+        const ok = await ensureBrowserCaptureStream();
+        // Stopped or re-pointed while the picker was open: that newer state owns the watch now (the stream of this
+        // picker, if any, was already stopped by the capture gate) - nothing here may stop or restart it.
+        if (gen !== visionGen || !visionWatching) return;
+        if (!ok) { stopVisionWatch(false); return; }
+      }
+      scheduleVisionLoop();
+      runVisionTick(true);
+    } else if (plan.reschedule) {
+      scheduleVisionLoop();
+    }
+    syncVisionUi();
+  }
+  store.onPatchVision = () => { onVisionSettingsChanged().catch(() => {}); };
 
   /* ───────── Live Call → visual backchanneling: throttled (~4 Hz) mic RMS to /api/rig/user-audio ───────── */
   let meter = null;
@@ -1124,60 +1803,126 @@ async function boot() {
   }
   window.addEventListener('pagehide', stopUserAudioMeter);
 
-  // In a live call → toggles WebRTC mic mute. Outside a call → Fish ASR push-to-talk that auto-sends chat.
+  // In a live call the mic toggles WebRTC mute. Outside a call, push-to-talk auto-sends a transcript to chat.
   btnMic.addEventListener('click', async () => {
     if (store.fishCall.connected) {
       await store.fishCall.toggleMic();
       return;
     }
-    if (pttRecorder && pttRecorder.state === 'recording') {
-      pttRecorder.stop();
-      btnMic.classList.remove('active');
-      showSubtitle('fish asr', 'Transcribing…', 6.0);
+    if (pttLive) {
+      stopLivePtt();
       return;
     }
-    if (pttStarting) return;
+    if (pttRec) {
+      stopRecorderPtt(pttRec);
+      return;
+    }
+    if (pttStarting || store.fishCall.connecting) return;   // a call that is connecting already owns the mic
+    stopVoiceMonitor();
     pttStarting = true;
+    syncHostMic();
+    const epoch = ptt.epoch;
+    // True once a Fish call took the mic while this start was still waiting (permission prompt, worklet load).
+    const superseded = () => epoch !== ptt.epoch || store.fishCall.connected || store.fishCall.connecting;
+    pcmVoice.context();                            // her streamed reply can play (user gesture)
+    const asrMode = store.config?.ai?.fishAsrMode || 'realtime';
+    const local = asrMode === 'parakeet';
     try {
-      pttStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      pttChunks = [];
-      pttRecorder = new MediaRecorder(pttStream);
-      pttRecorder.ondataavailable = (e) => { if (e.data.size > 0) pttChunks.push(e.data); };
-      pttRecorder.onstop = async () => {
-        pttStream?.getTracks().forEach((t) => t.stop());
-        pttStream = null;
+      if (asrMode === 'realtime' || local) {
         try {
-          const blob = new Blob(pttChunks, { type: pttRecorder.mimeType || 'audio/webm' });
-          const fd = new FormData();
-          fd.append('audio', blob, 'mic.webm');
-          const r = await (await fetch('/api/stt', { method: 'POST', body: fd })).json();
-          if (r.ok && r.text) {
-            showSubtitle('you', r.text, 3.5);
-            await sendChatText(r.text);
-          } else {
-            showSubtitle('stt', r.error || 'No speech detected.', 3.5);
-          }
-        } catch (err) {
-          showSubtitle('stt', err?.message || 'Transcription failed.', 3.5);
-        }
-      };
-      pttRecorder.start();
+          const live = await startLivePtt(superseded, local);
+          if (!live) return;                       // a call took the mic meanwhile, or it was stopped while loading
+          btnMic.classList.add('active');
+          showSubtitle('listening', 'Speak now — click the mic again to send…', 15.0);
+          return;
+        } catch { /* no AudioWorklet / capture error: classic recording below */ }
+      }
+      if (superseded()) return;
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (superseded()) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      startRecorderPtt(stream, local);
       btnMic.classList.add('active');
-      showSubtitle('listening', 'Speak now — click the mic again to send via Fish ASR…', 15.0);
+      showSubtitle('listening', 'Speak now — click the mic again to send…', 15.0);
     } catch (err) {
-      pttStream?.getTracks().forEach((t) => t.stop());
-      pttStream = null;
       showSubtitle('mic error', err.message || 'Microphone access denied.', 4.0);
     } finally {
       pttStarting = false;
+      syncHostMic();
     }
   });
 
+  /* MediaRecorder push-to-talk (Fish batch, or no AudioWorklet): the same ownership rules, plus the same
+   * two-minute deadline as the realtime path and a byte budget - it used to record without any limit. */
+  function teardownRec(rec) {
+    clearTimeout(rec.timer);
+    rec.recorder.ondataavailable = null;
+    rec.recorder.onstop = null;                    // nothing is uploaded
+    try { if (rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch { /* stopped */ }
+    rec.stream.getTracks().forEach((t) => t.stop());
+    rec.chunks = [];
+    rec.abort?.abort();
+    if (pttRec === rec) pttRec = null;
+  }
+
+  function startRecorderPtt(stream, local) {
+    const rec = { stream, recorder: new MediaRecorder(stream), chunks: [], budget: new RecorderBudget(),
+                  timer: 0, abort: null, turn: null, local };
+    rec.turn = ptt.open(() => teardownRec(rec));
+    rec.turn.state = 'recording';
+    pttRec = rec;
+    rec.recorder.ondataavailable = (e) => {
+      if (!e.data.size || !ptt.live(rec.turn) || rec.budget.exceeded(performance.now())) return;
+      rec.chunks.push(e.data);
+      if (rec.budget.add(e.data.size, performance.now())) stopRecorderPtt(rec, true);
+    };
+    rec.recorder.onstop = () => finishRecorderPtt(rec);
+    rec.budget.start(performance.now());
+    rec.recorder.start(1000);                      // 1 s slices: the byte budget is enforced WHILE recording
+    rec.timer = setTimeout(() => stopRecorderPtt(rec, true), rec.budget.remainingMs(performance.now()));
+  }
+
+  /** Release the mic of the recorder turn (click, or its deadline / byte budget). It stays in the ledger. */
+  function stopRecorderPtt(rec, limit = false) {
+    if (pttRec === rec) pttRec = null;
+    clearTimeout(rec.timer);
+    btnMic.classList.remove('active');
+    if (ptt.live(rec.turn)) {
+      rec.turn.state = 'transcribing';
+      showSubtitle('stt', limit ? 'Two-minute limit reached — transcribing…' : 'Transcribing…', 6.0);
+    }
+    try { if (rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch { /* stopped */ }
+  }
+
+  async function finishRecorderPtt(rec) {
+    rec.stream.getTracks().forEach((t) => t.stop());
+    if (!ptt.live(rec.turn)) return;
+    try {
+      const blob = new Blob(rec.chunks, { type: rec.recorder.mimeType || 'audio/webm' });
+      rec.chunks = [];
+      const fd = new FormData();
+      fd.append('audio', blob, 'mic.webm');
+      rec.abort = new AbortController();           // cancelPtt() aborts the upload with the turn
+      const url = rec.local ? '/api/stt?mode=parakeet' : '/api/stt';
+      const r = await (await fetch(url, { method: 'POST', body: fd, signal: rec.abort.signal })).json();
+      await dispatchTranscript(rec.turn, r);       // (no-op if a call took the mic while it was transcribing)
+    } catch (err) {
+      failTurn(rec.turn, err?.message || 'Transcription failed.');
+    }
+  }
+
+  function interruptSpeech() {
+    audioEl.pause();
+    pcmVoice.stop();
+    if (!store.fishCall.connected) btnInterrupt.hidden = true;
+    return fetch('/api/interrupt', { method: 'POST' });
+  }
+
   btnInterrupt.addEventListener('click', async () => {
     if (store.fishCall.connected) store.fishCall.interrupt();
-    await fetch('/api/interrupt', { method: 'POST' });
-    audioEl.pause();
-    if (!store.fishCall.connected) btnInterrupt.hidden = true;
+    await interruptSpeech();
   });
 
   const chatForm = document.getElementById('chat-form');
@@ -1187,6 +1932,7 @@ async function boot() {
     const message = chatInput.value.trim();
     if (!message) return;
     chatInput.value = '';
+    pcmVoice.context();
     await sendChatText(message);
   });
 

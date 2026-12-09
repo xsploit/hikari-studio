@@ -31,6 +31,9 @@ class StudioPlugin:
     def on_settings_changed(self, patch: dict[str, Any]) -> None:
         self.settings.update(patch)
 
+    def persisted_settings(self) -> dict[str, Any]:
+        return dict(self.settings)
+
 
 class PluginManager:
     def __init__(self, plugins_dir: Path, hooks: HookRegistry) -> None:
@@ -75,6 +78,9 @@ class PluginManager:
             return False
         p.enabled = bool(enabled)
         self.hooks.set_plugin_enabled(plugin_id, p.enabled)
+        callback = getattr(p, "on_enabled_changed", None)
+        if callback is not None:
+            callback()
         return True
 
     def update_plugin_settings(self, plugin_id: str, patch: dict[str, Any]) -> bool:
@@ -86,7 +92,7 @@ class PluginManager:
 
     def serialize_states(self) -> dict[str, dict]:
         return {
-            pid: {"enabled": p.enabled, "settings": dict(p.settings)}
+            pid: {"enabled": p.enabled, "settings": dict(p.persisted_settings())}
             for pid, p in self.plugins.items()
         }
 

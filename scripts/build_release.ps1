@@ -58,6 +58,7 @@ try {
     "--hidden-import", "aiohttp",
     "--hidden-import", "httpx",
     "--hidden-import", "msgpack",
+    "--collect-submodules", "websockets",
     "--hidden-import", "mss",
     "--hidden-import", "PIL.ImageGrab",
     "--hidden-import", "scipy.ndimage",
@@ -129,8 +130,10 @@ $AssetDst = Join-Path $StageDir "assets"
 robocopy (Join-Path $RepoRoot "assets") $AssetDst /E /XD _vfx_cache _midori_cache __pycache__ /NFL /NDL /NJH /NJS /NC /NS | Out-Null
 if ($LASTEXITCODE -gt 7) { throw "robocopy assets failed ($LASTEXITCODE)" }
 
-# Clean empty runtime dirs + docs + license + .env.example
-New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "motions") | Out-Null
+# Bundled idle motion + docs + license + .env.example
+$MotionDst = Join-Path $StageDir "motions"
+New-Item -ItemType Directory -Force -Path $MotionDst | Out-Null
+Copy-Item -LiteralPath (Join-Path $RepoRoot "motions\Neuro_Idle.json") -Destination $MotionDst -ErrorAction Stop
 foreach ($f in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", ".env.example")) {
   Copy-Item (Join-Path $RepoRoot $f) $StageDir
 }

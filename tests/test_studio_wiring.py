@@ -183,7 +183,7 @@ class FakeRuntime:
     async def full_state_async(self) -> dict:
         return {"config": server.public_config(self.config.data), "profiles": self.profiles.list_profiles()}
 
-    async def apply_customizer(self, values: dict) -> dict:
+    async def apply_customizer(self, values: dict, vrm: Path | None = None) -> dict:
         self.customizer_applied.append(dict(values))
         self.config.patch("customizer", values)
         return values

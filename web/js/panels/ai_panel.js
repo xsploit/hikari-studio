@@ -14,6 +14,30 @@ const FISH_TRANSPORTS = [
   ['http', 'HTTP Standard'],
 ];
 
+// ai.gatewayReasoningEffort -> top-level `reasoning_effort` on Vercel AI Gateway chat bodies only.
+const REASONING_EFFORTS = [
+  ['none', 'None — fastest voice turns'],
+  ['', 'Gateway default'],
+  ['minimal', 'Minimal'],
+  ['low', 'Low'],
+  ['medium', 'Medium'],
+  ['high', 'High'],
+];
+
+const FISH_LATENCIES = [
+  ['low', 'Low (fastest first audio)'],
+  ['balanced', 'Balanced'],
+  ['normal', 'Normal (best quality)'],
+];
+
+const ASR_MODES = [
+  ['realtime', 'Fish Realtime'],
+  ['batch', 'Fish Batch'],
+  ['parakeet', 'Parakeet (local CPU)'],
+];
+
+const PCM_RATES = [['24000', '24 kHz'], ['44100', '44.1 kHz'], ['48000', '48 kHz'], ['16000', '16 kHz']];
+
 const PROVIDERS = [
   ['offline', 'Offline persona'],
   ['openai', 'OpenAI'],
@@ -39,7 +63,8 @@ const VISION_MODES = [
 
 const FISH_MODELS = [
   ['drama-3', 'Drama 3 · Hikari voice'],
-  ['s2.1-pro-free', 'S2.1-Pro Free'],
+  ['s3-pro', 'S3 Pro'],
+  ['s3-pro-free', 'S3 Pro Free'],
   ['s2.1-pro', 'S2.1-Pro'],
 ];
 
@@ -353,10 +378,10 @@ export function renderAiPanel(store) {
   const fishRows = ai.ttsProvider === 'fish' ? [
     row({
       title: 'Fish API key',
-      desc: fs.keyReady ? 'Loaded server-side · Drama 3 TTS + transcribe-1 ASR ready' : 'Not found in env or .env.local — paste an override',
+      desc: fs.keyReady ? 'Loaded server-side · Fish TTS and transcription ready' : 'Not found in env or .env.local — paste an override',
       control: el('span', { class: `badge ${fs.keyReady ? 'ok' : 'warn'}`, text: fs.keyReady ? 'Ready' : 'Missing' }),
     }),
-    selectRow({ label: 'Fish model', desc: 'Voice model for chat replies', items: FISH_MODELS, value: ai.fishModel, onChange: (v) => set({ fishModel: v }) }),
+    selectRow({ label: 'Fish model', desc: 'Voice model for chat replies', items: withCurrent(FISH_MODELS, ai.fishModel), value: ai.fishModel, onChange: (v) => set({ fishModel: v }) }),
     tagged(toggle({
       label: 'Fish vocal expression tags',
       desc: 'Keep Drama-3 performance directions and S2 tags like [giggles], [whisper] in Fish speech',
@@ -654,6 +679,12 @@ export function renderAiPanel(store) {
       // Backend may store a provider list ([] = off) or a boolean; an empty list must never read as "on".
       checked: Array.isArray(ai.vercelProviderOnly) ? ai.vercelProviderOnly.length > 0 : Boolean(ai.vercelProviderOnly),
       onChange: (v) => set({ vercelProviderOnly: v === true }) }),
+    tagged(selectRow({
+      label: 'Reasoning effort', desc: 'Sent as reasoning_effort to the gateway model — None skips thinking for sub-second voice replies',
+      items: withCurrent(REASONING_EFFORTS, ai.gatewayReasoningEffort ?? 'none'),
+      value: ai.gatewayReasoningEffort ?? 'none',
+      onChange: (v) => set({ gatewayReasoningEffort: v }),
+    }), 'reasoning effort thinking none minimal fast latency deepseek'),
     row({ title: 'Vercel embedding model', desc: 'Indexes saved memories when Memory & Context uses the Vercel embedder', cls: 'wide-ctrl',
       control: [
         textIn({ placeholder: 'openai/text-embedding-3-small', value: ai.vercelEmbeddingModel || '', 'aria-label': 'Vercel embedding model',
@@ -673,8 +704,26 @@ export function renderAiPanel(store) {
       selectRow({
         label: 'Fish Speech transport', desc: 'How synthesized speech streams back from Fish',
         items: withCurrent(FISH_TRANSPORTS, ai.fishTtsTransport), value: ai.fishTtsTransport || 'sse',
-        onChange: (v) => set({ fishTtsTransport: v }),
+        onChange: (v) => { set({ fishTtsTransport: v }); store.rerenderPanel(); },
       }),
+      ...((ai.fishTtsTransport || 'sse') === 'http' ? [
+        tagged(toggle({
+          label: 'Stream raw PCM (HTTP)',
+          desc: 'Play each phrase while Fish is still sending it, lip-synced live — the 0.75 s voice path',
+          checked: ai.fishHttpStreamPcm ?? true,
+          onChange: (v) => set({ fishHttpStreamPcm: v }),
+        }), 'stream raw pcm http fast first audio latency webaudio'),
+        tagged(selectRow({
+          label: 'PCM sample rate', desc: 'Raw PCM rate requested from Fish when streaming',
+          items: withCurrent(PCM_RATES, String(ai.fishPcmSampleRate ?? 24000)), value: String(ai.fishPcmSampleRate ?? 24000),
+          onChange: (v) => set({ fishPcmSampleRate: Number(v) || 24000 }),
+        }), 'pcm sample rate 24000'),
+      ] : []),
+      tagged(selectRow({
+        label: 'Fish latency', desc: 'S3 Pro Free uses Balanced when Low is selected',
+        items: withCurrent(FISH_LATENCIES, ai.fishLatency), value: ai.fishLatency || 'balanced',
+        onChange: (v) => set({ fishLatency: v }),
+      }), 'fish latency low balanced normal'),
     ], { desc: 'Who thinks and who speaks' }),
 
     brainMode === 'vercel_fish'
@@ -695,7 +744,14 @@ export function renderAiPanel(store) {
 
     group('Chat & Speech', [
       toggle({ label: 'Speak replies aloud', desc: 'Voice text-chat replies with TTS', checked: ai.ttsEnabled, onChange: (v) => set({ ttsEnabled: v }) }),
-      selectRow({ label: 'TTS engine', desc: 'Push-to-talk always uses Fish ASR', items: TTS, value: ai.ttsProvider, onChange: (v) => { set({ ttsProvider: v }); store.rerenderPanel(); } }),
+      toggle({ label: 'Voice interruptions', desc: 'Open the mic during Hikari’s replies so your voice can interrupt her.',
+        checked: ai.voiceInterruptions === true, onChange: (v) => set({ voiceInterruptions: v }) }),
+      selectRow({ label: 'TTS engine', desc: 'Voice for Hikari’s replies', items: TTS, value: ai.ttsProvider, onChange: (v) => { set({ ttsProvider: v }); store.rerenderPanel(); } }),
+      tagged(selectRow({
+        label: 'Push-to-talk ASR', desc: 'Fish Realtime transcribes as you speak. Parakeet uses Phonon to transcribe locally after you finish.',
+        items: withCurrent(ASR_MODES, ai.fishAsrMode), value: ai.fishAsrMode || 'realtime',
+        onChange: (v) => set({ fishAsrMode: v }),
+      }), 'push to talk asr realtime batch parakeet streaming transcription mic'),
       ...fishRows,
       tagged(toggle({
         label: 'Screen Vision',
@@ -711,8 +767,90 @@ export function renderAiPanel(store) {
       row({ title: 'Sample voice take', desc: 'Play a test line through the lip-sync pipeline', control: btn('Play', () => store.playSample()) }),
     ]),
 
+    group('Twitch Chat', [
+      row({ title: 'Channel username',
+        desc: ai.twitchChannel ? `Viewers can tag @${ai.twitchChannel}.`
+          : 'Enter the Twitch username viewers will tag.',
+        control: textIn({
+          value: ai.twitchChannel || '', placeholder: 'channel_username', 'aria-label': 'Twitch channel username',
+          spellcheck: false,
+          oninput: (event) => event.target.setCustomValidity(''),
+          onchange: async (event) => {
+            const input = event.target;
+            input.disabled = true;
+            try {
+              const result = await jsonFetch('/api/config', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ai: { twitchChannel: input.value } }),
+              });
+              input.value = result.config.ai.twitchChannel;
+              store.config.ai.twitchChannel = input.value;
+              softRerender(store);
+            } catch (error) {
+              input.disabled = false;
+              input.setCustomValidity(error.message);
+              input.reportValidity();
+            } finally {
+              input.disabled = false;
+            }
+          },
+        }),
+      }),
+      toggle({ label: 'Listen to Twitch chat', desc: 'Reads IRC using the server’s TWITCH_CHAT_TOKEN. Replies wait while the host mic is in use.',
+        checked: ai.twitchChatEnabled === true, onChange: (v) => set({ twitchChatEnabled: v }) }),
+      toggle({ label: 'Pick questions in busy chat',
+        desc: 'At or above the viewer cutoff, let the chat model pick a question. Direct mentions always get priority.',
+        checked: ai.twitchPickQuestions === true, onChange: (v) => set({ twitchPickQuestions: v }) }),
+      slider({ label: 'Quiet-chat viewer cutoff', desc: 'Below this count, untagged questions are considered one at a time. Set to 0 to disable quiet-chat mode.',
+        min: 0, max: 200, step: 1, value: ai.twitchViewerCutoff ?? 10, def: 10,
+        onInput: (v) => set({ twitchViewerCutoff: v }) }),
+      slider({ label: 'Minimum time between replies', min: 0, max: 120, step: 1,
+        value: ai.twitchReplyIntervalSec ?? 10, def: 10, suffix: ' s',
+        onInput: (v) => set({ twitchReplyIntervalSec: v }) }),
+      slider({ label: 'Reply burst queue size', desc: 'Maximum queued direct tags and questions held independently of the 20-message context window.',
+        min: 8, max: 100, step: 1, value: ai.twitchReplyQueueSize ?? 24, def: 24,
+        onInput: (v) => set({ twitchReplyQueueSize: v }) }),
+      slider({ label: 'Direct-tag queue expiry', desc: 'How long queued direct @mentions stay eligible before expiring (auto-extended up to 600 s to cover queue drain).',
+        min: 30, max: 600, step: 10, value: ai.twitchMentionTtlSec ?? 300, def: 300, suffix: ' s',
+        onInput: (v) => set({ twitchMentionTtlSec: v }) }),
+      row({ title: 'Connection', desc: 'Twitch viewer counts come from Helix.',
+        control: btn('Check status', async (event) => {
+          const button = event.currentTarget;
+          try {
+            const response = await fetch('/api/twitch/status');
+            const status = await response.json();
+            const viewers = Number.isInteger(status.viewerCount) ? ` · ${status.viewerCount} watching` : '';
+            button.textContent = status.error || (status.state === 'connected' && !status.replyReady
+              ? `Connected${viewers} · AI Gateway needed` : `${status.state}${viewers}`);
+          } catch {
+            button.textContent = 'Status unavailable';
+          }
+        }),
+      }),
+    ]),
+
     group('Voice Designer (Fish Audio)', [renderVoiceDesigner(store, { onSaved: onVoiceSaved })],
       { desc: 'Design a brand-new voice from a description and save it to your Fish account' }),
+
+    group('Spoken reply model', [
+      selectRow({ label: 'Reply route', desc: 'Used for typed and push-to-talk replies, Twitch, and game commentary.',
+        items: [['hosted', 'Hosted (AI Gateway)'], ['local', 'Local (Basalt / OpenAI-compatible)']],
+        value: ai.spokenTextRoute || 'hosted',
+        onChange: (v) => { set({ spokenTextRoute: v }); store.rerenderPanel(); } }),
+      ...(ai.spokenTextRoute === 'local' ? [
+        row({ title: 'Local endpoint', desc: 'Loopback OpenAI-compatible base URL',
+          control: textIn({ value: ai.localTextBaseUrl, 'aria-label': 'Local text endpoint',
+            onchange: (e) => set({ localTextBaseUrl: e.target.value.trim() }) }), cls: 'wide-ctrl' }),
+        row({ title: 'Local model', desc: 'Model ID reported by the local server',
+          control: textIn({ value: ai.localTextModel, 'aria-label': 'Local text model',
+            onchange: (e) => set({ localTextModel: e.target.value.trim() }) }), cls: 'wide-ctrl' }),
+        selectRow({ label: 'Thinking off value', desc: 'Use the value supported by your local server.',
+          items: [['off', 'off'], ['none', 'none']], value: ai.localThinkingOff || 'off',
+          onChange: (v) => set({ localThinkingOff: v }) }),
+        toggle({ label: 'Hosted fallback', desc: 'Use AI Gateway if the local model fails before replying.',
+          checked: ai.localTextFallback ?? true, onChange: (v) => set({ localTextFallback: v }) }),
+      ] : []),
+    ]),
 
     group('Custom LLM Brain', [
       selectRow({

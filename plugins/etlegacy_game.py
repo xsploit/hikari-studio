@@ -1,0 +1,1288 @@
+"""Hikari Studio game plugin for the local ET: Legacy match roster."""
+
+import asyncio
+from collections import deque
+import json
+import os
+from pathlib import Path
+import re
+import time
+
+import httpx
+
+from core.plugins import StudioPlugin
+from modules.decision_engine import ChoiceQuestion, run_typed_decision
+from modules.etlegacy_game import EtLegacyGame, GameActionResult, coarse_sector, objective_label, obs_output_live
+from modules.fish_tts_stream import FISH_FREE_MODELS
+from modules.game_viewer_votes import ViewerVotes, resolve_suggestion, suggestion_command
+from modules.match_context import match_state
+from modules.match_result import RoundResult, RoundResultFeed, result_commentary_facts, result_context
+from modules.twitch_chat import normalize_channel
+from modules.vercel_gateway import complete_openai_compat
+
+
+_HINT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("BUILD_Tank", re.compile(r"(?:(?<!\S)!go\s+repair\s+tank\b|\b(?:repair|fix|build)\s+(?:the\s+)?tank\b)", re.I)),
+    ("ESCORT_tank", re.compile(r"(?:(?<!\S)!go\s+escort\s+tank\b|\b(?:escort|push|move)\s+(?:the\s+)?tank\b)", re.I)),
+    ("MOUNT_tank", re.compile(r"(?:(?<!\S)!go\s+(?:turret|mount\s+tank)\b|\b(?:man|mount|use|get\s+on)\s+(?:the\s+)?(?:tank\s+)?turret\b)", re.I)),
+    ("BUILD_Command_Post", re.compile(r"(?:(?<!\S)!go\s+(?:cp|command\s*post)\b|\b(?:build|fix)\s+(?:the\s+)?(?:cp|command\s+post)\b)", re.I)),
+    ("PLANT_Tank_Barrier_1", re.compile(r"(?:(?<!\S)!go\s+(?:tank\s+)?barrier\s*1\b|\b(?:blow|plant|clear|destroy)\s+(?:the\s+)?(?:first\s+)?tank\s+barrier(?:\s*1)?\b)", re.I)),
+    ("PLANT_Tank_Barrier_2", re.compile(r"(?:(?<!\S)!go\s+(?:tank\s+)?barrier\s*2\b|\b(?:blow|plant|clear|destroy)\s+(?:the\s+)?(?:second\s+)?tank\s+barrier(?:\s*2)?\b)", re.I)),
+    ("BUILD_Truck", re.compile(r"(?:(?<!\S)!go\s+repair\s+truck\b|\b(?:repair|fix|build)\s+(?:the\s+)?truck\b)", re.I)),
+    ("ESCORT_truck", re.compile(r"(?:(?<!\S)!go\s+escort\s+truck\b|\b(?:escort|push|move)\s+(?:the\s+)?truck\b)", re.I)),
+    ("PLANT_Truck_Barrier_1", re.compile(r"(?:(?<!\S)!go\s+truck\s+barrier\s*1\b|\b(?:blow|plant|clear|destroy)\s+(?:the\s+)?(?:first\s+)?truck\s+barrier(?:\s*1)?\b)", re.I)),
+    ("PLANT_Truck_Barrier_2", re.compile(r"(?:(?<!\S)!go\s+truck\s+barrier\s*2\b|\b(?:blow|plant|clear|destroy)\s+(?:the\s+)?(?:second\s+)?truck\s+barrier(?:\s*2)?\b)", re.I)),
+    ("ROLE_Medic", re.compile(r"(?:(?<!\S)!go\s+medic\b|\b(?:switch|swap|go)\s+(?:to\s+)?medic\b)", re.I)),
+    ("ROLE_Engineer", re.compile(r"(?:(?<!\S)!go\s+(?:eng|engie|engineer)\b|\b(?:switch|swap|go)\s+(?:to\s+)?(?:eng|engie|engineer)\b)", re.I)),
+    ("ROLE_FieldOps", re.compile(r"(?:(?<!\S)!go\s+(?:field\s*ops?|fops|ammo)\b|\b(?:switch|swap|go)\s+(?:to\s+)?(?:field\s*ops?|fops)\b)", re.I)),
+    ("ROLE_Soldier", re.compile(r"\b(?:switch|swap|go)\s+(?:to\s+)?soldier\b", re.I)),
+    ("ROLE_CovertOps", re.compile(r"\b(?:switch|swap|go)\s+(?:to\s+)?(?:covert\s*ops?|covops)\b", re.I)),
+    ("DETOUR_depotflank", re.compile(r"(?:(?<!\S)!go\s+(?:depot\s+flank|east\s+depot)\b|\bflank\s+east\s+(?:of\s+)?depot\b)", re.I)),
+    ("DETOUR_depotgate", re.compile(r"(?:(?<!\S)!go\s+(?:depot\s+gate|west\s+depot)\b|\bflank\s+(?:west\s+)?depot\s+gate\b)", re.I)),
+    ("DETOUR_bridge_east", re.compile(r"(?:(?<!\S)!go\s+(?:bridge(?:\s+flank|\s+east)?|east\s+bridge)\b|\b(?:take|use|go)\s+(?:the\s+)?(?:east\s+)?bridge\s+flank\b)", re.I)),
+    ("DETOUR_cp_stairs", re.compile(r"(?:(?<!\S)!go\s+(?:cp\s+stairs|stairs(?:\s+flank)?)\b|\b(?:take|use|go)\s+(?:the\s+)?(?:cp\s+)?stairs\s+flank\b)", re.I)),
+    ("DETOUR_bank_west", re.compile(r"(?:(?<!\S)!go\s+(?:bank\s+west|west\s+bank)\b|\bflank\s+(?:bank\s+)?west\s+stairs\b)", re.I)),
+    ("DETOUR_bank_south", re.compile(r"(?:(?<!\S)!go\s+(?:bank\s+south|south\s+stairs)\b|\bflank\s+(?:bank\s+)?south\s+stairs\b)", re.I)),
+)
+_TANK_SHORT = re.compile(r"(?<!\S)!go\s+tank\b", re.I)
+_TRUCK_SHORT = re.compile(r"(?<!\S)!go\s+truck\b", re.I)
+_FLANK_SHORT = re.compile(r"(?:(?<!\S)!go\s+(?:flank|detour|alt\s+route)\b|\b(?:take|try|use)\s+(?:a|the)?\s*(?:flank|detour|alternate\s+route)\b)", re.I)
+_AIRSTRIKE_SHORT = re.compile(r"(?:(?<!\S)!go\s+(?:airstrike|strike)\b|\b(?:call|drop|throw)\s+(?:an?\s+)?airstrike\b)", re.I)
+_GO_CMD = re.compile(r"(?<!\S)!go\s+([a-z0-9 _-]{2,48})", re.I)
+_OPERATOR_ACTIONS = frozenset({"objective", "role", "route", "airstrike", "grenade", "stock"})
+_UNSUPPORTED_GRENADE_DETAIL = (
+    "Shipped Omni-Bot goal_grenade.gm uses a bespoke static GRENADE_* loop (not Util.GetPriority; 0 goals on Gold Rush), "
+    "lacks enemy target acquisition and TraceLine friendly-fire/self-damage clearance (g_friendlyFire=1), "
+    "and has no EVENT.WEAPON_FIRE completion callback."
+)
+_STOPWORDS = frozenset({"the", "a", "an", "to", "for", "of", "on", "next", "spawn", "switch"})
+_TIME_SENSITIVE_EVENTS = frozenset({"died", "elimination", "respawned", "goal_blocked"})
+_EVENT_PRIORITY: dict[str, int] = {
+    "round_result": 6,
+    "map_changed": 5,
+    "class_changed": 4,
+    "role_latched": 4,
+    "role_queued": 3,
+    "goal_started": 3,
+    "goal_planned": 2,
+    "goal_unavailable": 2,
+    "current_match": 1,
+    "died": 2,
+    "elimination": 2,
+    "respawned": 1,
+    "goal_blocked": 1,
+}
+HELIX_VIEWER_MAX_AGE_SEC = 150.0
+DECIDER_MAX_CALLS_PER_MIN = 6
+DECIDER_MAX_CANDIDATES = 6
+_PRIMARY_OBJ_PREFIXES = ("BUILD_", "PLANT_", "ESCORT_", "FLAG_", "CAPPOINT_", "CHECKPOINT_", "SWITCH_", "RIDE_")
+_SUPPORT_FIRE_PREFIXES = ("MOUNT_", "MOUNTMG42_", "MOBILEMG42_", "REPAIRMG42_", "AIRSTRIKE_",
+                          "MOBILEMORTAR_", "MORTAR_", "SMOKEBOMB_", "SATCHEL_", "ARTILLERY_")
+_HIGH_VALUE_OPPORTUNITY_PREFIXES = (
+    *_PRIMARY_OBJ_PREFIXES, *_SUPPORT_FIRE_PREFIXES, "DETOUR_", "ROLE_",
+)
+
+
+def evaluate_entertain_audience(obs_live: bool | None, twitch_status: dict | None, *,
+                                mode: str = "auto", min_viewers: int = 4,
+                                max_age_sec: float = HELIX_VIEWER_MAX_AGE_SEC) -> tuple[bool, str]:
+    """Audience gate for autonomous background commentary (never used for direct Twitch replies).
+    Requires live OBS output in all modes; in 'auto' also requires fresh Helix viewer_count >= min_viewers."""
+    if obs_live is not True:
+        return False, "stream_offline"
+    if mode == "test_override":
+        return True, "test_override_live"
+    if not isinstance(twitch_status, dict) or twitch_status.get("state") != "connected":
+        return False, "twitch_disconnected"
+    count = twitch_status.get("viewerCount")
+    if type(count) is not int or count < 0:
+        return False, "viewer_count_missing"
+    age = twitch_status.get("viewerCountAgeSec")
+    if age is None or isinstance(age, bool) or not isinstance(age, (int, float)) or float(age) > float(max_age_sec):
+        return False, "viewer_count_stale"
+    threshold = max(1, int(min_viewers))
+    if count < threshold:
+        return False, "below_viewer_threshold"
+    return True, "audience_ready"
+
+
+def _tokens(text: str) -> set[str]:
+    return {tok for tok in re.findall(r"[a-z0-9]+", text.lower()) if len(tok) >= 2 and tok not in _STOPWORDS}
+
+
+def extract_viewer_game_hint(text: str, legal_options: dict[str, str], *, mention: bool) -> str | None:
+    """Map an explicitly tagged, already-moderated Twitch message to one currently legal objective ID."""
+    if not mention or not text or not legal_options:
+        return None
+    cleaned = " ".join(str(text).split())[:240]
+    for obj_id, pattern in _HINT_RULES:
+        if obj_id in legal_options and pattern.search(cleaned):
+            return obj_id
+    if _TANK_SHORT.search(cleaned):
+        for obj_id in ("BUILD_Tank", "ESCORT_tank"):
+            if obj_id in legal_options:
+                return obj_id
+    if _TRUCK_SHORT.search(cleaned):
+        for obj_id in ("BUILD_Truck", "ESCORT_truck"):
+            if obj_id in legal_options:
+                return obj_id
+    if _FLANK_SHORT.search(cleaned):
+        for obj_id in legal_options:
+            if obj_id.startswith("DETOUR_"):
+                return obj_id
+    if _AIRSTRIKE_SHORT.search(cleaned):
+        for obj_id in legal_options:
+            if obj_id.startswith("AIRSTRIKE_"):
+                return obj_id
+    low = cleaned.lower()
+    for obj_id, label in legal_options.items():
+        norm_label = " ".join(str(label).lower().split())
+        if norm_label and len(norm_label) >= 6 and norm_label in low:
+            return obj_id
+    go_match = _GO_CMD.search(cleaned)
+    if go_match:
+        wanted = _tokens(go_match.group(1))
+        if wanted:
+            best_id, best_score = None, 0
+            for obj_id, label in legal_options.items():
+                cand = _tokens(f"{obj_id.replace('_', ' ')} {label}")
+                score = len(wanted & cand)
+                if score > best_score and score >= min(len(wanted), 2 if len(wanted) > 1 else 1):
+                    best_id, best_score = obj_id, score
+            if best_id is not None:
+                return best_id
+    return None
+
+
+def select_decision_candidates(options: dict[str, str], state: dict, tactical: dict | None = None,
+                               viewer_hint: dict | None = None, *,
+                               max_candidates: int = DECIDER_MAX_CANDIDATES) -> dict[str, str]:
+    """Deterministically bound legal native options to the highest-value tactical candidates (+ stock fallback)."""
+    if len(options) <= max_candidates:
+        return dict(options)
+    hint_id = viewer_hint.get("suggested_objective") if isinstance(viewer_hint, dict) else None
+    curr_goal = state.get("current_goal")
+    tac = tactical or {}
+    danger_objs = {
+        str(item.get("objective") or "")
+        for item in (tac.get("repeated_death_objectives") or ())
+        if isinstance(item, dict)
+    }
+    route_danger = bool(danger_objs or tac.get("native_danger_sectors") or tac.get("repeated_death_sector")
+                        or tac.get("approximate_death_sector") or tac.get("native_hazard_sectors"))
+    urgent_native_deaths = bool(
+        tac.get("urgency") == "high"
+        and (tac.get("repeated_death_sector") or any(int(d.get("deaths") or 0) >= 2 for d in (tac.get("native_danger_sectors") or ())))
+    )
+    eng_needed = bool(state.get("engineering_needed")) and state.get("class") != "Engineer"
+    med_needed = int(state.get("teammates_needing_help") or 0) >= 2 and state.get("class") != "Medic"
+
+    def _rank(goal_id: str) -> tuple[int, str]:
+        if goal_id == hint_id:
+            return 0, goal_id
+        if goal_id == curr_goal and goal_id not in danger_objs:
+            return 1, goal_id
+        if goal_id in danger_objs:
+            return 5, goal_id
+        if goal_id.startswith("DETOUR_"):
+            return (1 if urgent_native_deaths else 3), goal_id
+        if goal_id == "MOUNT_tank" or goal_id.startswith(_SUPPORT_FIRE_PREFIXES):
+            return (2 if route_danger else 3), goal_id
+        if goal_id.startswith("ROLE_"):
+            if (goal_id == "ROLE_Engineer" and eng_needed) or (goal_id == "ROLE_Medic" and med_needed):
+                return 2, goal_id
+            return 4, goal_id
+        if goal_id.startswith(_PRIMARY_OBJ_PREFIXES):
+            return 2, goal_id
+        if goal_id == curr_goal:
+            return 4, goal_id
+        return 4, goal_id
+
+    ranked = sorted(options, key=_rank)
+    ordered = ranked[:max(1, int(max_candidates))]
+    # Keep one legal class change in the shortlist even when a map has many primary goals.
+    if len(ordered) >= 3 and not any(goal.startswith("ROLE_") for goal in ordered):
+        alternate = next((goal for goal in ranked if goal.startswith("ROLE_")), None)
+        if alternate is not None:
+            ordered[-1] = alternate
+    return {goal_id: options[goal_id] for goal_id in ordered}
+
+
+def _sanitized_public_facts(match: dict, live: bool | None, channel: str) -> dict:
+    """Readable public game state for commentary/Decider: omit raw coordinates and MOD codes."""
+    options = match.get("options") or {}
+    out: dict = {
+        "game": "Wolfenstein: Enemy Territory via ET: Legacy",
+        "map": match.get("map", "Gold Rush"),
+        "team": match.get("team", "Allies"),
+        "class": match.get("class", "Unknown"),
+    }
+    for key in ("alive", "health", "held_item", "ammo_in_clip", "ammo_reserve",
+                "game_state", "round_seconds_left", "pending_role", "latched_role", "latched_class",
+                "other_engineers", "teammates_needing_help", "engineering_needed", "bot_count"):
+        if match.get(key) is not None:
+            out[key] = match[key]
+    if match.get("current_goal"):
+        out["current_objective"] = objective_label(match["current_goal"], options)
+    if match.get("preferred_goal"):
+        out["planned_objective"] = objective_label(match["preferred_goal"], options)
+    if live is True:
+        out["broadcast"] = f"Live on Twitch as {str(channel)[:30]}."
+    elif live is False:
+        out["broadcast"] = "OBS is not streaming."
+    return out
+
+
+class EtLegacyGamePlugin(StudioPlugin):
+    id = "etlegacy_game"
+    name = "ET: Legacy Game"
+    description = "Adds live ET: Legacy and broadcast context and lets Hikari choose a legal Omni-Bot objective."
+    default_enabled = False
+    default_settings = {
+        "controller": "observe",
+        "gameModel": "",
+        "decisionIntervalSec": 24,
+        "tacticalReevalEnabled": True,
+        "keepServerFull": True,
+        "channel": "",
+        "entertainEnabled": False,
+        "entertainMinIntervalSec": 38,
+        "commentaryFishModel": "s3-pro-free",
+        "entertainAudienceMode": "auto",
+        "entertainMinViewers": 4,
+        "entertainTestOverrideMinutes": 20,
+        "viewerHintsEnabled": True,
+        "viewerChatHelpEnabled": False,
+        "viewerChatReminderMinutes": 15,
+        "viewerChatReminderMinLines": 3,
+        "gameVisionEnabled": False,
+    }
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.results: RoundResultFeed | None = None  # set in register() when HIKARI_GAME_LOG exists
+
+    def register(self, hooks, ctx):
+        self.studio = ctx
+        self.match = {}
+        self.live = None
+        self.updated = 0.0
+        self.task = None
+        self._decision_task = None
+        self.last_decision = float("-inf")
+        self.last_state = None
+        self.selected = None
+        self._prev_match = {}
+        self._seen_combat: set[tuple[int, str]] = set()
+        self._seen_tactical_combat: set[tuple[int, str]] = set()
+        self._death_log: list[dict] = []
+        self._elim_log: list[float] = []
+        self._tracked_goal: str | None = None
+        self._goal_since: float = 0.0
+        self._tracked_sector: str | None = None
+        self._sector_since: float = 0.0
+        self._last_match_time_ms: int | None = None
+        self._decision_epoch = 0
+        self._decision_timestamps: deque[float] = deque(maxlen=16)
+        self._last_decision_meta: dict | None = None
+        self._detour_outcomes: dict[str, dict[str, int]] = {}
+        self._last_action_ack: dict | None = None
+        self._last_operator_at = float("-inf")
+        self._viewer_votes = ViewerVotes()
+        self._test_override_until: float | None = None
+        self._test_override_seeded = False
+        if self.settings.get("entertainAudienceMode") == "test_override" and self._test_override_minutes() > 0:
+            self.settings["entertainAudienceMode"] = "auto"
+        log = os.getenv("HIKARI_GAME_LOG")
+        self.game = EtLegacyGame(Path(log), int(os.getenv("HIKARI_GAME_PORT", "27968"))) if log else None
+        self.results = RoundResultFeed(Path(log)) if log else None
+        hooks.register(self.id, "on_studio_start", self.start)
+        hooks.register(self.id, "on_studio_stop", self.stop)
+        hooks.register(self.id, "on_prompt_context", self.fresh_context)
+        hooks.register(self.id, "on_twitch_message_approved", self.on_twitch_approved)
+
+    def on_settings_changed(self, patch):
+        if not isinstance(patch, dict):
+            return
+        prev_mode = str(self.settings.get("entertainAudienceMode") or "auto")
+        prev_entertain = bool(self.settings.get("entertainEnabled", False))
+        clean = {}
+        if patch.get("controller") in ("observe", "decider", "schema"):
+            clean["controller"] = patch["controller"]
+        if patch.get("entertainAudienceMode") in ("auto", "test_override"):
+            clean["entertainAudienceMode"] = patch["entertainAudienceMode"]
+        for key in ("gameModel", "channel", "commentaryFishModel"):
+            if isinstance(patch.get(key), str):
+                clean[key] = patch[key].strip()[:120]
+        for key in ("keepServerFull", "tacticalReevalEnabled", "entertainEnabled",
+                    "viewerHintsEnabled", "viewerChatHelpEnabled", "gameVisionEnabled"):
+            if isinstance(patch.get(key), bool):
+                clean[key] = patch[key]
+        if "decisionIntervalSec" in patch and not isinstance(patch["decisionIntervalSec"], bool):
+            try:
+                clean["decisionIntervalSec"] = max(10, min(90, int(patch["decisionIntervalSec"])))
+            except (TypeError, ValueError):
+                pass
+        if "entertainMinIntervalSec" in patch and not isinstance(patch["entertainMinIntervalSec"], bool):
+            try:
+                clean["entertainMinIntervalSec"] = max(30, min(120, int(patch["entertainMinIntervalSec"])))
+            except (TypeError, ValueError):
+                pass
+        if "entertainMinViewers" in patch and not isinstance(patch["entertainMinViewers"], bool):
+            try:
+                clean["entertainMinViewers"] = max(1, min(10000, int(patch["entertainMinViewers"])))
+            except (TypeError, ValueError):
+                pass
+        if "entertainTestOverrideMinutes" in patch and not isinstance(patch["entertainTestOverrideMinutes"], bool):
+            try:
+                clean["entertainTestOverrideMinutes"] = max(0, min(180, int(patch["entertainTestOverrideMinutes"])))
+            except (TypeError, ValueError):
+                pass
+        for key, low, high in (("viewerChatReminderMinutes", 5, 120), ("viewerChatReminderMinLines", 1, 100)):
+            if key in patch and not isinstance(patch[key], bool):
+                try:
+                    parsed = int(patch[key])
+                    if key == "viewerChatReminderMinutes" and parsed <= 0:
+                        clean[key] = 0
+                    else:
+                        clean[key] = max(low, min(high, parsed))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        self.settings.update(clean)
+        new_mode = str(self.settings.get("entertainAudienceMode") or "auto")
+        new_entertain = bool(self.settings.get("entertainEnabled", False))
+        if new_mode != "test_override":
+            self._test_override_until = None
+            self._test_override_seeded = False
+        elif prev_mode != "test_override" or (not prev_entertain and new_entertain):
+            self._arm_test_override_window()
+            self._test_override_seeded = False
+        elif "entertainTestOverrideMinutes" in clean:
+            self._arm_test_override_window()
+        if clean.get("entertainEnabled") is False or not self.audience_allowed():
+            clear_fn = getattr(self.studio, "clear_commentary", None)
+            if callable(clear_fn):
+                clear_fn()
+        else:
+            self._seed_current_match_if_needed()
+        if clean.get("viewerHintsEnabled") is False or "channel" in clean:
+            self._viewer_votes.clear()
+
+    def start(self, _ctx=None, _data=None):
+        if (self.settings.get("entertainAudienceMode") == "test_override"
+                and self._test_override_minutes() > 0 and self._test_override_until is None):
+            self.settings["entertainAudienceMode"] = "auto"
+        if self.enabled and self.game and (self.task is None or self.task.done()):
+            self.task = asyncio.create_task(self.run())
+
+    async def stop(self, _ctx=None, _data=None):
+        tasks = [t for t in (self.task, self._decision_task) if t is not None]
+        self.task = None
+        self._decision_task = None
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        clear_fn = getattr(self.studio, "clear_commentary", None)
+        if callable(clear_fn):
+            clear_fn()
+        self.match = {}
+        self._prev_match = {}
+        self._viewer_votes.clear()
+        self._test_override_seeded = False
+        self._reset_tactical_state()
+
+    def on_enabled_changed(self):
+        if self.enabled:
+            self.start()
+        else:
+            for attr in ("task", "_decision_task"):
+                t = getattr(self, attr, None)
+                if t is not None:
+                    t.cancel()
+                    setattr(self, attr, None)
+            clear_fn = getattr(self.studio, "clear_commentary", None)
+            if callable(clear_fn):
+                clear_fn()
+            self.match = {}
+            self._viewer_votes.clear()
+            self._test_override_seeded = False
+            self._reset_tactical_state()
+
+    def _reset_tactical_state(self) -> None:
+        self._seen_tactical_combat.clear()
+        self._death_log.clear()
+        self._elim_log.clear()
+        self._tracked_goal = None
+        self._goal_since = 0.0
+        self._tracked_sector = None
+        self._sector_since = 0.0
+        self._last_match_time_ms = None
+        self._last_decision_meta = None
+        self.last_state = None
+        self._detour_outcomes.clear()
+        self._last_action_ack = None
+
+    async def fresh_context(self, ctx, data):
+        match = self.match
+        if not self.game or not match or time.monotonic() - self.updated > 16:
+            return self.context(ctx, data)
+        live = await asyncio.to_thread(match_state, self.game.log, map_name=match.get("map_id"))
+        if not live or self.match.get("map_id") != match.get("map_id"):
+            previous = result_context(self.results.current()) if self.results else None
+            return "Live game observations (data): " + json.dumps({"previous_map_result": previous}) if previous else ""
+        # Keep the cached tactical menu, but only use current telemetry for volatile stats.
+        merged = {key: value for key, value in match.items()
+                  if key not in ("held_item", "ammo_in_clip", "ammo_reserve", "latched_class")}
+        merged.update(live)
+        return self.context(ctx, data, match=merged)
+
+    def context(self, _ctx, _data, *, match=None):
+        previous = result_context(self.results.current()) if self.results else None
+        if time.monotonic() - self.updated > 16 or not self.match:
+            if previous:  # map loading gap: still share the confirmed previous-map result, nothing live
+                return "Live game observations (data): " + json.dumps({"previous_map_result": previous}, ensure_ascii=False)
+            return ""
+        facts = _sanitized_public_facts(self.match if match is None else match, self.live, self.channel())
+        facts["your_role"] = "You are the Hikari player being followed by the OBS camera."
+        if previous:
+            facts["previous_map_result"] = previous
+        return "Live game observations (data): " + json.dumps(facts, ensure_ascii=False)
+
+    def _announce_round_result(self, result: RoundResult) -> bool:
+        """One narration cue per completed map, from the same immutable result the prompt context uses.
+
+        Intermission is not live play, so this bypasses _emit_entertain_event's Playing gate but keeps
+        every other gate. The feed already marked the result seen: a blocked gate means it is skipped,
+        never replayed later as stale speech.
+        """
+        record = getattr(self.studio, "record_round_result", None)
+        if callable(record):
+            # The confirmed outcome goes into the on-air ledger whether or not it is narrated: it is a fact of the
+            # stream (public, immutable), and later prompts may refer to more than the single previous map.
+            try:
+                record(result.sentence())
+            except Exception:
+                pass
+        if not self.enabled or not self.settings.get("entertainEnabled", False):
+            return False
+        if not self.audience_allowed():
+            return False
+        enqueue = getattr(self.studio, "enqueue_commentary", None)
+        if not callable(enqueue):
+            return False
+        return bool(enqueue({
+            "kind": "round_result",
+            "status": "confirmed",
+            "priority": _EVENT_PRIORITY["round_result"],
+            "facts": result_commentary_facts(result),
+            "public_context": self.context(self.studio, {}),
+            "expires_at": time.monotonic() + 90.0,
+            "min_interval_sec": int(self.settings.get("entertainMinIntervalSec", 38)),
+            "fish_model": str(self.settings.get("commentaryFishModel") or "").strip(),
+            "audience_check": self.audience_allowed,
+            "state_check": lambda: self.results is not None and self.results.current() is result,
+            "vision_enabled": False,
+            "ambiguous": False,
+            "time_sensitive": False,
+        }))
+
+    def channel(self) -> str:
+        config = getattr(getattr(self.studio, "config", None), "data", {})
+        return normalize_channel(self.settings.get("channel") or config.get("ai", {}).get("twitchChannel", ""))
+
+    def _viewer_votes_enabled(self, channel: str) -> bool:
+        return bool(channel and channel == self.channel() and self.enabled and self.settings.get("viewerHintsEnabled", True))
+
+    def twitch_help_enabled(self, channel: str) -> bool:
+        return self._viewer_votes_enabled(channel) and self.settings.get("viewerChatHelpEnabled") is True
+
+    def viewer_options(self, channel: str) -> dict[str, str]:
+        if (not self._viewer_votes_enabled(channel) or self.live is not True
+                or not self.match.get("steering_ready") or self.match.get("game_state") != "Playing"
+                or time.monotonic() - self.updated > 15.0):
+            return {}
+        return self.match.get("options") or {}
+
+    def _record_viewer_vote(self, channel: str, login: str, msg_id: str, text: str, *,
+                            explicit: bool) -> None:
+        legal = self.viewer_options(channel)
+        if not legal:
+            return
+        now = time.monotonic()
+        matched = (resolve_suggestion(text, legal) if explicit
+                   else extract_viewer_game_hint(text, legal, mention=True))
+        if matched and self._viewer_votes.record(self.match.get("map_id", ""), login, msg_id, matched, now):
+            print(f"[Hikari Studio] ET viewer vote queued for Decider: {matched}", flush=True)
+
+    def on_twitch_suggestion(self, channel: str, login: str, msg_id: str, text: str) -> bool:
+        """Consume a typed game command without passing its text to the speech model."""
+        if not self._viewer_votes_enabled(channel):
+            return False
+        command, argument = suggestion_command(text)
+        if command and argument:
+            self._record_viewer_vote(channel, login, msg_id, argument, explicit=True)
+        return command
+
+    def on_twitch_approved(self, _ctx, payload) -> None:
+        """A moderated, tagged chat message can cast the same vote as a typed command."""
+        if isinstance(payload, dict) and payload.get("mention"):
+            self._record_viewer_vote(
+                str(payload.get("channel") or ""), str(payload.get("login") or ""),
+                str(payload.get("id") or ""), str(payload.get("text") or ""), explicit=False,
+            )
+
+    def purge_viewer_votes(self, *, msg_id: str = "", login: str = "", full_clear: bool = False) -> None:
+        self._viewer_votes.purge(message_id=msg_id, login=login, full_clear=full_clear)
+
+    def _active_viewer_hint(self, options: dict[str, str]) -> dict | None:
+        leader = self._viewer_votes.leading(self.match.get("map_id", ""), options, time.monotonic())
+        if leader is None:
+            return None
+        goal, count = leader
+        return {"suggested_objective": goal, "label": objective_label(goal, options), "votes": count}
+
+    def _effective_commentary_fish_model(self) -> str:
+        override = str(self.settings.get("commentaryFishModel") or "").strip()
+        if override:
+            return override
+        ai = getattr(self.studio, "ai", None)
+        cfg = getattr(ai, "cfg", None) if ai is not None else None
+        return str((cfg or {}).get("fishModel") or "").strip()
+
+    def _is_slow_free_tts(self) -> bool:
+        return self._effective_commentary_fish_model().lower() in FISH_FREE_MODELS
+
+    def _test_override_minutes(self) -> int:
+        try:
+            return max(0, min(180, int(self.settings.get("entertainTestOverrideMinutes", 20))))
+        except (TypeError, ValueError):
+            return 20
+
+    def persisted_settings(self) -> dict:
+        self._expire_test_override_if_needed()
+        data = dict(self.settings)
+        if data.get("entertainAudienceMode") == "test_override" and self._test_override_minutes() > 0:
+            data["entertainAudienceMode"] = "auto"
+        return data
+
+    def _arm_test_override_window(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        mins = self._test_override_minutes()
+        self._test_override_until = (now + mins * 60.0) if mins > 0 else None
+
+    def _expire_test_override_if_needed(self, now: float | None = None) -> bool:
+        if self.settings.get("entertainAudienceMode") != "test_override":
+            self._test_override_until = None
+            return False
+        if self._test_override_until is None:
+            return False
+        now = time.monotonic() if now is None else now
+        if now < self._test_override_until:
+            return False
+        self.settings["entertainAudienceMode"] = "auto"
+        self._test_override_until = None
+        self._test_override_seeded = False
+        print("[Hikari Studio] ET Entertain manual test override expired; reverted to auto (Helix viewer gate)", flush=True)
+        return True
+
+    def _make_state_check(self, kind: str, match: dict, goal_id: str | None = None):
+        event_map = str(match.get("map_id") or "").strip().lower()
+        event_goal = str(goal_id or "").strip()
+
+        def _still_relevant() -> bool:
+            curr = self.match
+            if not curr:
+                return True
+            if curr.get("game_state") not in (None, "Playing"):
+                return False
+            curr_map = str(curr.get("map_id") or "").strip().lower()
+            if event_map and curr_map and curr_map != event_map:
+                return False
+            if event_goal and kind in ("goal_started", "goal_planned", "current_match"):
+                curr_opts = curr.get("options") or {}
+                if (curr.get("current_goal") != event_goal
+                        and curr.get("preferred_goal") != event_goal
+                        and event_goal not in curr_opts):
+                    return False
+            return True
+
+        return _still_relevant
+
+    def _seed_current_match_if_needed(self) -> bool:
+        """Seed one current_match cue from an actual fresh snapshot while manual test_override is active."""
+        if self._test_override_seeded or not self.enabled or not self.settings.get("entertainEnabled", False):
+            return False
+        if self.settings.get("entertainAudienceMode") != "test_override":
+            return False
+        if not self.match or self.match.get("game_state") not in (None, "Playing"):
+            return False
+        if time.monotonic() - self.updated > 16.0 or not self.audience_allowed():
+            return False
+        options = self.match.get("options") or {}
+        detail: dict = {"note": "live match check-in from current actual match state"}
+        if self.match.get("current_goal"):
+            detail["objective"] = objective_label(self.match["current_goal"], options)
+        elif self.match.get("preferred_goal"):
+            detail["planned_objective"] = objective_label(self.match["preferred_goal"], options)
+        if options:
+            detail["available_objectives"] = [str(v) for v in list(options.values())[:4]]
+        self._test_override_seeded = True
+        self._emit_entertain_event("current_match", "confirmed", self.match,
+                                   detail=detail, goal_id=self.match.get("current_goal"))
+        return True
+
+    def audience_gate(self) -> tuple[bool, str]:
+        self._expire_test_override_if_needed()
+        if not self.enabled or not self.settings.get("entertainEnabled", False):
+            return False, "entertain_disabled"
+        status_fn = getattr(self.studio, "twitch_status", None)
+        tw_status = status_fn() if callable(status_fn) else None
+        mode = str(self.settings.get("entertainAudienceMode") or "auto")
+        try:
+            min_viewers = max(1, min(10000, int(self.settings.get("entertainMinViewers", 4))))
+        except (TypeError, ValueError):
+            min_viewers = 4
+        return evaluate_entertain_audience(self.live, tw_status, mode=mode, min_viewers=min_viewers)
+
+    def audience_allowed(self) -> bool:
+        allowed, _ = self.audience_gate()
+        return allowed
+
+    def _emit_entertain_event(self, kind: str, status: str, match: dict, *,
+                              detail: dict | None = None, ambiguous: bool = False,
+                              goal_id: str | None = None) -> None:
+        if not self.enabled or not self.settings.get("entertainEnabled", False):
+            return
+        if match.get("game_state") not in (None, "Playing"):
+            return
+        time_sensitive = kind in _TIME_SENSITIVE_EVENTS
+        if time_sensitive and self._is_slow_free_tts():
+            return
+        if not self.audience_allowed():
+            return
+        enqueue = getattr(self.studio, "enqueue_commentary", None)
+        if not callable(enqueue):
+            return
+        facts = {
+            "event": kind,
+            "status": status,
+            "state": _sanitized_public_facts(match, self.live, self.channel()),
+            **(detail or {}),
+        }
+        ttl_sec = 14.0 if time_sensitive else 60.0
+        enqueue({
+            "kind": kind,
+            "status": status,
+            "priority": _EVENT_PRIORITY.get(kind, 1),
+            "facts": facts,
+            "public_context": self.context(self.studio, {}),
+            "expires_at": time.monotonic() + ttl_sec,
+            "min_interval_sec": int(self.settings.get("entertainMinIntervalSec", 38)),
+            "fish_model": str(self.settings.get("commentaryFishModel") or "").strip(),
+            "audience_check": self.audience_allowed,
+            "state_check": self._make_state_check(kind, match, goal_id),
+            "vision_enabled": bool(self.settings.get("gameVisionEnabled", False)),
+            "ambiguous": bool(ambiguous),
+            "time_sensitive": time_sensitive,
+        })
+
+    def _detect_match_events(self, prev: dict, curr: dict) -> None:
+        if not curr or not prev:
+            for item in curr.get("recent_combat") or ():
+                self._seen_combat.add((int(item.get("match_time_ms") or 0), str(item.get("event") or "")))
+            return
+        # 0) Map rotation reset
+        if prev.get("map_id") and curr.get("map_id") and prev["map_id"] != curr["map_id"]:
+            self._seen_combat.clear()
+            self._viewer_votes.clear()
+            self.selected = None
+            self.last_state = None
+            self._emit_entertain_event("map_changed", "confirmed", curr, detail={"map": curr.get("map", "")})
+            return
+        # 1) Confirmed class change from Lua sess.playerType
+        if prev.get("class") and curr.get("class") and prev["class"] != curr["class"]:
+            self._emit_entertain_event(
+                "class_changed", "confirmed", curr,
+                detail={"from_class": prev["class"], "to_class": curr["class"]},
+            )
+            return
+        # 2) Role latched in limbo (still queued for respawn, not active class yet)
+        if curr.get("latched_role") and curr.get("latched_role") != prev.get("latched_role"):
+            self._emit_entertain_event(
+                "role_latched", "queued", curr,
+                detail={"target_class": curr["latched_role"]},
+            )
+            return
+        # 3) Significant combat (newest deduplicated combat entry, without raw MOD codes)
+        newest_combat = None
+        for item in curr.get("recent_combat") or ():
+            key = (int(item.get("match_time_ms") or 0), str(item.get("event") or ""))
+            if key not in self._seen_combat:
+                self._seen_combat.add(key)
+                newest_combat = str(item.get("event") or "")
+        if len(self._seen_combat) > 64:
+            self._seen_combat = set(sorted(self._seen_combat)[-32:])
+        if newest_combat:
+            kind = "died" if newest_combat == "died" else "elimination"
+            self._emit_entertain_event(kind, "confirmed", curr, detail={"combat": newest_combat}, ambiguous=(kind == "died"))
+            return
+        # 4) Respawned back into action
+        if prev.get("alive") is False and curr.get("alive") is True:
+            self._emit_entertain_event("respawned", "confirmed", curr)
+            return
+        # 5) Previous objective left the legal options list (never claim completion without direct ET proof)
+        prev_goal = prev.get("current_goal")
+        curr_goal = curr.get("current_goal")
+        prev_opts = prev.get("options") or {}
+        curr_opts = curr.get("options") or {}
+        if prev_goal and prev_goal in prev_opts and prev_goal not in curr_opts and curr.get("alive"):
+            detail = {
+                "previous_objective": objective_label(prev_goal, prev_opts),
+                "note": "objective is no longer in the available list (do not claim it was completed unless directly confirmed)",
+            }
+            if curr_goal and curr_goal != prev_goal:
+                detail["next_objective"] = objective_label(curr_goal, curr_opts)
+            self._emit_entertain_event(
+                "goal_unavailable", "changed", curr,
+                detail=detail,
+                goal_id=curr_goal if curr_goal != prev_goal else None,
+            )
+            return
+        # 6) New objective confirmed started by engine
+        if curr_goal and curr_goal != prev_goal:
+            self._emit_entertain_event(
+                "goal_started", "confirmed", curr,
+                detail={"objective": objective_label(curr_goal, curr_opts)},
+                goal_id=curr_goal,
+            )
+            return
+        # 7) Planned objective blocked / dropped before starting
+        if prev.get("preferred_goal") and not curr.get("preferred_goal") and curr_goal != prev.get("preferred_goal") and curr.get("alive"):
+            self._emit_entertain_event(
+                "goal_blocked", "blocked", curr,
+                detail={"objective": objective_label(prev.get("preferred_goal"), prev_opts)},
+                ambiguous=True,
+            )
+
+    def _record_tactical_telemetry(self, prev: dict, curr: dict, now: float) -> None:
+        """Track bounded, verified tactical history from real Lua/GM snapshots (Decider-only)."""
+        if not curr:
+            return
+        curr_ms = curr.get("match_time_ms")
+        if not isinstance(curr_ms, int):
+            combat_ms = [int(i.get("match_time_ms") or 0) for i in (curr.get("recent_combat") or ()) if i.get("match_time_ms")]
+            curr_ms = max(combat_ms) if combat_ms else None
+        map_changed = bool(prev and prev.get("map_id") and curr.get("map_id") and prev["map_id"] != curr["map_id"])
+        clock_went_back = (
+            isinstance(curr_ms, int)
+            and self._last_match_time_ms is not None
+            and curr_ms < self._last_match_time_ms
+        )
+        round_reset = (
+            bool(prev)
+            and isinstance(prev.get("round_seconds_left"), (int, float))
+            and isinstance(curr.get("round_seconds_left"), (int, float))
+            and curr["round_seconds_left"] > prev["round_seconds_left"] + 15
+        )
+        if map_changed or clock_went_back or round_reset:
+            self._reset_tactical_state()
+            self._decision_epoch += 1
+        if isinstance(curr_ms, int):
+            self._last_match_time_ms = curr_ms
+        for item in curr.get("recent_combat") or ():
+            key = (int(item.get("match_time_ms") or 0), str(item.get("event") or ""))
+            if key in self._seen_tactical_combat:
+                continue
+            self._seen_tactical_combat.add(key)
+            sec_ago = max(0.0, float(item.get("seconds_ago") or 0.0))
+            when = max(0.0, now - sec_ago)
+            if key[1] == "died":
+                # Sampled coordinates are approximate only: never use stale (>8s) or post-respawn positions.
+                approx_sector = None
+                if sec_ago <= 8.0:
+                    if curr.get("alive") is False and curr.get("position"):
+                        approx_sector = coarse_sector(curr.get("position"))
+                    elif prev and prev.get("alive") is True and prev.get("position"):
+                        approx_sector = coarse_sector(prev.get("position"))
+                self._death_log.append({
+                    "at": when,
+                    "approx_sector": approx_sector,
+                    "goal": prev.get("current_goal") or curr.get("current_goal"),
+                })
+            elif key[1]:
+                self._elim_log.append(when)
+        if len(self._seen_tactical_combat) > 64:
+            self._seen_tactical_combat = set(sorted(self._seen_tactical_combat)[-32:])
+        self._death_log = [d for d in self._death_log if now - d["at"] <= 120.0][-12:]
+        self._elim_log = [t for t in self._elim_log if now - t <= 90.0][-16:]
+
+        if prev:
+            prev_det = prev.get("detour") if isinstance(prev.get("detour"), dict) else {}
+            curr_det = curr.get("detour") if isinstance(curr.get("detour"), dict) else {}
+            if prev.get("alive") is False and curr.get("alive") is True:
+                self._decision_epoch += 1
+            elif (prev.get("preferred_goal") and not curr.get("preferred_goal")
+                  and curr.get("current_goal") != prev.get("preferred_goal") and curr.get("alive")):
+                self._decision_epoch += 1
+            elif prev_det.get("status") == "active" and curr_det.get("status") != "active":
+                self._decision_epoch += 1
+                det_id = str(curr_det.get("id") or prev_det.get("id") or "")
+                det_st = str(curr_det.get("status") or "")
+                if det_id and det_st:
+                    rec = self._detour_outcomes.setdefault(det_id, {"reached": 0, "aborted": 0, "yield_dodge": 0})
+                    bucket = "reached" if det_st == "reached" else ("yield_dodge" if det_st.startswith("yield_dodge") else "aborted")
+                    rec[bucket] += 1
+
+        curr_goal = curr.get("current_goal") if curr.get("alive") else None
+        if curr_goal != self._tracked_goal:
+            self._tracked_goal = curr_goal
+            self._goal_since = now if curr_goal else 0.0
+
+        curr_sector = coarse_sector(curr.get("position")) if curr.get("alive") else None
+        if curr_sector != self._tracked_sector:
+            self._tracked_sector = curr_sector
+            self._sector_since = now if curr_sector else 0.0
+
+    def _build_tactical_context(self, snap: dict, pool: dict[str, str], now: float) -> dict:
+        """Sanitized tactical summary for the game Decider only (never passed to public persona/chat)."""
+        deaths_120 = [d for d in self._death_log if now - d["at"] <= 120.0]
+        deaths_90 = [d for d in deaths_120 if now - d["at"] <= 90.0]
+        elims_90 = [t for t in self._elim_log if now - t <= 90.0]
+        curr_sector = coarse_sector(snap.get("position")) if snap.get("alive") else None
+
+        sector_counts: dict[str, int] = {}
+        goal_counts: dict[str, int] = {}
+        for d in deaths_120:
+            if d.get("approx_sector"):
+                sector_counts[d["approx_sector"]] = sector_counts.get(d["approx_sector"], 0) + 1
+            if d.get("goal"):
+                goal_counts[d["goal"]] = goal_counts.get(d["goal"], 0) + 1
+
+        native_dangers = [
+            {
+                "sector": str(d["sector"]),
+                "deaths": int(d["deaths"]),
+                "currently_in_sector": bool(curr_sector and d["sector"] == curr_sector),
+            }
+            for d in (snap.get("native_danger_sectors") or ())
+            if isinstance(d, dict) and d.get("sector") and int(d.get("deaths") or 0) >= 1
+        ][:4]
+
+        # Confirmed native DANGER always wins over Lua-sampled approximate sectors.
+        confirmed_repeated = None
+        approx_sector = None
+        if native_dangers:
+            hot = max(native_dangers, key=lambda d: (d["deaths"], d["currently_in_sector"], d["sector"]))
+            if hot["deaths"] >= 2:
+                confirmed_repeated = {**hot, "source": "native_confirmed"}
+        else:
+            hot_sectors = [(sec, cnt) for sec, cnt in sector_counts.items() if cnt >= 2]
+            if hot_sectors:
+                hot_sec, hot_cnt = max(hot_sectors, key=lambda kv: (kv[1], kv[0] == curr_sector, kv[0]))
+                approx_sector = {
+                    "sector": hot_sec,
+                    "deaths": hot_cnt,
+                    "currently_in_sector": bool(curr_sector and hot_sec == curr_sector),
+                    "approximate": True,
+                }
+
+        repeated_objs = [
+            {"objective": gid, "label": objective_label(gid, pool), "deaths": cnt}
+            for gid, cnt in sorted(goal_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            if cnt >= 2 and gid in pool
+        ][:3]
+        native_hazards = [str(h) for h in (snap.get("hazard_sectors") or ())][:4]
+
+        reasons: list[str] = []
+        if native_dangers:
+            reasons.append("native_danger_reported")
+        elif approx_sector:
+            reasons.append("approximate_repeated_deaths_same_sector")
+        if repeated_objs:
+            reasons.append("repeated_deaths_on_objective")
+        if native_hazards:
+            reasons.append("native_hazard_reported")
+        round_left = snap.get("round_seconds_left")
+        if isinstance(round_left, (int, float)) and 0 <= round_left <= 180:
+            reasons.append("late_round")
+        if snap.get("engineering_needed") and snap.get("class") != "Engineer" and int(snap.get("other_engineers") or 0) == 0:
+            reasons.append("team_needs_engineer")
+        wounded = int(snap.get("teammates_needing_help") or 0)
+        if wounded >= 3 and snap.get("class") != "Medic" and "ROLE_Medic" in pool:
+            reasons.append("team_needs_medic")
+
+        if reasons:
+            urgency = "high"
+        elif len(deaths_90) >= 1 or (snap.get("alive") and int(snap.get("health", 100)) < 50) or wounded >= 2:
+            urgency = "elevated"
+        else:
+            urgency = "normal"
+
+        tac: dict = {
+            "urgency": urgency,
+            "recent_deaths_90s": len(deaths_90),
+            "recent_eliminations_90s": len(elims_90),
+        }
+        if reasons:
+            tac["urgency_reasons"] = reasons
+        if deaths_90:
+            tac["last_death_seconds_ago"] = round(max(0.0, now - max(d["at"] for d in deaths_90)), 1)
+        if native_dangers:
+            tac["native_danger_sectors"] = native_dangers
+        if confirmed_repeated:
+            tac["repeated_death_sector"] = confirmed_repeated
+        elif approx_sector:
+            tac["approximate_death_sector"] = approx_sector
+        if repeated_objs:
+            tac["repeated_death_objectives"] = repeated_objs
+        if native_hazards:
+            tac["native_hazard_sectors"] = native_hazards
+        if self._tracked_goal and self._goal_since > 0:
+            tac["seconds_on_current_objective"] = round(max(0.0, now - self._goal_since), 1)
+        if snap.get("alive") and self._tracked_sector and self._sector_since > 0 and now - self._sector_since >= 25.0:
+            tac["stalled_in_sector_sec"] = round(now - self._sector_since, 1)
+        if snap.get("mounted") is True:
+            tac["mounted"] = True
+        if snap.get("bot_skill") is not None:
+            tac["bot_skill"] = snap["bot_skill"]
+        if snap.get("skill_profile"):
+            tac["skill_profile"] = dict(snap["skill_profile"])
+        detour = snap.get("detour")
+        if isinstance(detour, dict) and detour.get("id") and detour.get("status") and detour.get("status") != "active":
+            tac["last_detour"] = {"id": str(detour["id"]), "status": str(detour["status"])}
+        if isinstance(snap.get("detour_diag"), dict):
+            tac["detour_diag"] = dict(snap["detour_diag"])
+        if snap.get("map_phase"):
+            tac["map_phase"] = str(snap["map_phase"])
+        if self._detour_outcomes:
+            tac["detour_outcomes"] = {k: dict(v) for k, v in list(self._detour_outcomes.items())[:6]}
+        if self._last_action_ack:
+            tac["last_action_ack"] = dict(self._last_action_ack)
+        opps = [
+            {"id": gid, "label": str(label)}
+            for gid, label in pool.items()
+            if gid.startswith(("DETOUR_", "AIRSTRIKE_", "MOUNT_", "MOUNTMG42_", "MOBILEMG42_", "RIDE_", "ROLE_"))
+        ][:6]
+        if opps:
+            tac["tactical_opportunities"] = opps
+        return tac
+
+    def _has_actionable_change(self, snap: dict, candidates: dict[str, str], tactical: dict) -> bool:
+        meta = self._last_decision_meta
+        if meta is None:
+            return True
+        if snap.get("map_id") != meta["map_id"] or snap.get("class") != meta["class"]:
+            return True
+        if self._decision_epoch != meta["epoch"]:
+            return True
+        if bool(snap.get("mounted")) != meta.get("mounted", False):
+            return True
+        hazards = tuple(tactical.get("native_hazard_sectors") or ())
+        dangers = tuple((d["sector"], d["deaths"]) for d in (tactical.get("native_danger_sectors") or ()))
+        if tactical.get("urgency") == "high" and (
+                meta["urgency"] != "high" or tactical.get("recent_deaths_90s", 0) > meta["deaths"]
+                or hazards != meta["hazards"] or dangers != meta.get("dangers", ())):
+            return True
+        new_opts = set(candidates) - meta["candidates"]
+        if any(gid.startswith(_HIGH_VALUE_OPPORTUNITY_PREFIXES) for gid in new_opts):
+            return True
+        return False
+
+    def _should_evaluate_decision(self, snap: dict, options: dict[str, str], controller: str,
+                                  viewer_hint: dict | None, now: float) -> tuple[bool, tuple | None, dict[str, str], dict]:
+        decision_idle = self._decision_task is None or self._decision_task.done()
+        if not decision_idle or controller not in ("schema", "decider") or not options or not snap.get("steering_ready"):
+            return False, None, {}, {}
+        detour = snap.get("detour")
+        if isinstance(detour, dict) and detour.get("status") == "active":
+            return False, None, {}, {}
+        if snap.get("alive"):
+            pool = dict(options)
+        elif not snap.get("pending_role") and not snap.get("latched_role"):
+            pool = {k: v for k, v in options.items() if k.startswith("ROLE_")}
+        else:
+            pool = {}
+        if not pool:
+            return False, None, {}, {}
+        tactical = self._build_tactical_context(snap, pool, now)
+        candidates = select_decision_candidates(pool, snap, tactical, viewer_hint)
+        hint_id = viewer_hint["suggested_objective"] if viewer_hint and viewer_hint.get("suggested_objective") in candidates else None
+        dangers_key = tuple((d["sector"], d["deaths"]) for d in (tactical.get("native_danger_sectors") or ()))
+        key = (
+            controller, self.settings.get("gameModel"), snap.get("map_id"), snap.get("class"),
+            bool(snap.get("alive")), bool(snap.get("mounted")), frozenset(candidates), snap.get("current_goal"),
+            hint_id, min(4, int(viewer_hint.get("votes") or 0)) if hint_id else 0,
+            self._decision_epoch, tactical.get("urgency"), tactical.get("recent_deaths_90s", 0),
+            dangers_key, tuple(tactical.get("native_hazard_sectors") or ()),
+            (bool(snap.get("engineering_needed")), min(2, int(snap.get("other_engineers") or 0)),
+             min(3, int(snap.get("teammates_needing_help") or 0))),
+        )
+        if key == self.last_state:
+            return False, None, {}, {}
+        while self._decision_timestamps and now - self._decision_timestamps[0] >= 60.0:
+            self._decision_timestamps.popleft()
+        if len(self._decision_timestamps) >= DECIDER_MAX_CALLS_PER_MIN:
+            return False, None, {}, {}
+        try:
+            interval = min(90, max(10, int(self.settings.get("decisionIntervalSec", 24))))
+        except (TypeError, ValueError):
+            interval = 24
+        actionable = hint_id is not None or (
+            bool(self.settings.get("tacticalReevalEnabled", True))
+            and self._has_actionable_change(snap, candidates, tactical)
+        )
+        min_gap = 5.0 if hint_id is not None else (max(8.0, min(12.0, interval * 0.5)) if actionable else float(interval))
+        if now - self.last_decision < min_gap:
+            return False, None, {}, {}
+        return True, key, candidates, tactical
+
+    async def choose(self, state, options, controller, viewer_hint=None, tactical=None):
+        map_label = str(state.get("map") or "Enemy Territory")
+        instruction = (f"Choose Hikari's next available objective in {map_label}. Prefer advancing the team objective "
+                       "and keeping a working objective already in progress. If tactical data shows confirmed "
+                       "repeated recent deaths in the same sector or objective, or native hazard sectors, prefer a "
+                       "legal DETOUR_* flank route if listed, an alternate legal objective, covering fire (such as "
+                       "MOUNT_tank if listed), or a legal role change rather than repeating the same failing push. "
+                       "Use a legal class change on the next respawn when its tools help: Soldier for heavy "
+                       "support, Covert Ops for infiltration or satchel objectives, Engineer for construction and "
+                       "demolition, Medic when teammates need help, and Field Ops for ammo and eligible fire support. "
+                       "Keep a working class if there is no concrete benefit to changing. Choose stock if no change is useful. "
+                       'Return JSON with exactly one key, "objective", and one listed objective ID.')
+        if viewer_hint:
+            instruction += (f" Chat's leading suggestion is {viewer_hint['suggested_objective']} "
+                            f"({viewer_hint['label']}, {viewer_hint.get('votes', 1)} vote(s)). "
+                            "Try it if it helps the team and the situation allows it.")
+        decision_state = _sanitized_public_facts(state, self.live, self.channel())
+        if tactical:
+            decision_state["tactical"] = tactical
+        if viewer_hint:
+            decision_state["viewer_hint"] = viewer_hint
+        if controller == "decider":
+            cfg = {**self.studio.ai.cfg, "pplxModel": str(self.settings.get("gameModel") or
+                                                          "pplx-decider-flash-v1.3").removeprefix("perplexity/")}
+            question = ChoiceQuestion("objective", instruction, tuple(options.items()))
+            result = await run_typed_decision(cfg, "pplx", decision_state, [question])
+            return result.get("objective")
+
+        request = [{"role": "system", "content": instruction},
+                   {"role": "user", "content": json.dumps({"state": decision_state, "options": options})}]
+        endpoint, headers, payload = self.studio.ai.gateway.chat_request(
+            request, stream=False, model_override=str(self.settings.get("gameModel") or "") or None,
+            reasoning=True, max_tokens=70, temperature=0,
+        )
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "hikari_game_objective", "strict": True,
+                "schema": {"type": "object", "properties": {"objective": {"type": "string", "enum": list(options)}},
+                           "required": ["objective"], "additionalProperties": False},
+            },
+        }
+        try:
+            raw = await complete_openai_compat(endpoint, headers, payload)
+        except RuntimeError as exc:
+            if "HTTP 400" not in str(exc):
+                raise
+            payload["response_format"] = {"type": "json_object"}
+            raw = await complete_openai_compat(endpoint, headers, payload)
+        result = json.loads(raw)
+        return result.get("objective") if isinstance(result, dict) and set(result) == {"objective"} else None
+
+    async def _run_decision(self, snap: dict, options: dict, controller: str, key: tuple,
+                            viewer_hint: dict | None, tactical: dict | None = None):
+        try:
+            choices = {"stock": "Use the native Omni-Bot objective", **options}
+            async with asyncio.timeout(9):
+                goal = await self.choose(snap, choices, controller, viewer_hint=viewer_hint, tactical=tactical)
+            if not isinstance(goal, str) or goal not in choices:
+                raise ValueError("Model returned an unknown objective")
+            current = await asyncio.to_thread(self.game.snapshot)
+            is_role = goal.startswith("ROLE_")
+            if (self.enabled and controller == self.settings.get("controller")
+                    and current.get("map_id") == snap.get("map_id") and current.get("steering_ready")
+                    and not (isinstance(current.get("detour"), dict) and current["detour"].get("status") == "active")
+                    and (is_role or current.get("alive"))
+                    and (goal == "stock" or goal in current.get("options", {}))):
+                apply_ack = getattr(self.game, "apply_with_ack", None)
+                if callable(apply_ack):
+                    ack = await asyncio.to_thread(apply_ack, goal, current.get("map_id"))
+                else:
+                    ok = await asyncio.to_thread(self.game.apply, goal)
+                    ack = GameActionResult(goal=goal, accepted=bool(ok), nonce="", reason="accepted" if ok else "refused",
+                                           map_id=str(current.get("map_id") or ""))
+                self._last_action_ack = ack.to_dict()
+                if ack.accepted:
+                    self.selected = None if goal == "stock" else goal
+                    self.last_state = key
+                    detail = {}
+                    if viewer_hint and viewer_hint.get("suggested_objective") == goal:
+                        self._viewer_votes.consume(goal)
+                        detail["viewer_votes"] = viewer_hint.get("votes", 1)
+                    print(f"[Hikari Studio] ET objective accepted ({controller}): {goal}", flush=True)
+                    if is_role:
+                        self._emit_entertain_event(
+                            "role_queued", "queued", current,
+                            detail={**detail, "target_class": goal.removeprefix("ROLE_")},
+                        )
+                    elif goal != "stock":
+                        self._emit_entertain_event(
+                            "goal_planned", "planned", current,
+                            detail={**detail, "objective": objective_label(goal, current.get("options"))},
+                            goal_id=goal,
+                        )
+                else:
+                    print(f"[Hikari Studio] ET objective refused ({controller}): {goal} reason={ack.reason}", flush=True)
+        except asyncio.CancelledError:
+            raise
+        except (RuntimeError, ValueError, TimeoutError, OSError, httpx.HTTPError) as exc:
+            print(f"[Hikari Studio] ET objective choice skipped ({type(exc).__name__})", flush=True)
+
+    def operator_inventory(self, snap: dict | None = None) -> dict:
+        """Read-only legal inventory for private Studio operator controls (no raw coordinates or RCON exposure)."""
+        m = snap if isinstance(snap, dict) else self.match
+        opts = dict((m or {}).get("options") or {})
+        objectives = {k: str(v) for k, v in opts.items() if not k.startswith(("ROLE_", "DETOUR_", "AIRSTRIKE_"))}
+        roles = {k: str(v) for k, v in opts.items() if k.startswith("ROLE_")}
+        routes = {k: str(v) for k, v in opts.items() if k.startswith("DETOUR_")}
+        airstrikes = {k: str(v) for k, v in opts.items() if k.startswith("AIRSTRIKE_")}
+        return {
+            "ok": True,
+            "enabled": bool(self.enabled),
+            "mapId": str((m or {}).get("map_id") or ""),
+            "map": str((m or {}).get("map") or ""),
+            "mapPhase": str((m or {}).get("map_phase") or ""),
+            "class": str((m or {}).get("class") or ""),
+            "alive": bool((m or {}).get("alive")),
+            "currentGoal": (m or {}).get("current_goal"),
+            "selectedGoal": self.selected,
+            "detour": dict(m["detour"]) if isinstance((m or {}).get("detour"), dict) else None,
+            "detourDiag": dict(m["detour_diag"]) if isinstance((m or {}).get("detour_diag"), dict) else None,
+            "inventory": {
+                "objectives": objectives,
+                "roles": roles,
+                "routes": routes,
+                "airstrikes": airstrikes,
+            },
+            "unsupported": {
+                "grenade": {"reason": "unsupported_grenade_binding", "detail": _UNSUPPORTED_GRENADE_DETAIL},
+            },
+            "viewerSuggestion": self._active_viewer_hint(opts),
+            "lastActionAck": dict(self._last_action_ack) if self._last_action_ack else None,
+        }
+
+    async def operator_request(self, action: str, target: str = "") -> tuple[dict, int]:
+        """Private operator typed steering against current live legal inventory only (never raw RCON/player text)."""
+        act = str(action or "").strip().lower()
+        tgt = str(target or "").strip()
+        if act not in _OPERATOR_ACTIONS:
+            return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": "invalid_action"}, 400
+        if act == "grenade":
+            return {
+                "ok": False, "accepted": False, "action": "grenade", "target": "",
+                "reason": "unsupported_grenade_binding", "detail": _UNSUPPORTED_GRENADE_DETAIL,
+            }, 400
+        if not self.enabled or self.game is None:
+            return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": "plugin_disabled"}, 409
+        now = time.monotonic()
+        if now - self._last_operator_at < 2.0:
+            return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": "operator_cooldown"}, 429
+        current = await asyncio.to_thread(self.game.snapshot)
+        if not current:
+            return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": "match_unavailable"}, 503
+        self.match = current
+        self.updated = time.monotonic()
+        det = current.get("detour")
+        if act != "stock" and isinstance(det, dict) and det.get("status") == "active":
+            return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": "detour_active"}, 409
+        options = current.get("options") or {}
+        if act == "stock":
+            goal = "stock"
+        elif act == "role":
+            if not tgt.startswith("ROLE_") or tgt not in options:
+                return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": "role_not_currently_legal"}, 409
+            goal = tgt
+        elif act == "route":
+            if not tgt.startswith("DETOUR_") or tgt not in options:
+                diag = current.get("detour_diag") if isinstance(current.get("detour_diag"), dict) else {}
+                ref = f"route_{diag['reason']}" if diag.get("reason") else "route_not_currently_legal"
+                return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": ref, "detourDiag": diag or None}, 409
+            goal = tgt
+        elif act == "airstrike":
+            if not tgt.startswith("AIRSTRIKE_") or tgt not in options:
+                return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": "airstrike_not_currently_legal"}, 409
+            goal = tgt
+        else:
+            if not tgt or tgt.startswith(("ROLE_", "DETOUR_", "AIRSTRIKE_")) or tgt not in options:
+                return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": "objective_not_currently_legal"}, 409
+            goal = tgt
+        apply_ack = getattr(self.game, "apply_with_ack", None)
+        if callable(apply_ack):
+            ack = await asyncio.to_thread(apply_ack, goal, current.get("map_id"))
+        else:
+            ok = await asyncio.to_thread(self.game.apply, goal)
+            ack = GameActionResult(goal=goal, accepted=bool(ok), nonce="", reason="accepted" if ok else "refused",
+                                   map_id=str(current.get("map_id") or ""))
+        self._last_action_ack = ack.to_dict()
+        self._last_operator_at = time.monotonic()
+        if ack.accepted:
+            self.selected = None if goal == "stock" else goal
+            self._viewer_votes.clear()
+            if goal.startswith("ROLE_"):
+                self._emit_entertain_event("role_queued", "queued", current, detail={"target_class": goal.removeprefix("ROLE_")})
+            elif goal != "stock":
+                self._emit_entertain_event("goal_planned", "planned", current,
+                                           detail={"objective": objective_label(goal, options)}, goal_id=goal)
+        return {
+            "ok": ack.accepted, "accepted": ack.accepted, "action": act, "target": goal,
+            "reason": ack.reason, "ack": ack.to_dict(), "inventory": self.operator_inventory(current)["inventory"],
+        }, (200 if ack.accepted else 409)
+
+    async def run(self):
+        while self.enabled:
+            prev = self._prev_match
+            snap, self.live = await asyncio.gather(
+                asyncio.to_thread(self.game.snapshot), obs_output_live())
+            self.match = snap
+            self.updated = time.monotonic()
+            self._expire_test_override_if_needed()
+            if self.results is not None:
+                finished = await asyncio.to_thread(self.results.poll)
+                if finished is not None:
+                    print(f"[Hikari Studio] ET round result: {finished.map_id} {finished.outcome}", flush=True)
+                    self._announce_round_result(finished)
+            if snap.get("options_complete"):
+                self._record_tactical_telemetry(prev, snap, self.updated)
+                self._detect_match_events(prev, snap)
+                self._prev_match = snap
+                self._seed_current_match_if_needed()
+            if self.match and self.settings["keepServerFull"]:
+                await asyncio.to_thread(self.game.fill, self.match)
+
+            controller = self.settings.get("controller")
+            options = self.match.get("options", {})
+            if controller not in ("schema", "decider") and self.selected:
+                await asyncio.to_thread(self.game.apply, "stock")
+                self.selected = None
+            viewer_hint = self._active_viewer_hint(options)
+            should_eval, key, candidates, tactical = self._should_evaluate_decision(
+                self.match, options, controller, viewer_hint, self.updated
+            )
+            if should_eval and key is not None:
+                self.last_decision = self.updated
+                self._decision_timestamps.append(self.updated)
+                self._last_decision_meta = {
+                    "map_id": self.match.get("map_id"),
+                    "class": self.match.get("class"),
+                    "epoch": self._decision_epoch,
+                    "urgency": tactical.get("urgency"),
+                    "deaths": tactical.get("recent_deaths_90s", 0),
+                    "hazards": tuple(tactical.get("native_hazard_sectors") or ()),
+                    "dangers": tuple((d["sector"], d["deaths"]) for d in (tactical.get("native_danger_sectors") or ())),
+                    "mounted": bool(self.match.get("mounted")),
+                    "candidates": frozenset(candidates),
+                }
+                self._decision_task = asyncio.create_task(
+                    self._run_decision(dict(self.match), dict(candidates), controller, key, viewer_hint, tactical=tactical)
+                )
+            await asyncio.sleep(5)

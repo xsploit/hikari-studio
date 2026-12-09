@@ -1189,12 +1189,16 @@ class DecisionEngine:
             d.skipped = "autonomousGestures off"
             return
         if wants_wave and self.cfg.get("autoWaveOnGreeting", False):
-            if (now - self._last_wave_at) >= self._f("waveCooldownSec"):
+            # The wave cooldown is checked and started at the moment the wave is accepted. `now` was read when
+            # decide() began, before the awaited decision model: stamping it would start the cooldown up to a whole
+            # decision timeout in the past (and let a decision that began earlier pass a cooldown it should fail).
+            accepted_at = max(now, self._clock())
+            if (accepted_at - self._last_wave_at) >= self._f("waveCooldownSec"):
                 emote = preferred if preferred in WAVE_EMOTES else ("wink_wave" if self._rng.random() < 0.3 else "greet_wave")
                 d.emote, d.wave, d.tag = emote, True, "wave"
                 d.wave_timing = timing if timing in WAVE_TIMINGS and timing != "none" else "now"
-                self._last_wave_at = now
-                self._last_emote_at = now
+                self._last_wave_at = accepted_at
+                self._last_emote_at = accepted_at
                 self._last_emote_id = emote
                 return
             d.skipped = "wave cooldown"

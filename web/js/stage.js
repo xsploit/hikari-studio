@@ -31,16 +31,32 @@ void main() {
 }`;
 
 export class AvatarGLRenderer {
-  constructor(canvas) {
+  constructor(canvas, opts = {}) {
     this.canvas = canvas;
-    const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false });
+    const gl = canvas.getContext('webgl2', {
+      alpha: true,
+      premultipliedAlpha: true,
+      antialias: false,
+      preserveDrawingBuffer: Boolean(opts.preserveDrawingBuffer),
+    });
     if (!gl) throw new Error('WebGL2 required');
     this.gl = gl;
-    this._busy = false;
+    this._decoding = false;   // one packet decode in flight at a time
+    this._decodeGen = 0;      // bumped by every drop: a decode that started before it is stale when it resolves
+    this._queued = null;      // single replaceable newest-packet slot: an arrival during a decode waits here
+    this._readyQueue = [];    // 2-frame shallow jitter ring absorbing VSync phase drift without dropping frames
+    this._rafId = 0;
+    this._rafFallback = 0;
     this._lost = false;
+    this._paused = false;
     this._aspect = 1440 / 1080;
     this._texW = 0;
     this._texH = 0;
+    // received = packets accepted, drawn = avatar frames actually drawn, superseded = replaced by a newer
+    // packet / pair before being drawn, failed = corrupt packets. received === drawn + superseded + failed
+    // once the pipeline is idle.
+    this.stats = { received: 0, drawn: 0, superseded: 0, failed: 0 };
+    this._drawTimes = [];
 
     this._initGL();
     this.resize();
@@ -48,7 +64,9 @@ export class AvatarGLRenderer {
     canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
       this._lost = true;
+      this._dropPending();
     });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) this._dropPending(); });
     canvas.addEventListener('webglcontextrestored', () => {
       this._lost = false;
       this._initGL();
@@ -110,69 +128,237 @@ export class AvatarGLRenderer {
 
   resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
-    this.canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+    this.canvas.width = this._paused ? 1 : Math.max(1, Math.floor(window.innerWidth * dpr));
+    this.canvas.height = this._paused ? 1 : Math.max(1, Math.floor(window.innerHeight * dpr));
     if (!this._lost) this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
   }
 
+  setPaused(paused) {
+    if (this._paused === paused) return;
+    this._paused = paused;
+    if (paused) {
+      this._dropPending();
+      this._drawTimes.length = 0;
+      if (!this._lost) {
+        // Release the uploaded frame while keeping the context ready for the next visible frame.
+        const gl = this.gl;
+        for (const texture of [this.texRgb, this.texAlpha]) {
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        }
+      }
+      this._texW = this._texH = 0;
+    }
+    this.resize();
+  }
+
+  /**
+   * Accept one [u32 rgb_len][rgb_jpg][alpha_png] packet. It is never discarded just because a decode is
+   * running: it waits in a single replaceable newest-packet slot (only a NEWER packet can replace it) and its
+   * decode starts the moment the active one completes. Decoded pairs are presented on requestAnimationFrame.
+   * Resolves as soon as the packet is queued.
+   */
   async drawPacket(arrayBuf, stageCfg, px = 0, py = 0) {
-    if (this._busy || this._lost || document.hidden) return;
-    this._busy = true;
+    if (this._lost || this._paused || document.hidden) return;
+    this.stats.received++;
+    if (this._queued) this.stats.superseded++;   // decode slower than arrival: the newest packet wins
+    this._queued = { arrayBuf, stageCfg, px, py };
+    if (!this._decoding) this._decodeNext();
+  }
+
+  async _decodePair(rgbBytes, aBytes, aType) {
+    if (typeof ImageDecoder !== 'undefined') {
+      let d1 = null, d2 = null, f1 = null, f2 = null;
+      try {
+        d1 = new ImageDecoder({ data: rgbBytes, type: 'image/jpeg', colorSpaceConversion: 'none' });
+        d2 = new ImageDecoder({ data: aBytes, type: aType, colorSpaceConversion: 'none' });
+        const [r1, r2] = await Promise.allSettled([d1.decode(), d2.decode()]);
+        if (r1.status === 'fulfilled') f1 = r1.value.image;
+        if (r2.status === 'fulfilled') f2 = r2.value.image;
+        if (f1 && f2) return [f1, f2];
+        if (f1) f1.close();
+        if (f2) f2.close();
+      } catch {
+        if (f1) f1.close();
+        if (f2) f2.close();
+      } finally {
+        if (d1) try { d1.close(); } catch {}
+        if (d2) try { d2.close(); } catch {}
+      }
+    }
+    const rgbBlob = new Blob([rgbBytes], { type: 'image/jpeg' });
+    const alphaBlob = new Blob([aBytes], { type: aType });
+    // allSettled (not all): if one decode rejects, the sibling that succeeded is still closed.
+    const [rRgb, rA] = await Promise.allSettled([createImageBitmap(rgbBlob), createImageBitmap(alphaBlob)]);
+    const bmRgb = rRgb.status === 'fulfilled' ? rRgb.value : null;
+    const bmA = rA.status === 'fulfilled' ? rA.value : null;
+    if (bmRgb && bmA) return [bmRgb, bmA];
+    if (bmRgb) bmRgb.close();
+    if (bmA) bmA.close();
+    return [null, null];
+  }
+
+  async _decodeNext() {
+    const job = this._queued;
+    if (!job) return;
+    this._queued = null;
+    this._decoding = true;
+    const gen = this._decodeGen;
     let bmRgb = null, bmA = null;
     try {
-      const view = new DataView(arrayBuf);
+      const view = new DataView(job.arrayBuf);
       const rgbLen = view.getUint32(0, false);
       // Zero-copy Uint8Array subviews (no arrayBuf.slice() heap copy 60x/sec!)
-      const rgbBlob = new Blob([new Uint8Array(arrayBuf, 4, rgbLen)], { type: 'image/jpeg' });
-      const aBytes = new Uint8Array(arrayBuf, 4 + rgbLen);
+      const rgbBytes = new Uint8Array(job.arrayBuf, 4, rgbLen);
+      const aBytes = new Uint8Array(job.arrayBuf, 4 + rgbLen);
       const aType = (aBytes.length > 3 && aBytes[0] === 0x89 && aBytes[1] === 0x50) ? 'image/png' : 'image/jpeg';
-      const alphaBlob = new Blob([aBytes], { type: aType });
-      // allSettled (not all): if one decode rejects, the sibling that succeeded is still closed in `finally`.
-      const [rRgb, rA] = await Promise.allSettled([createImageBitmap(rgbBlob), createImageBitmap(alphaBlob)]);
-      if (rRgb.status === 'fulfilled') bmRgb = rRgb.value;
-      if (rA.status === 'fulfilled') bmA = rA.value;
-      if (!bmRgb || !bmA || this._lost) return; // corrupt/partial frame or context lost mid-decode
-      const bw = bmRgb.width, bh = bmRgb.height;
-      this._aspect = bw / bh;
-
-      const gl = this.gl;
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.useProgram(this.prog);
-
-      // Allocate GPU VRAM storage ONCE per resolution, then stream via texSubImage2D (no per-frame mipmap churn!)
-      const realloc = (bw !== this._texW || bh !== this._texH);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.texRgb);
-      if (realloc) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmRgb);
-      else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bmRgb);
-      gl.uniform1i(this.uRgb, 0);
-
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this.texAlpha);
-      if (realloc) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmA);
-      else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bmA);
-      gl.uniform1i(this.uAlpha, 1);
-      if (realloc) { this._texW = bw; this._texH = bh; }
-
-      const cw = this.canvas.width, ch = this.canvas.height;
-      const winAspect = cw / ch;
-      const sc = Number(stageCfg.avatarScale ?? 1.0);
-      const sy = sc;
-      const sx = (sy * this._aspect) / winAspect;
-      const ox = (Number(stageCfg.avatarX ?? 0.5) * 2 - 1) - px * 0.012;
-      // Anchor bottom of avatar quad FLUSH to bottom of viewport (-1.0) so skirt/body NEVER floats cut-off in mid-air!
-      const userShiftY = Number(stageCfg.avatarY ?? 0.0);
-      const oy = -1.0 + sy + userShiftY * 2.0 + Math.min(0.0, py * 0.008);
-      gl.uniform2f(this.uScale, sx, sy);
-      gl.uniform2f(this.uOffset, ox, oy);
-
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      [bmRgb, bmA] = await this._decodePair(rgbBytes, aBytes, aType);
+      if (!bmRgb || !bmA) {
+        this.stats.failed++;                     // corrupt/partial frame
+      } else if (gen !== this._decodeGen || this._lost || this._paused || document.hidden) {
+        // Dropped while it was decoding (context lost and restored, tab hidden and shown again, puppet switched):
+        // checking the current state alone would let this stale pair through once the state was back to normal.
+        this.stats.superseded++;
+      } else {
+        this._setReady({ bmRgb, bmA, stageCfg: job.stageCfg, px: job.px, py: job.py });
+        bmRgb = bmA = null;                      // ownership moved to the ready queue
+      }
+    } catch {
+      this.stats.failed++;                       // malformed packet header
     } finally {
       if (bmRgb) bmRgb.close();
       if (bmA) bmA.close();
-      this._busy = false;
+      this._decoding = false;
+      if (this._queued) this._decodeNext();      // the newest packet that arrived meanwhile starts right now
     }
+  }
+
+  _closePair(pair) {
+    pair.bmRgb.close();
+    pair.bmA.close();
+  }
+
+  _setReady(pair) {
+    // Keep at most 2 decoded pairs so two arrivals in one VSync don't clobber each other before rAF.
+    while (this._readyQueue.length >= 2) {
+      this._closePair(this._readyQueue.shift());
+      this.stats.superseded++;
+    }
+    this._readyQueue.push(pair);
+    if (this._rafId) return;
+    this._schedulePresent();
+  }
+
+  _schedulePresent() {
+    this._rafId = requestAnimationFrame(() => this._present());
+    // rAF can stall while the page still counts as visible (occluded window, throttled embed): never sit on
+    // a decoded frame for long.
+    this._rafFallback = setTimeout(() => this._present(true), 100);
+  }
+
+  _cancelPresent() {
+    if (this._rafId) cancelAnimationFrame(this._rafId);
+    if (this._rafFallback) clearTimeout(this._rafFallback);
+    this._rafId = 0;
+    this._rafFallback = 0;
+  }
+
+  _present(fromFallback = false) {
+    if (this._lost || this._paused || document.hidden) {
+      this._dropPending();
+      return;
+    }
+    this._cancelPresent();
+    if (fromFallback) {
+      while (this._readyQueue.length > 1) {
+        this._closePair(this._readyQueue.shift());
+        this.stats.superseded++;
+      }
+    }
+    const pair = this._readyQueue.shift();
+    if (!pair) return;
+    try {
+      this._drawPair(pair);
+      this.stats.drawn++;
+      const t = this._drawTimes;
+      t.push(performance.now());
+      if (t.length > 240) t.splice(0, t.length - 120);
+    } finally {
+      this._closePair(pair);
+      if (this._readyQueue.length) this._schedulePresent();
+    }
+  }
+
+  /** A new puppet is on stage: frames of the previous one that are queued or still decoding are never drawn. */
+  dropPending() {
+    this._dropPending();
+  }
+
+  /** Context lost / tab hidden: release everything not yet drawn (queued packet + decoded bitmaps), and
+   *  invalidate the decode that is in flight (its pair is discarded when it resolves). */
+  _dropPending() {
+    this._decodeGen++;
+    this._cancelPresent();
+    if (this._queued) {
+      this._queued = null;
+      this.stats.superseded++;
+    }
+    while (this._readyQueue.length) {
+      this._closePair(this._readyQueue.shift());
+      this.stats.superseded++;
+    }
+  }
+
+  /** Local avatar draw rate over the last second + P95 draw interval (ms), with the lifetime counters. */
+  frameStats() {
+    const now = performance.now();
+    const t = this._drawTimes;
+    while (t.length && now - t[0] > 1000) t.shift();
+    const gaps = [];
+    for (let i = 1; i < t.length; i++) gaps.push(t[i] - t[i - 1]);
+    gaps.sort((a, b) => a - b);
+    const p95 = gaps.length ? gaps[Math.min(gaps.length - 1, Math.floor(gaps.length * 0.95))] : 0;
+    return { fps: t.length, p95, ...this.stats };
+  }
+
+  _drawPair({ bmRgb, bmA, stageCfg, px, py }) {
+    const bw = bmRgb.displayWidth || bmRgb.codedWidth || bmRgb.width;
+    const bh = bmRgb.displayHeight || bmRgb.codedHeight || bmRgb.height;
+    this._aspect = bw / bh;
+
+    const gl = this.gl;
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(this.prog);
+
+    // Allocate GPU VRAM storage ONCE per resolution, then stream via texSubImage2D (no per-frame mipmap churn!)
+    const realloc = (bw !== this._texW || bh !== this._texH);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texRgb);
+    if (realloc) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmRgb);
+    else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bmRgb);
+    gl.uniform1i(this.uRgb, 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.texAlpha);
+    if (realloc) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmA);
+    else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bmA);
+    gl.uniform1i(this.uAlpha, 1);
+    if (realloc) { this._texW = bw; this._texH = bh; }
+
+    const cw = this.canvas.width, ch = this.canvas.height;
+    const winAspect = cw / ch;
+    const sc = Number(stageCfg.avatarScale ?? 1.0);
+    const sy = sc;
+    const sx = (sy * this._aspect) / winAspect;
+    const ox = (Number(stageCfg.avatarX ?? 0.5) * 2 - 1) - px * 0.012;
+    // Anchor bottom of avatar quad FLUSH to bottom of viewport (-1.0) so skirt/body NEVER floats cut-off in mid-air!
+    const userShiftY = Number(stageCfg.avatarY ?? 0.0);
+    const oy = -1.0 + sy + userShiftY * 2.0 + Math.min(0.0, py * 0.008);
+    gl.uniform2f(this.uScale, sx, sy);
+    gl.uniform2f(this.uOffset, ox, oy);
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 }
 
@@ -181,6 +367,7 @@ export class ProceduralRoomRenderer {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.customImg = customImg;
+    this._paused = false;
     this.particles = Array.from({ length: 68 }, () => ({
       x: Math.random(), y: Math.random(),
       s: 0.4 + Math.random() * 1.4,
@@ -190,11 +377,30 @@ export class ProceduralRoomRenderer {
     }));
     this.resize();
     window.addEventListener('resize', () => this.resize());
+    this._lastFilter = '';
   }
 
   resize() {
-    this.canvas.width = window.innerWidth;
-    this.canvas.height = window.innerHeight;
+    this.canvas.width = this._paused ? 1 : window.innerWidth;
+    this.canvas.height = this._paused ? 1 : window.innerHeight;
+    this._lastRoom = null;
+  }
+
+  setPaused(paused) {
+    if (this._paused === paused) return;
+    this._paused = paused;
+    if (paused) {
+      this.setFilter('none');
+      this.customImg.hidden = true;
+      this.customImg.removeAttribute('src');
+    }
+    this.resize();
+  }
+
+  setFilter(filter) {
+    if (filter === this._lastFilter) return;
+    this._lastFilter = filter;
+    this.canvas.style.filter = filter;
   }
 
   render(t, stageCfg, px, py) {
@@ -207,6 +413,7 @@ export class ProceduralRoomRenderer {
 
     // Handle custom uploaded background image
     if (room === 'custom' && stageCfg.customRoomUrl) {
+      this.setFilter('none');
       if (this.customImg.getAttribute('src') !== stageCfg.customRoomUrl) {
         this.customImg.src = stageCfg.customRoomUrl;
       }
@@ -221,18 +428,23 @@ export class ProceduralRoomRenderer {
     this.customImg.hidden = true;
 
     if (room === 'transparent') {
+      this.setFilter('none');
       if (this._lastRoom !== 'transparent') {
         ctx.clearRect(0, 0, W, H);
         this._lastRoom = 'transparent';
       }
       return;
     }
-    this._lastRoom = room;
     if (room === 'chroma_green') {
-      ctx.fillStyle = '#00b140';
-      ctx.fillRect(0, 0, W, H);
+      this.setFilter('none');
+      if (this._lastRoom !== room) {
+        ctx.fillStyle = '#00b140';
+        ctx.fillRect(0, 0, W, H);
+        this._lastRoom = room;
+      }
       return;
     }
+    this._lastRoom = room;
 
     ctx.save();
     if (room === 'twilight_atelier') this._drawTwilightAtelier(ctx, W, H, t, ox, oy);
@@ -252,7 +464,8 @@ export class ProceduralRoomRenderer {
       : stageCfg.particles;
     this._drawParticles(ctx, W, H, t, pMode);
     ctx.restore();
-    this.canvas.style.filter = Number(stageCfg.roomBlur || 0) > 0.1 ? `blur(${Number(stageCfg.roomBlur)}px)` : 'none';
+    const blur = Number(stageCfg.roomBlur || 0);
+    this.setFilter(blur > 0.1 ? `blur(${blur}px)` : 'none');
   }
 
   _drawTwilightAtelier(ctx, W, H, t, ox, oy) {
