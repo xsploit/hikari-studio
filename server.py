@@ -76,6 +76,7 @@ from modules.screen_vision import (
 from modules import fish_voices
 from modules.etlegacy_game import obs_game_screenshot
 from modules.twitch_chat import TwitchChat, TwitchClearEvent, TwitchMessage, normalize_channel
+from modules.operator_commands import OperatorCommand, OperatorSession, operator_role, parse_command, sanitize_operator_cfg
 from modules.twitch_replies import (
     MAX_TWITCH_REVIEW_CHARS, TWITCH_CONTEXT_SYSTEM_INSTRUCTION, TwitchContextBuffer, TwitchReplies,
     approve_twitch_reply, screen_twitch_context, select_twitch_message, select_twitch_message_with_status,
@@ -2542,9 +2543,11 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             "replied": 0, "confirmedInjection": 0, "borderline": 0,
             "reviewUnavailable": 0, "outboundBlocked": 0,
             "retried": 0, "expired": 0, "queueOverflow": 0, "droppedRetryLimit": 0, "moderatorCleared": 0,
+            "operatorApplied": 0, "operatorIgnored": 0,
         }
 
     twitch_stats: dict[str, int] = _new_twitch_stats()
+    operator_session = OperatorSession()          # per-session switches from opt-in broadcaster chat commands
     twitch_inflight_msgs: list[TwitchMessage] = []
     twitch_inflight_purged_ids: set[int] = set()
     twitch_worker: asyncio.Task | None = None
@@ -3191,9 +3194,74 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 if runtime._chat_turn is owner:
                     runtime._chat_turn = None
 
+    def _operator_plugin():
+        plug = _et_plugin()
+        return plug if plug is not None and callable(getattr(plug, "set_operator_narrator", None)) else None
+
+    def operator_status() -> dict[str, Any]:
+        ocfg, cfg_error = sanitize_operator_cfg(runtime.config.data.get("ai"))
+        plug = _operator_plugin()
+        return {"enabled": ocfg["twitchOperatorCommands"], "aliases": ocfg["twitchOperatorAliases"],
+                "operatorUsers": len(ocfg["twitchOperatorUsers"]),
+                "broadcasterPinned": bool(ocfg["twitchOperatorBroadcasterId"]),
+                "configError": cfg_error, **operator_session.status(),
+                "narrator": plug.narrator_status() if plug is not None else None}
+
+    def _apply_operator_command(command: OperatorCommand) -> str:
+        """Apply one parsed command. Only parser enum values reach here; the result string is built from enum values
+        and internal gate reasons, never from chat text."""
+        if command.feature == "invalid":
+            operator_session.rejected_invalid += 1
+            return "invalid"
+        if command.feature == "replies":
+            if command.action in ("on", "off"):
+                operator_session.replies_enabled = command.action == "on"
+                if not operator_session.replies_enabled:
+                    twitch_replies.pending.clear()          # nothing already queued is spoken after "off"
+                operator_session.applied += 1
+            return f"replies={'on' if operator_session.replies_enabled else 'off'}"
+        if command.feature == "narrator":
+            plug = _operator_plugin()
+            if plug is None:
+                return "narrator=unavailable"
+            if command.action in ("on", "off", "auto"):
+                st = plug.set_operator_narrator(command.action)
+                operator_session.applied += 1
+            else:
+                st = plug.narrator_status()
+            return f"narrator={st['override']} gate={st['reason']}"
+        st = operator_status()
+        nar = st["narrator"]
+        nar_text = f"narrator={nar['override']} gate={nar['reason']}" if nar else "narrator=unavailable"
+        return f"status {nar_text} replies={'on' if st['repliesEnabled'] else 'off'}"
+
+    def _handle_operator_command(message: TwitchMessage) -> bool:
+        """True when the message was an authorized operator command and has been consumed. Everyone else's message,
+        command-shaped or not, goes on through the normal chat path unchanged."""
+        ocfg, _cfg_error = sanitize_operator_cfg(runtime.config.data.get("ai"))
+        if ocfg["twitchOperatorCommands"] is not True:
+            return False
+        command = parse_command(message.text, aliases=ocfg["twitchOperatorAliases"])
+        if command is None:
+            return False
+        role = operator_role(message, twitch_channel, ocfg)
+        if role is None:
+            twitch_stats["operatorIgnored"] += 1
+            return False
+        result = _apply_operator_command(command)
+        twitch_stats["operatorApplied"] += 1
+        operator_session.note(role, command, result)
+        # Local feedback only: nothing is sent to Twitch chat.
+        print(f"[Hikari Studio] Twitch operator {role}: {command.feature} {command.action} -> {result}", flush=True)
+        return True
+
     async def on_twitch_message(message: TwitchMessage) -> None:
         nonlocal twitch_worker
         if message.channel != twitch_channel or _closing() is not None:
+            return
+        # Operator commands are consumed before viewer votes/help, the context window, the Decider hint hook and the
+        # reply queue.
+        if _handle_operator_command(message):
             return
         game = _et_plugin()
         handle_suggestion = getattr(game, "on_twitch_suggestion", None)
@@ -3223,6 +3291,9 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         twitch_stats["contextReceived"] += 1
         if not twitch_context.record(message):
             twitch_stats["confirmedInjection"] += 1
+            return
+        if not operator_session.replies_enabled:        # `!hikari replies off`: context only, no spoken reply
+            twitch_stats["contextOnly"] += 1
             return
         queued = twitch_replies.add(
             message, cfg.get("twitchPickQuestions") is True, cfg.get("twitchViewerCutoff", 10),
@@ -3310,6 +3381,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 if callable(purge_votes):
                     purge_votes(full_clear=True)
                 twitch_channel = channel
+                operator_session.reset()
                 twitch_command_help = ViewerCommandHelp()
                 twitch_replies.pending.clear()
                 twitch_context.clear(channel)
@@ -3427,6 +3499,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             runtime.lipsync.update_visemes(vals)
         elif sec == "ai":
             runtime.apply_ai_config(vals)
+            if "twitchChatEnabled" in vals or "twitchPickQuestions" in vals:
+                operator_session.replies_enabled = True     # dashboard reply controls override `!hikari replies off`
             if "twitchChatEnabled" in vals or "twitchChannel" in vals:
                 await sync_twitch()
         elif sec == "memory":
@@ -3493,6 +3567,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         return web.json_response({
             **twitch.status(),
             "replyReady": bool(gateway and gateway.configured),
+            "operator": operator_status(),
             "stats": {
                 **twitch_stats,
                 "contextWindowSize": len(twitch_context),
@@ -3500,6 +3575,32 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 "pendingMentions": twitch_replies.pending_mentions(),
             },
         })
+
+    async def api_twitch_operator(req):
+        """Local recovery for the chat operator switches: {"reset": true} | {"narrator": "auto|on|off"} |
+        {"replies": true|false}. Loopback dashboard only; per-session, nothing persisted."""
+        bad = _origin_guard(req)
+        if bad is not None:
+            return bad
+        body = await _json_body(req)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected a JSON object"}, status=400)
+        narrator = "auto" if body.get("reset") is True else body.get("narrator")
+        replies = True if body.get("reset") is True else body.get("replies")
+        if narrator is not None and narrator not in ("auto", "on", "off"):
+            return web.json_response({"ok": False, "error": "narrator must be auto, on or off"}, status=400)
+        if replies is not None and not isinstance(replies, bool):
+            return web.json_response({"ok": False, "error": "replies must be true or false"}, status=400)
+        if narrator is not None:
+            plug = _operator_plugin()
+            if plug is None:
+                return web.json_response({"ok": False, "error": "ET: Legacy game plugin unavailable"}, status=404)
+            plug.set_operator_narrator(narrator)
+        if replies is not None:
+            operator_session.replies_enabled = replies
+            if not replies:
+                twitch_replies.pending.clear()
+        return web.json_response({"ok": True, "operator": operator_status()})
 
     async def api_emotes(_req):
         return web.json_response({
@@ -5396,6 +5497,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     app.router.add_get("/ws/asr", ws_asr)
     app.router.add_get("/api/state", api_state)
     app.router.add_get("/api/twitch/status", api_twitch_status)
+    app.router.add_post("/api/twitch/operator", api_twitch_operator)
     app.router.add_post("/api/fish/session", api_fish_session_start)
     app.router.add_post("/api/fish/session/end", api_fish_session_end)
     app.router.add_post("/api/fish/end", api_fish_session_end)

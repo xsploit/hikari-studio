@@ -68,9 +68,25 @@ def sanitize_ai_brain_patch(values: dict[str, Any]) -> dict[str, Any]:
         out["fishAsrMode"] = a if a in ASR_MODES else "realtime"
     if "twitchChannel" in out:
         out["twitchChannel"] = normalize_channel(out["twitchChannel"])
-    for k in ("voiceInterruptions", "twitchChatEnabled", "twitchPickQuestions"):
+    for k in ("voiceInterruptions", "twitchChatEnabled", "twitchPickQuestions",
+              "twitchOperatorCommands", "twitchOperatorAliases"):
         if k in out and not isinstance(out[k], bool):
             out.pop(k)
+    if "twitchOperatorBroadcasterId" in out:          # optional numeric Twitch user id pin; anything else is dropped
+        pin = out["twitchOperatorBroadcasterId"]
+        if pin is None or (isinstance(pin, str) and not pin.strip()):
+            out["twitchOperatorBroadcasterId"] = ""
+        elif isinstance(pin, str) and pin.strip().isascii() and pin.strip().isdigit() and len(pin.strip()) <= 20:
+            out["twitchOperatorBroadcasterId"] = pin.strip()
+        else:
+            out.pop("twitchOperatorBroadcasterId")
+    if "twitchOperatorUsers" in out:                  # explicit operator logins; a malformed list is dropped whole
+        users = out["twitchOperatorUsers"]
+        names = [normalize_channel(u) for u in users] if isinstance(users, list) else []
+        if isinstance(users, list) and len(names) <= 20 and all(names):
+            out["twitchOperatorUsers"] = sorted(set(names))
+        else:
+            out.pop("twitchOperatorUsers")
     for k, lo, hi in (
         ("twitchViewerCutoff", 0, 200),
         ("twitchReplyIntervalSec", 0, 120),

@@ -39,6 +39,10 @@ class TwitchMessage:
     channel: str
     mention: bool
     viewer_count: int | None
+    # Twitch-set IRC tags, used only for operator authority (modules/operator_commands.py).
+    user_id: str = ""
+    room_id: str = ""
+    source_room_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +82,11 @@ def parse_chat_message(line: str, channel: str, viewer_count: int | None = None)
     if not text:
         return None
     mention = bool(re.search(rf"(?<![\w@])@(?:hikari(?:[-_]?chan)?|{re.escape(channel)})(?![\w-])", text, re.IGNORECASE))
-    return TwitchMessage(tags.get("id", "")[:80], login, text, channel, mention, viewer_count)
+    return TwitchMessage(
+        tags.get("id", "")[:80], login, text, channel, mention, viewer_count,
+        user_id=tags.get("user-id", "")[:20], room_id=tags.get("room-id", "")[:20],
+        source_room_id=tags.get("source-room-id", "")[:20],
+    )
 
 
 def parse_clear_event(line: str, channel: str) -> TwitchClearEvent | None:

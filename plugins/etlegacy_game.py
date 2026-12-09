@@ -238,6 +238,7 @@ class EtLegacyGamePlugin(StudioPlugin):
     name = "ET: Legacy Game"
     description = "Adds live ET: Legacy and broadcast context and lets Hikari choose a legal Omni-Bot objective."
     default_enabled = False
+    _operator_narrator = "auto"   # class default; register() sets the per-session value
     default_settings = {
         "controller": "observe",
         "gameModel": "",
@@ -291,6 +292,9 @@ class EtLegacyGamePlugin(StudioPlugin):
         self._viewer_votes = ViewerVotes()
         self._test_override_until: float | None = None
         self._test_override_seeded = False
+        # Per-session narrator switch from the broadcaster's `!hikari narrator on|off|auto` (never persisted).
+        # "auto" = the saved Entertain settings and viewer threshold decide, exactly as before.
+        self._operator_narrator = "auto"
         if self.settings.get("entertainAudienceMode") == "test_override" and self._test_override_minutes() > 0:
             self.settings["entertainAudienceMode"] = "auto"
         log = os.getenv("HIKARI_GAME_LOG")
@@ -349,6 +353,10 @@ class EtLegacyGamePlugin(StudioPlugin):
                 except (TypeError, ValueError, OverflowError):
                     pass
         self.settings.update(clean)
+        if self._operator_narrator != "auto" and any(
+                k in clean for k in ("entertainEnabled", "entertainAudienceMode", "entertainMinViewers")):
+            self._operator_narrator = "auto"
+            print("[Hikari Studio] Twitch operator narrator override cleared by dashboard settings change", flush=True)
         new_mode = str(self.settings.get("entertainAudienceMode") or "auto")
         new_entertain = bool(self.settings.get("entertainEnabled", False))
         if new_mode != "test_override":
@@ -359,7 +367,7 @@ class EtLegacyGamePlugin(StudioPlugin):
             self._test_override_seeded = False
         elif "entertainTestOverrideMinutes" in clean:
             self._arm_test_override_window()
-        if clean.get("entertainEnabled") is False or not self.audience_allowed():
+        if not self._narrator_enabled() or not self.audience_allowed():
             clear_fn = getattr(self.studio, "clear_commentary", None)
             if callable(clear_fn):
                 clear_fn()
@@ -407,6 +415,7 @@ class EtLegacyGamePlugin(StudioPlugin):
             self.match = {}
             self._viewer_votes.clear()
             self._test_override_seeded = False
+            self._operator_narrator = "auto"
             self._reset_tactical_state()
 
     def _reset_tactical_state(self) -> None:
@@ -464,7 +473,7 @@ class EtLegacyGamePlugin(StudioPlugin):
                 record(result.sentence())
             except Exception:
                 pass
-        if not self.enabled or not self.settings.get("entertainEnabled", False):
+        if not self._narrator_enabled():
             return False
         if not self.audience_allowed():
             return False
@@ -611,7 +620,7 @@ class EtLegacyGamePlugin(StudioPlugin):
 
     def _seed_current_match_if_needed(self) -> bool:
         """Seed one current_match cue from an actual fresh snapshot while manual test_override is active."""
-        if self._test_override_seeded or not self.enabled or not self.settings.get("entertainEnabled", False):
+        if self._test_override_seeded or not self._narrator_enabled():
             return False
         if self.settings.get("entertainAudienceMode") != "test_override":
             return False
@@ -632,10 +641,43 @@ class EtLegacyGamePlugin(StudioPlugin):
                                    detail=detail, goal_id=self.match.get("current_goal"))
         return True
 
+    def _narrator_enabled(self) -> bool:
+        if not self.enabled or self._operator_narrator == "off":
+            return False
+        return self._operator_narrator == "on" or bool(self.settings.get("entertainEnabled", False))
+
+    def set_operator_narrator(self, mode: str) -> dict:
+        """Apply `!hikari narrator on|off|auto` for this session only. `mode` must already be an enum value."""
+        if mode not in ("auto", "on", "off"):
+            raise ValueError("narrator mode must be auto, on or off")
+        self._operator_narrator = mode
+        if not self._narrator_enabled() or not self.audience_allowed():
+            clear_fn = getattr(self.studio, "clear_commentary", None)
+            if callable(clear_fn):
+                clear_fn()
+        return self.narrator_status()
+
+    def narrator_status(self) -> dict:
+        allowed, reason = self.audience_gate()
+        try:
+            min_viewers = max(1, min(10000, int(self.settings.get("entertainMinViewers", 4))))
+        except (TypeError, ValueError):
+            min_viewers = 4
+        return {"override": self._operator_narrator, "pluginEnabled": bool(self.enabled),
+                "savedEntertainEnabled": bool(self.settings.get("entertainEnabled", False)),
+                "audienceMode": str(self.settings.get("entertainAudienceMode") or "auto"),
+                "minViewers": min_viewers, "allowed": allowed, "reason": reason}
+
     def audience_gate(self) -> tuple[bool, str]:
         self._expire_test_override_if_needed()
-        if not self.enabled or not self.settings.get("entertainEnabled", False):
+        if self.enabled and self._operator_narrator == "off":
+            return False, "operator_off"
+        if not self._narrator_enabled():
             return False, "entertain_disabled"
+        if self._operator_narrator == "on":
+            # Broadcaster forced narration on: skip the viewer threshold, never the OBS-live requirement.
+            allowed, reason = evaluate_entertain_audience(self.live, None, mode="test_override")
+            return allowed, ("operator_on_live" if allowed else reason)
         status_fn = getattr(self.studio, "twitch_status", None)
         tw_status = status_fn() if callable(status_fn) else None
         mode = str(self.settings.get("entertainAudienceMode") or "auto")
@@ -652,7 +694,7 @@ class EtLegacyGamePlugin(StudioPlugin):
     def _emit_entertain_event(self, kind: str, status: str, match: dict, *,
                               detail: dict | None = None, ambiguous: bool = False,
                               goal_id: str | None = None) -> None:
-        if not self.enabled or not self.settings.get("entertainEnabled", False):
+        if not self._narrator_enabled():
             return
         if match.get("game_state") not in (None, "Playing"):
             return
