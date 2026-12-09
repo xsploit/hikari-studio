@@ -244,12 +244,31 @@ class ScheduleTests(unittest.TestCase):
         self.assertNotIn("StartStream", self.obs.calls)
 
     def test_avatar_url_must_be_loopback_obs_page_on_any_port(self):
-        for url in ("http://127.0.0.1:8800/obs", "http://localhost:9900/obs"):
+        for url in ("http://127.0.0.1:8800/obs", "http://localhost:9900/obs?voice=1"):
             validate({**self.config, "avatar_url": url}, timed=False)
         for url in ("http://192.168.1.5:8800/obs", "http://127.0.0.1/obs", "https://127.0.0.1:8800/obs",
-                    "http://127.0.0.1:8800/", "http://127.0.0.1:8800/obs?x=1"):
+                    "http://127.0.0.1:8800/", "http://127.0.0.1:8800/obs?x=1",
+                    "http://fixture@127.0.0.1:8800/obs?voice=1"):
             with self.assertRaises(SchedulerError, msg=url):
                 validate({**self.config, "avatar_url": url}, timed=False)
+
+    def test_managed_studio_gets_avatar_port_and_watchdog_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            studio = stream_scheduler.Studio({
+                **self.config, "studio_directory": "{repo}", "watchdog": ["fixture"],
+                "avatar_url": "http://localhost:9900/obs?voice=1", "game_port": 27970,
+            }, root)
+            with (
+                patch.object(stream_scheduler.socket, "create_connection", side_effect=OSError) as connect,
+                patch.object(stream_scheduler.subprocess, "Popen") as spawn,
+            ):
+                studio.start_if_needed()
+            connect.assert_called_once_with(("127.0.0.1", 9900), timeout=1)
+            env = spawn.call_args.kwargs["env"]
+            self.assertEqual(env["HIKARI_PORT"], "9900")
+            self.assertEqual(env["HIKARI_GAME_PORT"], "27970")
+            self.assertEqual(Path(env["HIKARI_GAME_LOG"]), root.resolve() / "match-server" / "legacy" / "etconsole.log")
 
     def test_placeholders_expand_to_this_checkout(self):
         argv = expand(["{python}", "{scripts}/game_watchdog.py", "--port", 1])

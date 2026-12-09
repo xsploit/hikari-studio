@@ -37,7 +37,9 @@ Install these yourself. Nothing from the vendors is included here.
    Server Settings → Enable, with authentication). Create a profile, a scene collection, a live scene, an
    optional fallback scene, and the sources named in your config. For example, a Window Capture of the
    `HikariObserver` ET client named `ET Legacy - Game`, and a Browser Source named `Hikari - Avatar` that points
-   at `http://127.0.0.1:8800/obs`.
+   at `http://127.0.0.1:8800/obs?voice=1`. Enable **Control audio via OBS** for that source and include it
+   in the output mix for Hikari’s Twitch replies and commentary. Capture the game’s audio separately if
+   you want private desktop audio outside that mix.
 4. **ET: Legacy 2.83.x** (tested on 2.83.1), installed with the stock `etmain` paks. The default folder is
    `%ProgramFiles%\ETLegacy`. You can override it with `--et-install` or `ETLEGACY_PATH`. The rotation
    `goldrush → oasis → battery → radar → fueldump → railgun` only plays maps whose BSP is installed and whose
@@ -72,15 +74,20 @@ are all written next to the config, so keep it out of the repo.
 | `required_sources` | Sources that must be enabled in the live scene (required) |
 | `ready_file` | Heartbeat file name. The watchdog writes `game-ready.json` in its working folder (required) |
 | `fallback_scene` | Optional scene shown while the game or avatar has been down for `fallback_grace_seconds` (default 4) |
-| `avatar_source`, `avatar_url` | Optional Browser Source and its loopback `http://127.0.0.1:<port>/obs` URL |
+| `avatar_source`, `avatar_url` | Optional Browser Source and its loopback `http://127.0.0.1:<port>/obs?voice=1` URL |
 | `studio_directory` | Optional. Start Hikari Studio (`server.py`) from here if its port is free. `{repo}` = this checkout |
 | `watchdog` | Optional argv for the game watchdog. `{python}`, `{scripts}` and `{repo}` are expanded |
+| `game_port`, `game_log` | Optional game port (default 27968) and telemetry log path. The built-in watchdog writes `match-server/legacy/etconsole.log` next to the config |
 | `start` | ISO-8601 start time with an explicit offset, e.g. `2027-01-09T18:00:00-07:00` |
 | `duration_seconds`, `prepare_seconds`, `startup_grace_seconds`, `ready_max_seconds` | Timing (defaults 21600 / 120 / 120 / 15) |
 | `expected_service`, `expected_twitch_broadcaster_id` | Required for `--live` (see Safety model) |
 | `obs_exe`, `obs_config`, `launch_obs`, `task_name` | Optional overrides (OBS path, WebSocket config file, auto-launch OBS, task name prefix) |
 
 Set the Omni-Bot folder in the `watchdog` argv, or set `HIKARI_OMNIBOT_PATH` and leave out `--omnibot-path`.
+In Studio, enable **ET: Legacy Game** under **Settings → Advanced** and configure Twitch in **Settings → Voice**.
+Choose **Spoken reply model → Local** there if you run a Basalt server. Gameplay can use Perplexity Decider
+independently. The scheduler passes the game log and port to any Studio it starts. To reuse an already-running
+Studio, start it with `HIKARI_GAME_LOG` and, when using a custom game port, `HIKARI_GAME_PORT` set.
 
 ## Run
 

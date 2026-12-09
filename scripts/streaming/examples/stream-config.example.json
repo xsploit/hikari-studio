@@ -5,7 +5,7 @@
   "fallback_scene": "Hikari Reconnecting",
   "required_sources": ["ET Legacy - Game", "Hikari - Avatar"],
   "avatar_source": "Hikari - Avatar",
-  "avatar_url": "http://127.0.0.1:8800/obs",
+  "avatar_url": "http://127.0.0.1:8800/obs?voice=1",
   "studio_directory": "{repo}",
   "watchdog": ["{python}", "{scripts}/game_watchdog.py", "--omnibot-path", "C:/Games/omni-bot"],
   "ready_file": "game-ready.json",

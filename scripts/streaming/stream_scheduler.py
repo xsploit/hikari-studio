@@ -405,6 +405,7 @@ class Watchdog:
         self.stop_file.unlink(missing_ok=True)
         env = {
             **os.environ,
+            "HIKARI_GAME_PORT": str(self.config.get("game_port", 27968)),
             "HIKARI_WATCHDOG_PARENT_PID": str(os.getpid()),
             "HIKARI_WATCHDOG_STOP_FILE": str(self.stop_file),
         }
@@ -429,8 +430,15 @@ class Watchdog:
 class Studio:
     def __init__(self, config, root):
         directory = expand(config.get("studio_directory"))
+        self.root = root
         self.directory = (root / directory).resolve() if directory else None
         self.endpoint = urlsplit(config.get("avatar_url", ""))
+        self.port = self.endpoint.port
+        self.game_port = config.get("game_port", 27968)
+        game_log = config.get("game_log")
+        if not game_log and config.get("watchdog"):
+            game_log = "match-server/legacy/etconsole.log"
+        self.game_log = (root / expand(game_log)).resolve() if game_log else None
         self.process = None
         self.next_start = 0.0
 
@@ -441,14 +449,18 @@ class Studio:
             return
         self.next_start = time.monotonic() + 10
         try:
-            with socket.create_connection((self.endpoint.hostname, self.endpoint.port), timeout=1):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=1):
                 return
         except OSError:
             pass
-        self.process = subprocess.Popen(
-            [sys.executable, "-u", "server.py"], cwd=self.directory, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        env = {**os.environ, "HIKARI_PORT": str(self.port), "HIKARI_STUDIO_DIR": str(self.directory)}
+        if self.game_log is not None:
+            env.update(HIKARI_GAME_LOG=str(self.game_log), HIKARI_GAME_PORT=str(self.game_port))
+        with (self.root / "scheduler-studio.log").open("ab") as log:
+            self.process = subprocess.Popen(
+                [sys.executable, "-u", "server.py"], cwd=self.directory, env=env, stdin=subprocess.DEVNULL,
+                stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
         LOG.info("Started Hikari Studio for the avatar source")
 
     def close(self):
@@ -457,13 +469,13 @@ class Studio:
         sockets = subprocess.check_output(
             ["netstat.exe", "-ano", "-p", "TCP"], text=True, creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        address = f"{self.endpoint.hostname}:{self.endpoint.port}"
+        address = f"127.0.0.1:{self.port}"
         listener_owned = any(
             len(row) >= 5 and row[1] == address and row[2] == "0.0.0.0:0"
             and row[-1] == str(self.process.pid) for row in map(str.split, sockets.splitlines())
         )
         if listener_owned:
-            connection = HTTPConnection(self.endpoint.hostname, self.endpoint.port, timeout=4)
+            connection = HTTPConnection("127.0.0.1", self.port, timeout=4)
             try:
                 connection.request("POST", "/api/shutdown")
                 connection.getresponse().close()
@@ -650,9 +662,15 @@ def validate(config, timed, live=False):
             port = None
         if (
             endpoint.scheme != "http" or endpoint.hostname not in LOOPBACK or not port
-            or endpoint.path != "/obs" or endpoint.query or endpoint.fragment
+            or endpoint.path != "/obs" or endpoint.query not in ("", "voice=1") or endpoint.fragment
+            or endpoint.username is not None or endpoint.password is not None
         ):
             raise SchedulerError("Use Hikari Studio's local http://127.0.0.1:<port>/obs endpoint for the avatar check")
+    game_port = config.get("game_port", 27968)
+    if type(game_port) is not int or not 1 <= game_port <= 65535:
+        raise SchedulerError("game_port must be an integer between 1 and 65535")
+    if "game_log" in config and (not isinstance(config["game_log"], str) or not config["game_log"].strip()):
+        raise SchedulerError("game_log must be a nonempty path")
     if config.get("studio_directory") and not url:
         raise SchedulerError("Managed Studio requires the local avatar URL")
     if config.get("avatar_source") and config["avatar_source"] not in sources:

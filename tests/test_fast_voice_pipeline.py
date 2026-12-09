@@ -86,6 +86,7 @@ class MockCloud:
         self.chat: list[dict[str, Any]] = []
         self.tts_mode = "pcm"                   # pcm | wav | json
         self.tts_hold: asyncio.Event | None = None
+        self.tts_phrase_holds: dict[str, asyncio.Event] = {}
         self.tts_pause = 0.15                   # gap between the first block and the rest of the body
         self.reject_reasoning = False
         self.runner: web.AppRunner | None = None
@@ -181,8 +182,9 @@ class MockCloud:
         pieces.append(payload[prev:])
         await resp.write(pieces[0])
         rec["firstSentAt"] = time.monotonic()
-        if self.tts_hold is not None:
-            await self.tts_hold.wait()
+        hold = self.tts_phrase_holds.get(body["text"][:12], self.tts_hold)
+        if hold is not None:
+            await asyncio.wait_for(hold.wait(), 3.0)
         else:
             await asyncio.sleep(self.tts_pause)
         for p in pieces[1:]:
@@ -450,6 +452,7 @@ async def test_tts_stream(cloud: MockCloud) -> None:
     cloud.tts.clear()
     order: list[tuple[int, str, int]] = []
     early: list[bool] = []
+    cloud.tts_phrase_holds = {text[:12]: asyncio.Event() for text in DELTAS[:2]}
 
     async def deltas():
         for d in DELTAS:
@@ -461,11 +464,14 @@ async def test_tts_stream(cloud: MockCloud) -> None:
         n = 0
         async for c in chunks:
             if n == 0:
-                fin = [r["finishedAt"] for r in cloud.tts if r["body"]["text"].startswith(text[:12])]
+                prefix = text[:12]
+                fin = [r["finishedAt"] for r in cloud.tts if r["body"]["text"].startswith(prefix)]
                 early.append(bool(fin) and fin[0] is None)
+                cloud.tts_phrase_holds[prefix].set()
             n += len(c)
 
     full, pcm, rate = await st.speak_stream(deltas(), on_stream=on_stream, return_pcm=False)
+    cloud.tts_phrase_holds.clear()
     check("tts. speak_stream returns the full reply text", full == "".join(DELTAS))
     check("tts. on_stream called in order per phrase with the PCM rate",
           [o[0] for o in order] == [0, 1] and all(o[2] == 24000 for o in order), str(order))

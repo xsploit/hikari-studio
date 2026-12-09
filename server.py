@@ -2112,7 +2112,7 @@ class StudioRuntime:
                 on_playback_start()
             self.spawn(asyncio.to_thread(_prune_audio_cache, 20))
         self._active_speech = {"text": clean, "start": time.monotonic(), "dur": dur, "is_chat": is_chat, "source": source}
-        if not audio_url and not self.ai.cfg.get("ttsEnabled", True) and callable(on_playback_start):
+        if not audio_url and callable(on_playback_start) and not self.ai.cfg.get("ttsEnabled", True):
             on_playback_start()
         self.rig.trigger_temp_action(act, duration=max(2.6, dur + 0.6))
         if decision is not None:

@@ -916,6 +916,7 @@ async fn spawn_backend(app: &AppHandle, bundled: Option<&Path>, python: &Path, d
         c
     };
     cmd.current_dir(dir)
+        .env_remove("HIKARI_PORT")
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())

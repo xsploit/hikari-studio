@@ -3735,7 +3735,7 @@ def test_r2_page_guards(tmp: Path) -> None:
               bad == [] and len(inline) == 1, bad)
 
     # --- app.js really uses the guards where the audit found the holes
-    start_live = js_between(js, "async function startLivePtt(superseded)", "function stopLivePtt()")
+    start_live = js_between(js, "async function startLivePtt(", "function stopLivePtt(")
     check("R2-04. page: the realtime turn is registered when its mic tracks exist - before the worklet loads",
           0 < start_live.find("live.turn = ptt.open(() => teardownLive(live));") < start_live.find("audioWorklet.addModule(")
           and "if (!ptt.live(live.turn)) return null;" in start_live)
@@ -3747,13 +3747,14 @@ def test_r2_page_guards(tmp: Path) -> None:
           js.count("await dispatchTranscript(") >= 3 and js.count("new AbortController();") >= 2
           and "live.abort?.abort();" in js and "rec.abort?.abort();" in js)
     fallback = js_between(js, "} else if (msg.type === 'fallback') {", "} else if (msg.type === 'final') {")
-    upload = js_between(js, "async function liveFallbackToBatch(live)", "async function startLivePtt")
+    upload = js_between(js, "async function transcribeCapture(live)", "async function startLivePtt")
     check("R2-05. page: the server's `fallback` ack disarms the blind retry timer and marks the turn server-owned",
           0 <= fallback.find("ptt.serverFallback(turn);") < fallback.find("clearTimeout(live.timer);")
           and "PTT_SERVER_BATCH_WAIT_MS" in fallback and "liveFallbackToBatch" not in fallback)
     check("R2-05. page: its own /api/stt upload is only reached when the server does not own the fallback",
-          0 < upload.find("if (!ptt.mayUpload(turn))") < upload.find("fetch('/api/stt'"))
-    rec = js_between(js, "function startRecorderPtt(stream)", "async function finishRecorderPtt(rec)")
+          0 < upload.find("if (!ptt.mayUpload(turn))") < upload.find("fetch(url,")
+          and "const url = live.local ? '/api/stt?mode=parakeet' : '/api/stt';" in upload)
+    rec = js_between(js, "function startRecorderPtt(", "async function finishRecorderPtt(rec)")
     check("R2-05. page: the MediaRecorder path records in slices against a 2-minute + byte budget",
           "budget: new RecorderBudget()" in rec and "rec.recorder.start(1000);" in rec
           and "if (rec.budget.add(e.data.size, performance.now())) stopRecorderPtt(rec, true);" in rec

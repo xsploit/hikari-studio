@@ -358,7 +358,7 @@ def parent_alive(pid):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--port", type=int, default=27968)
+    parser.add_argument("--port", type=int, default=os.getenv("HIKARI_GAME_PORT", "27968"))
     parser.add_argument("--start-map", choices=ROTATION, default="oasis", help="First map in a new server session")
     parser.add_argument("--seconds", type=int, default=0,
                         help="Limit runtime for a local smoke test")

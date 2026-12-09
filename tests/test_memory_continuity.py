@@ -251,7 +251,9 @@ def test_config_migration(tmp: Path) -> None:
           and "autoSleepIdleMin" not in saved["memory"])
     check("config. default memory section is exactly the new schema",
           DEFAULT_MEMORY_CFG == {"enabled": True, "persistHistory": True, "historyTurns": 24,
-                                 "embeddingProvider": "vercel", "recallTopK": 6, "autoExtract": True})
+                                 "embeddingProvider": "vercel", "recallTopK": 6, "autoExtract": True,
+                                 "onAirLedger": True, "notesEnabled": False, "notesModel": "",
+                                 "legacyPublicThroughId": 0})
     check("config. legacy brainMode in a patch is mapped", sanitize_ai_brain_patch({"brainMode": "local_4b_fish"})["brainMode"] == "vercel_fish")
     check("config. memory patch validates new keys",
           sanitize_memory_patch({"historyTurns": "9999", "persistHistory": 0, "autoSleepIdleMin": 5})

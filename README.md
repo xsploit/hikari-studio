@@ -152,6 +152,8 @@ Then launch `desktop-tauri/launch-desktop.cmd` (or `target/release/hikari-deskto
 1. Add a **Browser Source** in OBS pointing to `http://127.0.0.1:8800/obs`
 2. Set width/height (e.g. `1280×720`) — stage Framing, Camera Zoom, and Emotes sync live from the Studio UI automatically!
 
+Use `/obs?voice=1` to include Hikari’s approved Twitch replies and game commentary in the browser source audio. Configure Twitch and choose the spoken reply model in **Settings → Voice**. The optional operator tools connect the ET: Legacy plugin to a game watchdog and schedule OBS recordings or broadcasts. [Stream setup guide](scripts/streaming/README.md)
+
 ---
 
 ## Plugins & External Automation API

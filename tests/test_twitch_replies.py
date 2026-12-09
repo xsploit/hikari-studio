@@ -5,6 +5,7 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -14,6 +15,8 @@ from aiohttp.test_utils import TestClient, TestServer
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import server  # noqa: E402
+from modules.ai_companion import AICompanion  # noqa: E402
+from modules.memory_store import PromptContext  # noqa: E402
 from modules.decision_engine import Decision, DecisionModelError  # noqa: E402
 from modules.twitch_chat import TwitchMessage  # noqa: E402
 from modules.twitch_replies import TwitchReplies, reply_to_twitch  # noqa: E402
@@ -103,6 +106,40 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
         with patch("modules.twitch_replies.run_typed_decision", AsyncMock(side_effect=[{"line_0": "allow"}, error])):
             self.assertEqual(await reply_to_twitch(gateway, candidates, decisions), "")
         gateway.complete.assert_awaited_once()
+
+    async def test_public_reply_uses_chat_provider_in_fish_call_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ai = AICompanion(Path(directory))
+            ai.update_config({"brainMode": "fish_duplex", "provider": "offline"})
+            ctx = PromptContext(history_override=[{"role": "user", "content": "Hello, Hikari."}])
+            approve = AsyncMock(return_value="Hosted reply.")
+            with patch("modules.ai_companion.complete_openai_compat",
+                       AsyncMock(return_value="Hosted reply.")) as model:
+                reply = await ai.generate_reply("Hello, Hikari.", ctx, reply_guard=approve, ephemeral=True)
+            self.assertEqual(reply, "Hosted reply.")
+            model.assert_awaited_once()
+            approve.assert_awaited_once_with("Hosted reply.")
+            self.assertFalse(ai.history)
+
+    async def test_obs_voice_only_receives_public_audio(self):
+        from unittest.mock import Mock
+
+        desktop = SimpleNamespace(stage_only=False, obs_voice=False, offer_reliable=Mock())
+        overlay = SimpleNamespace(stage_only=True, obs_voice=True, offer_reliable=Mock())
+        silent = SimpleNamespace(stage_only=True, obs_voice=False, offer_reliable=Mock())
+        runtime = SimpleNamespace(_viewer_lanes=lambda _: [desktop, overlay, silent])
+
+        private = {"type": "speech", "text": "private fixture", "audioUrl": "/uploads/audio/tts_private.wav"}
+        public = {"type": "speech", "text": "on-air fixture", "source": "twitch",
+                  "audioUrl": "/uploads/audio/tts_public.wav"}
+        interrupt = {"type": "interrupt", "spoken": "private fixture"}
+        for event in (private, public, interrupt):
+            await server.StudioRuntime.broadcast_json(runtime, event)
+        self.assertEqual([json.loads(c.args[0]) for c in desktop.offer_reliable.call_args_list],
+                         [private, public, interrupt])
+        self.assertEqual([json.loads(c.args[0]) for c in overlay.offer_reliable.call_args_list],
+                         [public, {"type": "interrupt"}])
+        silent.offer_reliable.assert_not_called()
 
     async def test_app_queues_during_host_turn_and_speaks_only_approved_output(self):
         class Intake:
