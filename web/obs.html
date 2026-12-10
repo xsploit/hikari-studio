@@ -12,11 +12,73 @@
   <canvas id="avatar-canvas"></canvas>
   <script type="module">
     import { AvatarGLRenderer } from '/static/js/stage.js';
+    import { PcmClock } from '/static/js/guards.js';
     const canvas = document.getElementById('avatar-canvas');
     const glr = new AvatarGLRenderer(canvas, { preserveDrawingBuffer: true });
     const params = new URLSearchParams(location.search);
     const voice = params.get('voice') === '1' ? new Audio() : null;
     if (voice) document.body.appendChild(voice);
+
+    // Live public voice (Twitch replies / Auto Yapper): the server's SegmentPlayer streams Fish raw PCM phrases as
+    // pcm_start / pcm_chunk / pcm_end (base64 s16le mono). The server only sends them here for PUBLIC speech
+    // (`source` twitch / commentary); private voice never reaches this page. Blocks are scheduled on one WebAudio
+    // timeline with the same PcmClock rules as the Studio tab (lead, phrase gap, underrun = now), which is the
+    // timeline the server's lip-sync track runs on, so the mouth in the frames matches what is heard.
+    const pcmVoice = voice ? {
+      ctx: null, stream: '', clock: new PcmClock(), gap: 0, rate: 24000, segStarted: false, sources: new Set(),
+      context() {
+        if (!this.ctx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return null;
+          try { this.ctx = new AC({ latencyHint: 'interactive' }); } catch { return null; }
+        }
+        if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+        return this.ctx;
+      },
+      flush() {
+        for (const src of this.sources) { try { src.onended = null; src.stop(); } catch { /* ended */ } }
+        this.sources.clear();
+      },
+      stop() { this.flush(); this.stream = ''; },
+      start(msg) {
+        const ctx = this.context();
+        if (!ctx) return;
+        if (msg.stream !== this.stream) {          // a new reply replaces whatever was still queued
+          this.stop();
+          voice.pause();
+          this.stream = msg.stream;
+          this.clock.begin(ctx.currentTime, performance.now(), Number(msg.lead) || 0);
+        }
+        this.gap = Number(msg.gap) || 0;
+        this.rate = Number(msg.rate) || 24000;
+        this.segStarted = false;
+      },
+      chunk(msg) {
+        if (!this.ctx || msg.stream !== this.stream || typeof msg.data !== 'string') return;
+        const running = this.ctx.state === 'running';
+        const bin = running ? atob(msg.data) : '';
+        const n = bin.length >> 1;
+        if (running && !n) return;
+        const gap = this.segStarted ? 0 : this.gap;
+        this.segStarted = true;
+        const slot = this.clock.schedule(running, this.ctx.currentTime, performance.now(), n / this.rate, gap);
+        if (slot.drop) { if (slot.flush) this.flush(); this.context(); return; }
+        const f = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+          let v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8);
+          if (v >= 0x8000) v -= 0x10000;
+          f[i] = v / 32768;
+        }
+        const buf = this.ctx.createBuffer(1, n, this.rate);
+        buf.copyToChannel(f, 0);
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.ctx.destination);
+        src.start(slot.at);
+        this.sources.add(src);
+        src.onended = () => this.sources.delete(src);
+      },
+    } : null;
     let stageCfg = { avatarX: 0.5, avatarY: 0.0, avatarScale: 1.0, room: 'transparent' };
     let ws = null;
     let reconnectTimer = null;
@@ -74,17 +136,23 @@
           } else if (msg.type === 'model_changed') {
             glr.dropPending();                 // never draw a queued frame of the puppet that just left the stage
           } else if (voice && msg.type === 'speech' && /^\/uploads\/audio\/tts_[a-zA-Z0-9_-]+\.wav$/.test(msg.audioUrl)) {
+            pcmVoice.stop();                   // a WAV segment owns playback now
             voice.src = msg.audioUrl;
             voice.play().catch(() => {});
+          } else if (voice && msg.type === 'pcm_start' && typeof msg.stream === 'string') {
+            pcmVoice.start(msg);
+          } else if (voice && msg.type === 'pcm_chunk') {
+            pcmVoice.chunk(msg);
           } else if (voice && msg.type === 'interrupt') {
             voice.pause();
+            pcmVoice.stop();
           }
           return;
         }
         await glr.drawPacket(ev.data, stageCfg, 0, 0);
       };
       sock.onerror = () => { try { sock.close(); } catch {} };
-      sock.onclose = () => { if (ws === sock) { voice?.pause(); scheduleReconnect(); } };
+      sock.onclose = () => { if (ws === sock) { voice?.pause(); pcmVoice?.stop(); scheduleReconnect(); } };
     }
 
     document.addEventListener('visibilitychange', () => { if (!document.hidden) syncState(); });

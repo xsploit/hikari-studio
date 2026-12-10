@@ -132,6 +132,10 @@ DEFAULT_AI_CFG: dict = {
     "twitchReplyIntervalSec": 10,
     "twitchReplyQueueSize": 24,
     "twitchMentionTtlSec": 300,
+    # Model review of Hikari's own public lines before Fish speaks them (Twitch replies, Auto Yapper). Off (default,
+    # the broadcaster's choice) = only the instant deterministic prompt-override check runs; inbound chat screening
+    # is unaffected either way.
+    "twitchOutputReview": False,
     "fishVocalTags": True,          # Drama-3 inline [directions] / S2 [emotion] tags are voiced (stripped elsewhere)
     # Decision Model (modules/decision_engine.py): decisionMode, decisionModel, autonomousGestures,
     # autoWaveOnGreeting, autoIdleEmotes, cooldowns...
@@ -543,6 +547,11 @@ class AICompanion:
         return uses_gateway_format and str(self.cfg.get("ttsProvider", "fish")).lower() == "fish"
 
     @property
+    def public_voice_inline(self) -> bool:
+        """Fish is the TTS provider: public replies (always on the gateway format) can stream into it too."""
+        return str(self.cfg.get("ttsProvider", "fish")).lower() == "fish"
+
+    @property
     def vocal_cues_active(self) -> bool:
         """Fish TTS with a tag-aware model (drama-3 / s2*) and fishVocalTags on: the LLM may add [cues]."""
         return (str(self.cfg.get("ttsProvider", "fish")).lower() == "fish" and bool(self.cfg.get("fishVocalTags", True))
@@ -897,7 +906,10 @@ class AICompanion:
                                         image_data_url: str | None = None, model_override: str | None = None,
                                         provider_order_override: str | None = None,
                                         screen_observation: str | None = None,
-                                        on_stream: Any = None, turn: int | None = None) -> tuple[str, Path | None]:
+                                        on_stream: Any = None, turn: int | None = None,
+                                        ephemeral: bool = False, phrase_gate: Any = None,
+                                        messages: list[dict[str, Any]] | None = None, lane: str | None = None,
+                                        fish_model: str | None = None) -> tuple[str, Path | None]:
         """Vercel LLM streamed straight into Fish Speech TTS (sentence overlap).
         With `on_segment(pcm, rate, text, index)` each sentence is handed over IN ORDER as soon as it is
         synthesized (playback starts while later sentences are still being written); otherwise one WAV.
@@ -909,27 +921,46 @@ class AICompanion:
         `turn`: the id begin_turn() returned when the caller already opened this turn.
         If the LLM stream dies after part of the reply was already voiced, that part is what is returned and
         saved (marked CUT_OFF_MARK), with last_turn["incomplete"] = True and last_error set: the caller must not
-        report it as a finished reply."""
+        report it as a finished reply.
+        Public speech (Twitch replies, game commentary): `ephemeral` never touches self.history / SQLite;
+        `phrase_gate(phrases) -> bool` screens every phrase before Fish hears it (FishTtsStreamer.speak_stream) and
+        also any remainder that would be re-voiced classically (last_turn["unvoiced"]), so no unscreened text is
+        ever spoken - a blocked reply stops where it was blocked and is never re-voiced. `messages`: a complete
+        prompt instead of context -> _messages. `lane`: the local text route lane ("chat" by default, "twitch" for
+        an ephemeral turn). `fish_model`: one-reply Fish model override."""
         self.last_error = ""
         streamed: list[str] = []
-        if turn is None:
+        lane = lane or ("twitch" if ephemeral else "chat")
+
+        def _fail(message: str) -> str:
+            if ephemeral:
+                self.last_error = message
+                return ""
+            return self._fail(message)
+        if turn is None and not ephemeral:
             await self._begin_turn(user_message)
-        self._partial = streamed
+        if not ephemeral:
+            self._partial = streamed
         mode = self.brain_mode
         where = "Vercel AI Gateway"
         t0 = time.perf_counter()
         voiced: list[str] = []
         llm_done = [False]                    # the LLM stream reached its terminal event (not merely stopped)
         try:
-            endpoint, headers, payload = self._llm_request(context, image_data_url, model_override,
-                                                           provider_order_override, screen_observation)
+            if messages is not None:
+                endpoint, headers, payload = self.gateway.chat_request(list(messages), stream=True)
+                if self._reasoning_key(payload) in self._no_reasoning:
+                    payload = strip_reasoning(payload) or payload
+            else:
+                endpoint, headers, payload = self._llm_request(context, image_data_url, model_override,
+                                                               provider_order_override, screen_observation)
         except Exception as exc:
-            return self._fail(f"Couldn't reach {where} ({exc.__class__.__name__}). Check AI & Voice settings!"), None
+            return _fail(f"Couldn't reach {where} ({exc.__class__.__name__}). Check AI & Voice settings!"), None
 
         # Local text route (when selected): same messages. It may hand over to the hosted stream only while
         # nothing has been handed to the voice yet; a barge-in (cancel) never triggers a fallback.
         local_chat = (model_override is None and image_data_url is None
-                      and self.text_route.blocked("chat") not in ("not_selected", "lane_off"))
+                      and self.text_route.blocked(lane) not in ("not_selected", "lane_off"))
         route_used = ["hosted"]
         no_hosted = [False]                   # local failed and the hosted fallback is switched off
         first_text = [0.0]
@@ -937,7 +968,7 @@ class AICompanion:
         async def deltas():
             if local_chat:
                 try:
-                    async for d in self.text_route.stream(payload["messages"], "chat"):
+                    async for d in self.text_route.stream(payload["messages"], lane):
                         if not first_text[0]:
                             first_text[0] = time.perf_counter() - t0
                         streamed.append(d)
@@ -1005,11 +1036,14 @@ class AICompanion:
         segmented = on_segment is not None or use_stream
         gen = deltas()
         reply, wav, err = "", None, ""
-        if self.voices_inline and self.cfg.get("ttsEnabled", True) and self.fish_tts.configured:
+        blocked = False
+        if ((self.voices_inline or ephemeral) and self.public_voice_inline
+                and self.cfg.get("ttsEnabled", True) and self.fish_tts.configured):
             try:
                 reply, pcm, rate = await self.fish_tts.speak_stream(
                     gen, on_segment=seg_cb if on_segment else None, return_pcm=not segmented,
-                    on_stream=stream_cb if use_stream else None)
+                    on_stream=stream_cb if use_stream else None, phrase_gate=phrase_gate, fish_model=fish_model)
+                blocked = phrase_gate is not None and bool(self.fish_tts.last_stats.get("blocked"))
                 if not segmented:
                     wav = await self.fish_tts.save_wav(pcm, rate)
             except Exception as exc:
@@ -1028,6 +1062,24 @@ class AICompanion:
                 err = exc.__class__.__name__
             reply = "".join(streamed)
         reply = reply.strip()
+        if blocked:
+            # The outbound screen stopped this reply: what was approved (and voiced) is the whole reply. Nothing
+            # after the block is spoken, re-voiced or retried.
+            voiced_text = " ".join(voiced).strip()
+            reply = voiced_text if segmented else reply
+            self.last_turn = {"brainMode": mode, "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                              "voicedInline": bool(reply), "segmented": segmented, "streamPcm": use_stream,
+                              "segments": len(voiced), "voicedText": voiced_text, "unvoiced": "",
+                              "error": "", "llmComplete": False, "incomplete": False, "blocked": True,
+                              "route": route_used[0],
+                              "firstTextMs": round(first_text[0] * 1000.0, 1) if first_text[0] else None,
+                              "tts": dict(self.fish_tts.last_stats)}
+            if not reply:
+                self.last_error = "Public chat reply skipped."
+                return "", None
+            if not ephemeral:
+                await self._finish(reply)
+            return reply, wav
         # The LLM stream stopped without its terminal event (error event, dropped connection):
         #  - nothing heard yet: the cut-off text is dropped and the reply is asked for once more, non-streamed;
         #  - a prefix was already voiced: it cannot be unsaid. It is kept as it is, but the turn is INCOMPLETE -
@@ -1036,7 +1088,7 @@ class AICompanion:
         if not llm_done[0] and not voiced:
             reply = ""
         if not reply and no_hosted[0]:
-            return self._fail("The local text route failed and the hosted fallback is off."), None
+            return _fail("The local text route failed and the hosted fallback is off."), None
         if not reply:
             # Stream failed before any text: one non-stream attempt (without reasoning_effort, in case the model
             # rejected it), voiced later by speak_text
@@ -1047,13 +1099,12 @@ class AICompanion:
                 retry = strip_reasoning(payload) or payload
                 reply = (await complete_openai_compat(endpoint, headers, dict(retry, stream=False))).strip()
             except Exception as exc:
-                return self._fail(f"Couldn't reach {where} ({exc.__class__.__name__}). Check AI & Voice settings!"), None
+                return _fail(f"Couldn't reach {where} ({exc.__class__.__name__}). Check AI & Voice settings!"), None
             if not reply:
-                return self._fail(f"{where} returned an empty reply."), None
+                return _fail(f"{where} returned an empty reply."), None
             llm_done[0] = True                         # the non-streamed answer is a whole one
         if incomplete:
             self.last_error = f"{where} stopped before the reply was finished."
-        await self._finish(reply, cut_off=incomplete)
         voiced_text = " ".join(voiced).strip()
         unvoiced = ""
         if segmented:
@@ -1070,6 +1121,22 @@ class AICompanion:
                         break
                     end = char.end()
                 unvoiced = reply[end:].strip()
+        if phrase_gate is not None and unvoiced:
+            # The classic re-voice of the rest is public speech too: screened like every streamed phrase.
+            try:
+                ok = bool(await phrase_gate([unvoiced]))
+            except Exception:
+                ok = False
+            if not ok:
+                unvoiced = ""
+                reply = voiced_text
+                if not reply:
+                    self.last_error = "Public chat reply skipped."
+                    self.last_turn = {"brainMode": mode, "blocked": True, "unvoiced": "", "voicedText": "",
+                                      "segmented": segmented, "incomplete": False, "error": err}
+                    return "", None
+        if not ephemeral:
+            await self._finish(reply, cut_off=incomplete)
         self.last_turn = {"brainMode": mode, "ms": round((time.perf_counter() - t0) * 1000.0, 1),
                           "voicedInline": wav is not None or (bool(voiced) and not unvoiced), "segmented": segmented,
                           "streamPcm": use_stream,

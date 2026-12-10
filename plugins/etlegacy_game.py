@@ -67,6 +67,7 @@ _EVENT_PRIORITY: dict[str, int] = {
     "goal_planned": 2,
     "goal_unavailable": 2,
     "current_match": 1,
+    "quiet_beat": 0,          # dead-air filler: any real event replaces it in the single-slot queue
     "died": 2,
     "elimination": 2,
     "respawned": 1,
@@ -239,6 +240,8 @@ class EtLegacyGamePlugin(StudioPlugin):
     description = "Adds live ET: Legacy and broadcast context and lets Hikari choose a legal Omni-Bot objective."
     default_enabled = False
     _operator_narrator = "auto"   # class default; register() sets the per-session value
+    _last_entertain_emit = 0.0    # monotonic time an Auto Yapper cue (event or quiet beat) was last queued
+    _quiet_anchor = 0.0           # quiet beats count dead air from here (start / map change / any cue)
     default_settings = {
         "controller": "observe",
         "gameModel": "",
@@ -248,6 +251,7 @@ class EtLegacyGamePlugin(StudioPlugin):
         "channel": "",
         "entertainEnabled": False,
         "entertainMinIntervalSec": 38,
+        "entertainQuietBeatSec": 90,       # dead air this long (and a beat is due) -> one optional in-character riff
         "commentaryFishModel": "s3-pro-free",
         "entertainAudienceMode": "auto",
         "entertainMinViewers": 4,
@@ -381,6 +385,7 @@ class EtLegacyGamePlugin(StudioPlugin):
                 and self._test_override_minutes() > 0 and self._test_override_until is None):
             self.settings["entertainAudienceMode"] = "auto"
         if self.enabled and self.game and (self.task is None or self.task.done()):
+            self._quiet_anchor = time.monotonic()
             self.task = asyncio.create_task(self.run())
 
     async def stop(self, _ctx=None, _data=None):
@@ -713,6 +718,7 @@ class EtLegacyGamePlugin(StudioPlugin):
             **(detail or {}),
         }
         ttl_sec = 14.0 if time_sensitive else 60.0
+        self._last_entertain_emit = time.monotonic()
         enqueue({
             "kind": kind,
             "status": status,
@@ -728,6 +734,53 @@ class EtLegacyGamePlugin(StudioPlugin):
             "ambiguous": bool(ambiguous),
             "time_sensitive": time_sensitive,
         })
+
+    def _maybe_quiet_beat(self, now: float | None = None) -> bool:
+        """Dead air: no Auto Yapper cue was queued and nothing was narrated for entertainQuietBeatSec (never less
+        than the narration cooldown). Queue ONE lowest-priority quiet beat - the narrator may riff, take a tangent,
+        or stay silent - through the ordinary queue, audience gate, freshness check and cooldown. Never a snapshot
+        recap: the cue carries no state facts."""
+        try:
+            quiet = int(self.settings.get("entertainQuietBeatSec", 90))
+        except (TypeError, ValueError):
+            quiet = 90
+        if quiet <= 0 or not self._narrator_enabled():
+            return False
+        now = time.monotonic() if now is None else now
+        if not self.match or self.match.get("game_state") not in (None, "Playing") or now - self.updated > 16.0:
+            return False
+        try:
+            quiet = max(quiet, int(self.settings.get("entertainMinIntervalSec", 38)))
+        except (TypeError, ValueError):
+            pass
+        status_fn = getattr(self.studio, "commentary_status", None)
+        st = status_fn() if callable(status_fn) else {}
+        if st.get("pending") or st.get("phase") not in (None, "idle"):
+            return False
+        last_spoken = float(st.get("lastAt") or 0.0)
+        if now - max(last_spoken, self._last_entertain_emit, self._quiet_anchor) < quiet:
+            return False
+        if not self.audience_allowed():
+            return False
+        enqueue = getattr(self.studio, "enqueue_commentary", None)
+        if not callable(enqueue):
+            return False
+        self._last_entertain_emit = now
+        return bool(enqueue({
+            "kind": "quiet_beat",
+            "status": "quiet",
+            "priority": _EVENT_PRIORITY["quiet_beat"],
+            "facts": {"event": "quiet_beat"},
+            "public_context": self.context(self.studio, {}),
+            "expires_at": now + 30.0,
+            "min_interval_sec": int(self.settings.get("entertainMinIntervalSec", 38)),
+            "fish_model": str(self.settings.get("commentaryFishModel") or "").strip(),
+            "audience_check": self.audience_allowed,
+            "state_check": self._make_state_check("quiet_beat", self.match, None),
+            "vision_enabled": False,
+            "ambiguous": False,
+            "time_sensitive": False,
+        }))
 
     def _detect_match_events(self, prev: dict, curr: dict) -> None:
         if not curr or not prev:
@@ -1298,6 +1351,7 @@ class EtLegacyGamePlugin(StudioPlugin):
                 self._detect_match_events(prev, snap)
                 self._prev_match = snap
                 self._seed_current_match_if_needed()
+                self._maybe_quiet_beat()
             if self.match and self.settings["keepServerFull"]:
                 await asyncio.to_thread(self.game.fill, self.match)
 

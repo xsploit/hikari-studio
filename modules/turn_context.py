@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -126,6 +127,56 @@ async def capture_live(hooks: Any, runtime: Any, *, lane: str, query: str = "", 
                    "sha": sha12(cap.block), "hasPreviousResult": bool(obj.get("previous_map_result")),
                    "alive": obj.get("alive") if cap.status == "live" else None}
     return cap
+
+
+# ------------------------------------------------------------------ per-lane shaping of the game block
+# What a spoken public line may lean on. A snapshot repeated every turn (HP, ammo, timers, the broadcast line) was
+# being read out as if it were news: it is only kept where it answers something.
+VOLATILE_KEYS = frozenset({"health", "ammo_in_clip", "ammo_reserve", "held_item", "round_seconds_left",
+                           "broadcast", "position", "teammates_needing_help", "other_engineers", "bot_count"})
+HEALTH_KEYS = frozenset({"health", "ammo_in_clip", "ammo_reserve", "held_item"})
+BACKGROUND_KEYS = ("game", "map", "team", "class", "current_objective", "previous_map_result")
+_GAME_QUERY = re.compile(
+    r"\b(?:game|gaming|play(?:s|ing|ed)?|map|objectives?|obj|team|class|engineer|medic|soldier|field ?ops|covert"
+    r"|axis|allies|kills?|killed|died|die|dead|death|respawn|spawn|score|win(?:ning)?|los(?:e|ing)|round|match"
+    r"|enemy|enemies|guns?|weapons?|ammo|hp|health|alive|gold ?rush|wolfenstein|enemy territory|et|frag|bots?"
+    r"|dynamite|tank|flag|losing|doing (?:in|on) (?:the )?(?:game|map)|what are you doing|where are you)\b", re.I)
+_HEALTH_QUERY = re.compile(r"\b(?:hp|health|ammo|alive|dead|dying|hurt|low|bullets|weapon|gun)\b", re.I)
+
+
+def is_game_question(text: str) -> bool:
+    return bool(_GAME_QUERY.search(text or ""))
+
+
+def _reshape(block: str, keep: Any) -> str:
+    out: list[str] = []
+    for line in (block or "").split("\n"):
+        obj = parse_live_block(line)
+        if obj is None:
+            if line.strip():
+                out.append(line)
+            continue
+        kept = keep(obj)
+        if kept:
+            out.append(f"{LIVE_PREFIX} " + json.dumps(kept, ensure_ascii=False))
+    return "\n".join(out)
+
+
+def reply_game_block(block: str, query: str) -> str:
+    """The game block for a direct Twitch reply to `query`: the full current state (HP / ammo only when the
+    viewer asks about them) for a game question, otherwise just what she is playing (map, team, class, objective,
+    the last map result) as quiet background."""
+    if is_game_question(query):
+        drop = (VOLATILE_KEYS - HEALTH_KEYS - {"round_seconds_left", "teammates_needing_help", "other_engineers",
+                                                "bot_count"}) | (frozenset() if _HEALTH_QUERY.search(query or "")
+                                                                else HEALTH_KEYS)
+        return _reshape(block, lambda o: {k: v for k, v in o.items() if k not in drop})
+    return _reshape(block, lambda o: {k: o[k] for k in BACKGROUND_KEYS if k in o})
+
+
+def narration_game_block(block: str) -> str:
+    """The game block for Auto Yapper: no HP / ammo / timers / broadcast line - a standing snapshot is not news."""
+    return _reshape(block, lambda o: {k: v for k, v in o.items() if k not in VOLATILE_KEYS})
 
 
 def refresh_event_facts(facts: dict[str, Any] | None, cap: LiveCapture) -> dict[str, Any]:

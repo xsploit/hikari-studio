@@ -475,6 +475,8 @@ class FishTtsStreamer:
                            preserve_vocal_tags: bool | None = None,
                            return_pcm: bool = True,
                            on_stream: Callable[[int, str, int, AsyncIterator[bytes]], Awaitable[None]] | None = None,
+                           phrase_gate: Callable[[list[str]], Awaitable[bool]] | None = None,
+                           fish_model: str | None = None,
                            ) -> tuple[str, bytes, int]:
         """Consume LLM deltas, synthesize while streaming, return (full_text, pcm, rate).
         `on_segment(pcm, rate, text, index)` (optional) receives each phrase's audio IN ORDER as soon as it is
@@ -484,12 +486,22 @@ class FishTtsStreamer:
         sent to Fish; `on_segment` always receives the tag-free display text.
         `on_stream(index, text, rate, chunks)` (optional; HTTP transport + fishHttpStreamPcm) replaces on_segment
         with live raw PCM: it is awaited IN ORDER per phrase and iterates `chunks` (even-length s16le blocks) while
-        that phrase is still downloading; the next phrase's request runs meanwhile (lookahead)."""
+        that phrase is still downloading; the next phrase's request runs meanwhile (lookahead).
+        `phrase_gate(phrases)` (optional; public speech): no phrase is sent to Fish before the gate approved it. Calls
+        run one at a time and IN ORDER; the first phrase is asked about alone (first audio as early as possible) and
+        phrases written while a call runs are coalesced into the next call. A False (or an error) blocks that batch
+        and everything after it: nothing more is synthesized, the LLM stream is closed, already approved phrases still
+        play, and the returned text is only the approved part. last_stats["blocked"] tells the caller.
+        `fish_model`: one-reply Fish model override (the profile's own model otherwise)."""
         # Profile changes affect the next reply. All requests for this one use the same voice/model
         # and transport settings that were used to format its cues.
         voice = copy.copy(self)
         voice.cfg = self.cfg.copy()
+        if fish_model:
+            voice.cfg["fishModel"] = str(fish_model).strip()
         transport = transport or voice.transport
+        if phrase_gate is not None and transport == "ws":
+            transport = "sse"                        # the live socket has no per-phrase hand-off to gate
         if preserve_vocal_tags is None:
             preserve_vocal_tags = voice.preserve_vocal_tags
         model = voice.fish_model
@@ -501,6 +513,7 @@ class FishTtsStreamer:
             return clean_for_speech(text, preserve_vocal_tags=preserve_vocal_tags, fish_model=model)
         first_audio_at: list[float] = []
         streaming_used = [False]
+        blocked = [False]
 
         if transport == "ws":
             q: asyncio.Queue[str | None] = asyncio.Queue()   # unbounded: a dead socket never stalls the LLM reader
@@ -538,6 +551,44 @@ class FishTtsStreamer:
             tasks: list[asyncio.Task] = []
             emit_q: asyncio.Queue = asyncio.Queue()
             emitter: asyncio.Task | None = None
+            gate_q: asyncio.Queue = asyncio.Queue()
+            gate_task: asyncio.Task | None = None
+            approved: list[str] = []
+
+            async def gate_loop() -> None:
+                closed = False
+                while not closed:
+                    batch = [await gate_q.get()]
+                    while not gate_q.empty():
+                        batch.append(gate_q.get_nowait())
+                    if batch[-1] is None:
+                        closed = True
+                    batch = [b for b in batch if b is not None]
+                    if not batch:
+                        continue
+                    ok = False
+                    if not blocked[0]:
+                        try:
+                            ok = bool(await phrase_gate([p for p, _ in batch]))
+                        except Exception:
+                            ok = False                   # a screen that fails never lets text through
+                    if ok:
+                        approved.extend(p for p, _ in batch)
+                    else:
+                        blocked[0] = True
+                    for _, fut in batch:
+                        if not fut.done():
+                            fut.set_result(ok)
+
+            def gate_for(phrase: str) -> asyncio.Future | None:
+                nonlocal gate_task
+                if phrase_gate is None:
+                    return None
+                if gate_task is None:
+                    gate_task = asyncio.create_task(gate_loop())
+                fut = asyncio.get_running_loop().create_future()
+                gate_q.put_nowait((phrase, fut))
+                return fut
 
             async def emit_in_order() -> None:
                 idx = 0
@@ -545,13 +596,16 @@ class FishTtsStreamer:
                     item = await emit_q.get()
                     if item is None:
                         return
+                    gate = item[-1]
+                    if gate is not None and not await gate:
+                        return                       # blocked: nothing from here on is spoken
                     if streaming:
-                        task, phrase, chunk_q = item
+                        task, phrase, chunk_q, _ = item
                         await on_stream(idx, _strip_tags(phrase), pcm_rate, _drain(chunk_q))
                         await task                   # a failed phrase stops the reply here (caller voices the rest)
                         idx += 1
                         continue
-                    task, phrase = item
+                    task, phrase, _ = item
                     seg_pcm, seg_rate = await task
                     if seg_pcm:
                         await on_segment(seg_pcm, seg_rate, _strip_tags(phrase), idx)
@@ -566,9 +620,12 @@ class FishTtsStreamer:
                         raise item
                     yield item
 
-            async def run_stream(phrase: str, chunk_q: asyncio.Queue) -> tuple[bytes, int]:
+            async def run_stream(phrase: str, chunk_q: asyncio.Queue, gate: asyncio.Future | None) -> tuple[bytes, int]:
                 buf = bytearray()
                 try:
+                    if gate is not None and not await gate:
+                        chunk_q.put_nowait(None)
+                        return b"", pcm_rate
                     async with sem:
                         async for chunk in voice.stream_http_pcm(phrase):
                             if not first_audio_at:
@@ -584,18 +641,21 @@ class FishTtsStreamer:
                 return bytes(buf), pcm_rate
 
             def spawn(phrase: str) -> None:
+                gate = gate_for(phrase)
                 if streaming:
                     chunk_q: asyncio.Queue = asyncio.Queue()
-                    task = asyncio.create_task(run_stream(phrase, chunk_q))
+                    task = asyncio.create_task(run_stream(phrase, chunk_q, gate))
                     tasks.append(task)
-                    emit_q.put_nowait((task, phrase, chunk_q))
+                    emit_q.put_nowait((task, phrase, chunk_q, gate))
                     return
-                task = asyncio.create_task(run(phrase))
+                task = asyncio.create_task(run(phrase, gate))
                 tasks.append(task)
                 if on_segment is not None:
-                    emit_q.put_nowait((task, phrase))
+                    emit_q.put_nowait((task, phrase, gate))
 
-            async def run(phrase: str) -> tuple[bytes, int]:
+            async def run(phrase: str, gate: asyncio.Future | None = None) -> tuple[bytes, int]:
+                if gate is not None and not await gate:
+                    return b"", DEFAULT_PCM_RATE
                 async with sem:
                     res = await synth(phrase)
                     if not res[0]:
@@ -620,8 +680,15 @@ class FishTtsStreamer:
                             full.append(d)
                             for ph in chunker.feed(d):
                                 spawn(ph)
-                        for ph in chunker.flush():
-                            spawn(ph)
+                            if blocked[0]:
+                                break                # the screen stopped this reply: stop reading the LLM
+                        if not blocked[0]:
+                            for ph in chunker.flush():
+                                spawn(ph)
+                        else:
+                            aclose = getattr(deltas, "aclose", None)
+                            if aclose is not None:
+                                await aclose()
                 except Exception as exc:
                     # The LLM stream broke. Phrases already handed to Fish are still delivered in order (nothing
                     # is cut mid-word, the caller's voiced / unvoiced bookkeeping stays exact); raised after them.
@@ -633,11 +700,20 @@ class FishTtsStreamer:
                     # would cancel the emitter mid-phrase and lose exactly that bookkeeping.
                     emit_q.put_nowait(None)
                     await asyncio.wait_for(emitter, REMOTE_TTS_TIMEOUT + 120.0)   # playback of queued segments
-                results = await asyncio.wait_for(asyncio.gather(*tasks), REMOTE_TTS_TIMEOUT) if tasks else []
-                if llm_error is not None:
+                if gate_task is not None:
+                    gate_q.put_nowait(None)
+                    if blocked[0]:
+                        await _cancel_all([t for t in tasks if not t.done()] + [gate_task])
+                    else:
+                        await asyncio.wait_for(gate_task, REMOTE_TTS_TIMEOUT)
+                results = (await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=blocked[0]),
+                                                  REMOTE_TTS_TIMEOUT) if tasks else [])
+                results = [r for r in results if isinstance(r, tuple)]
+                if llm_error is not None and not blocked[0]:
                     raise llm_error
             except BaseException:
-                await _cancel_all(tasks + ([emitter] if emitter is not None else []))   # never leave work running
+                extra = [t for t in (emitter, gate_task) if t is not None]
+                await _cancel_all(tasks + extra)     # never leave work running
                 raise
             rate = max((r for _, r in results), default=DEFAULT_PCM_RATE)
             if not return_pcm:
@@ -651,7 +727,9 @@ class FishTtsStreamer:
         self.last_stats = {"transport": transport, "ms": round((time.perf_counter() - t0) * 1000.0, 1),
                            "firstAudioMs": round(first_audio_at[0] * 1000.0, 1) if first_audio_at else None,
                            "audioBytes": audio_bytes if transport != "ws" else len(pcm),
-                           "streamPcm": streaming_used[0]}
+                           "streamPcm": streaming_used[0], "blocked": blocked[0]}
+        if phrase_gate is not None and blocked[0]:
+            return " ".join(_strip_tags(p) for p in approved).strip(), pcm, rate
         return "".join(full), pcm, rate
 
     async def save_wav(self, pcm: bytes, rate: int, prefix: str = "tts") -> Path | None:

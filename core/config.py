@@ -68,7 +68,7 @@ def sanitize_ai_brain_patch(values: dict[str, Any]) -> dict[str, Any]:
         out["fishAsrMode"] = a if a in ASR_MODES else "realtime"
     if "twitchChannel" in out:
         out["twitchChannel"] = normalize_channel(out["twitchChannel"])
-    for k in ("voiceInterruptions", "twitchChatEnabled", "twitchPickQuestions",
+    for k in ("voiceInterruptions", "twitchChatEnabled", "twitchPickQuestions", "twitchOutputReview",
               "twitchOperatorCommands", "twitchOperatorAliases"):
         if k in out and not isinstance(out[k], bool):
             out.pop(k)

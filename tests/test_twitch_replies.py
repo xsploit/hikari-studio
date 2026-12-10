@@ -190,13 +190,14 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
         runtime = SimpleNamespace(
             ai=ai, config=SimpleNamespace(data={"ai": {
                 "twitchChatEnabled": True, "twitchChannel": "example", "twitchReplyIntervalSec": 0,
+                "twitchOutputReview": True,                  # this test exercises the optional output review
             }}),
             start_loop=lambda _: None, stop_loop=lambda: None, _shutdown_task=None, _fish_ended_on_shutdown=True,
             _chat_turn=busy, hooks=server.HookRegistry(), receipts=server.Receipts(),
             decisions=SimpleNamespace(
                 resolve_decider=lambda: "heuristic", decide=AsyncMock(return_value=Decision(source="reply"))),
             decide_and_apply=AsyncMock(return_value=Decision(source="user")), set_interaction=lambda _: None,
-            ensure_memory=AsyncMock(), onair_block=lambda _: "", onair_record=AsyncMock(side_effect=record_onair),
+            ensure_memory=AsyncMock(), onair_block=lambda *_a, **_k: "", onair_record=AsyncMock(side_effect=record_onair),
             handle_interrupt=lambda: {"interrupted": False, "spoken": ""}, broadcast_json=AsyncMock(),
             deliver_reply=AsyncMock(side_effect=deliver),
             memory=SimpleNamespace(close=AsyncMock(), last_recall=[]),

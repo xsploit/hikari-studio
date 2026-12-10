@@ -157,14 +157,19 @@ class OnAirLedger:
             self.c.commit()
             return n
 
-    def render(self, channel: str, *, now: float | None = None, skip: frozenset[str] | set[str] = frozenset()) -> str:
-        """One bounded block. `skip`: her lines the prompt already shows word for word (masked form)."""
+    def render(self, channel: str, *, now: float | None = None, skip: frozenset[str] | set[str] = frozenset(),
+               kinds: tuple[str, ...] | frozenset[str] | None = None) -> str:
+        """One bounded block. `skip`: her lines the prompt already shows word for word (masked form).
+        `kinds`: which of her own line kinds ("reply", "commentary") to show; None = both. Finished-map results
+        are facts of the stream and are always shown. A Twitch reply never sees her autonomous narration (it was
+        being picked up and recapped as if it were news), and the narrator does not read its own old lines back."""
         with self._lock:
             now = float(now if now is not None else time.time())
             rows = self.c.execute("SELECT kind, text, ts FROM onair_ledger WHERE channel=? ORDER BY id", (channel,)).fetchall()
             results = [f"- {t}" for k, t, ts in rows if k == "round_result" and now - ts <= RESULT_TTL_SEC][-RESULTS_MAX:]
             lines = [f"- \"{t}\"" for k, t, ts in rows
-                     if k != "round_result" and now - ts <= LINE_TTL_SEC and t not in skip][-LINES_MAX:]
+                     if k != "round_result" and (kinds is None or k in kinds)
+                     and now - ts <= LINE_TTL_SEC and t not in skip][-LINES_MAX:]
             results = _fit_newest(results, RESULTS_BUDGET_CHARS)
             head = [HEADER] + ([RESULTS_HEAD, *results] if results else [])       # fixed once chosen: never re-sliced
             used = sum(len(x) + 1 for x in head)
