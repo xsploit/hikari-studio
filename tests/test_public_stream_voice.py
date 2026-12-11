@@ -16,6 +16,8 @@ Checks
   5. Interruption after first audio: playback stops, the reply is not generated or spoken again.
   6. Auto Yapper event: streamed the same way (source commentary on OBS), its own prompt (no reply history, no
      old lines, no HP); the same event again is suppressed; a quiet beat gets the quiet cue; new chat only once.
+     Narrator reactor: reactor notes in the cue; a banned line is regenerated once before any audio (never sent
+     to Fish), and dropped silently when the regeneration fails too.
   7. ET plugin: identical snapshots emit nothing; quiet beats are paced and lowest priority.
   8. Chat freshness: new human chat is new once; bots / spam / blocked never count; ages are coarse.
 
@@ -103,6 +105,9 @@ class Cloud:
         return f"http://127.0.0.1:{self.port}{path}"
 
     def _script_for(self, messages: list[dict[str, Any]]) -> list[str]:
+        if any("worn out" in str(m.get("content")) or "Say something different" in str(m.get("content"))
+               for m in messages):                       # the narrator reactor's one regeneration
+            return self.scripts.get("nudged", ["Something ", "new. "])
         if any("Auto Yapper, quiet beat" in str(m.get("content")) for m in messages):
             return self.scripts.get("quiet", ["Hmm, ", "I wonder ", "if bridges ", "have feelings. "])
         if any("Auto Yapper" in str(m.get("content")) for m in messages):
@@ -541,6 +546,40 @@ async def rehearsal(tmp: Path) -> None:
             # quiet beat: no new chat this time (the earlier line was consumed on delivery)
             server_state = rt.commentary_status()
             check("6. commentary status idle after delivery", server_state["phase"] == "idle", str(server_state))
+            check("6. the cue carries the narrator reactor's notes (angle, no-status rule, banned phrases)",
+                  "Narrator notes" in blob and "Angle idea" in blob and "bold move" in blob, blob[-400:])
+
+            # ------------------------------------------------- 6r. narrator reactor on the streamed path
+            await wait_for(lambda: rt._chat_turn is None and not rt.lipsync.is_speaking(), 8.0)
+            rt.reset()
+            n_chat, n_tts, n_lines = len(cloud.chat), len(cloud.tts), len(rt.onair_lines)
+            cloud.scripts["event"] = ["Bold move, ", "chat. ", "Truly bold. "]
+            cloud.scripts["nudged"] = ["The depot ", "fears me now. "]
+            lost = dict(event, kind="objective_lost", urgency="medium", expires_at=time.monotonic() + 30,
+                        facts={"event": "objective_lost", "status": "confirmed", "objective": "Hold the depot",
+                               "cause": "a satchel charge", "trigger": "notable_cause"})
+            rt.enqueue_commentary(lost)
+            ok = await wait_for(lambda: len(rt.onair_lines) > n_lines and "fears me" in rt.onair_lines[-1][1], 10.0)
+            tts_texts = [str(t.get("text") or "") for t in cloud.tts[n_tts:]]
+            check("6r. a banned first phrase is regenerated once before any audio; the new line is voiced",
+                  ok and len(cloud.chat) - n_chat == 2, f"{rt.onair_lines[-1:]} gens={len(cloud.chat) - n_chat}")
+            check("6r. the banned phrase never reached Fish", tts_texts and not any("bold" in t.lower() for t in tts_texts),
+                  str(tts_texts))
+            rblob = json.dumps(cloud.chat[n_chat]["body"]["messages"])
+            check("6r. urgency medium skipped the cooldown; the cue states the trigger facts plainly",
+                  "cause: a satchel charge - notable because: notable cause" in rblob, rblob[-600:])
+            await wait_for(lambda: rt._chat_turn is None and not rt.lipsync.is_speaking(), 8.0)
+            n_chat, n_tts, n_lines = len(cloud.chat), len(cloud.tts), len(rt.onair_lines)
+            cloud.scripts["nudged"] = ["Okay, okay, ", "fine. "]
+            rt.enqueue_commentary(dict(lost, kind="objective_won", expires_at=time.monotonic() + 30,
+                                       facts={"event": "objective_won", "objective": "Hold the depot"}))
+            await wait_for(lambda: len(cloud.chat) - n_chat >= 2, 10.0)
+            await asyncio.sleep(1.0)
+            check("6r. both attempts banned: the line is dropped silently (two generations, no audio, no line)",
+                  len(cloud.chat) - n_chat == 2 and len(cloud.tts) == n_tts and len(rt.onair_lines) == n_lines,
+                  f"gens={len(cloud.chat) - n_chat} tts={len(cloud.tts) - n_tts}")
+            cloud.scripts.pop("event", None)
+            cloud.scripts.pop("nudged", None)
 
     finally:
         await cloud.stop()
