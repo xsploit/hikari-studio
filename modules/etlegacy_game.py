@@ -21,7 +21,7 @@ from modules.match_context import format_map_name, match_state
 OBJECTIVE = re.compile(r"^[A-Z][A-Z0-9]*_[A-Za-z0-9_]{1,56}$")
 MAP_NAME = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 MARKER = re.compile(
-    r"HIKARI_GAME_(BEGIN|END|MAPPHASE|MAP|ACTUAL|OPTION|SELECTED|STEERING|TEAM|PHASE|ROLE_PENDING|ROLE_LATCHED|SKILL|STYLE|DANGER|MOUNTED|DETOUR_DIAG|DETOUR|HAZARD)(?![A-Z0-9_])[ \t]*([^\r\n]*)"
+    r"HIKARI_GAME_(BEGIN|END|MAPPHASE|MAP|ACTUAL|OPTION|SELECTED|STEERING|TEAM|SUPPORT|PHASE|ROLE_PENDING|ROLE_LATCHED|SKILL|STYLE|DANGER|MOUNTED|DETOUR_DIAG|DETOUR|HAZARD)(?![A-Z0-9_])[ \t]*([^\r\n]*)"
 )
 PLAYSTYLES = ("aggressive", "normal", "careful")
 VALID_ROLES = frozenset({"ROLE_Soldier", "ROLE_Medic", "ROLE_Engineer", "ROLE_FieldOps", "ROLE_CovertOps"})
@@ -57,6 +57,8 @@ OBJECTIVE_LABELS: dict[str, str] = {
     "ROLE_Medic": "switch to Medic on next respawn",
     "ROLE_FieldOps": "switch to Field Ops on next respawn",
     "ROLE_CovertOps": "switch to Covert Ops on next respawn",
+    "CALLOUT_Medic": "call for medic",
+    "CALLOUT_Ammo": "call for ammo",
     "stock": "follow the default team objective",
 }
 
@@ -178,6 +180,9 @@ class EtLegacyGame:
                         engineers, wounded, needed = map(int, value.split())
                         facts.update(other_engineers=engineers, teammates_needing_help=wounded,
                                      engineering_needed=bool(needed))
+                    elif inside and kind == "SUPPORT" and re.fullmatch(r"\d+\s+[01]\s+\d+", value):
+                        medics, nearby, fieldops = map(int, value.split())
+                        facts.update(allied_medics=medics, nearby_medic=bool(nearby), allied_fieldops=fieldops)
                     elif inside and kind == "PHASE" and re.fullmatch(r"[A-Za-z ]{1,24}", value):
                         facts["game_state"] = value
                     elif inside and kind == "ROLE_PENDING" and value in VALID_ROLES:

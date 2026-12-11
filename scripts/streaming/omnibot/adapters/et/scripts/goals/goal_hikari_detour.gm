@@ -258,3 +258,7 @@ this.Exit = function()
 	this.Running = null;
 	this.Id = null;
 };
+
+// Note: Omni-Bot discards self-originated voice events before script dispatch (Omnibot/Common/Client.cpp),
+// so stock goal_askforhealth / goal_askforammo -> adapter callout cooldown is enforced on the Studio side
+// from Hikari's `self=1` voice telemetry on the next poll rather than via an EVENT.TEAM_VOICE handler here.
