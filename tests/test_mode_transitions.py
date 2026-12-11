@@ -15,7 +15,7 @@ from pathlib import Path
 import sys
 from typing import Any
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -69,6 +69,97 @@ class AdmittedModeTests(ModeCase):
         self.assertEqual(self.obs_speech(), [])
         self.assertEqual(self.rt.onair_lines, [])
 
+
+
+class LeavingStreamTests(ModeCase):
+    """Leaving stream mode silences an on-air reply to the host wherever it is: still being written, held in
+    synthesis, streaming its first phrase, or already playing. Private speech is never touched by it."""
+
+    def cohost_audio(self) -> list:
+        return ([s for s in self.rt.speeches() if s[0] == "cohost"]
+                + [m for m in self.obs_speech() if m.get("source") == "cohost"])
+
+    async def test_a_reply_held_in_synthesis_never_starts_after_the_switch(self):
+        for target in ("personal", "auto"):
+            with self.subTest(target=target):
+                await self.set_mode("stream")
+                gate = asyncio.Event()
+                self.ai.hold_synth = {"Co-host reply": gate}
+                self.ai.synth.clear()
+                pending = asyncio.ensure_future(self.client.post("/api/chat", json={"message": "co-host here"}))
+                self.assertTrue(await wait_for(lambda: "Co-host reply here." in self.ai.synth))
+                await self.set_mode(target)
+                gate.set()
+                data = await (await pending).json()
+                self.assertTrue(data.get("interrupted"), data)
+                self.assertTrue(await wait_for(lambda: self.rt._chat_turn is None))
+                await asyncio.sleep(0.3)
+                self.assertEqual(self.cohost_audio(), [])
+                self.assertEqual(self.rt.onair_lines, [])
+
+    async def test_a_streamed_reply_before_its_first_phrase_never_starts_after_the_switch(self):
+        await self.set_mode("stream")
+        self.ai.public_voice_inline = True
+        gate, held = asyncio.Event(), asyncio.Event()
+
+        async def hook(stage):
+            if stage == "before_gate_0":
+                held.set()
+                await gate.wait()
+        self.ai.stream_hooks["cohost"] = hook
+        pending = asyncio.ensure_future(self.client.post("/api/chat", json={"message": "co-host here"}))
+        self.assertTrue(await wait_for(held.is_set))
+        await self.set_mode("personal")
+        gate.set()
+        data = await (await pending).json()
+        self.assertTrue(data.get("interrupted"), data)
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.cohost_audio(), [])
+        self.assertEqual(self.rt.onair_lines, [])
+
+    async def test_a_reply_already_playing_stops_at_the_switch(self):
+        await self.set_mode("stream")
+
+        async def long_synth(text, emotion=None, **_kw):
+            from test_voice_admission import write_wav
+            return write_wav(self.ai.tmp / "long_cohost.wav", seconds=2.0)
+        self.ai.synthesize_tts = long_synth
+        data = await (await self.client.post("/api/chat", json={"message": "tell the stream a story"})).json()
+        self.assertTrue(data["ok"])
+        self.assertTrue(self.rt.lipsync.is_speaking())
+        await self.set_mode("personal")
+        self.assertFalse(self.rt.lipsync.is_speaking())
+        self.assertTrue([m for m in self.rt.obs.got if m.get("type") == "interrupt"])     # OBS stops its audio too
+
+    async def test_a_queued_on_air_segment_never_plays_after_the_switch(self):
+        import threading
+        from test_voice_admission import write_wav
+        await self.set_mode("stream")
+        wav = write_wav(self.ai.tmp / "queued_on_air.wav")
+        self.rt.lipsync.hold[wav.name] = threading.Event()
+        player = self.rt.new_segment_player(source="cohost")
+        player.push_wav(wav, "A queued on-air line.")
+        player.close()
+        self.assertTrue(await wait_for(lambda: wav.name in self.rt.lipsync.loading))
+        await self.set_mode("personal")
+        self.rt.lipsync.hold[wav.name].set()
+        self.assertTrue(await wait_for(lambda: player.task.done()))
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.cohost_audio(), [])
+
+    async def test_mode_switches_never_touch_a_private_reply(self):
+        await self.set_mode("auto")
+
+        async def long_synth(text, emotion=None, **_kw):
+            from test_voice_admission import write_wav
+            return write_wav(self.ai.tmp / "long_private.wav", seconds=2.0)
+        self.ai.synthesize_tts = long_synth
+        data = await (await self.client.post("/api/chat", json={"message": "just us"})).json()
+        self.assertTrue(data["ok"])
+        for target in ("stream", "personal", "auto"):
+            await self.set_mode(target)
+            self.assertTrue(self.rt.lipsync.is_speaking(), target)
+        self.assertEqual([m for m in self.rt.studio.got if m.get("type") == "interrupt"], [])
 
 
 class ScreenVisionModeTests(ModeCase):
@@ -173,6 +264,9 @@ class ScreenVisionModeTests(ModeCase):
                 self.assertNotIn("PRIVATE-SCREEN", self.on_air_text())
 
     async def test_an_explicit_look_whose_mode_ends_mid_look_never_reaches_a_public_prompt(self):
+        """Second layer: leaving stream mode barges the on-air turn (LeavingStreamTests). Even if that barge missed
+        it, what she saw after the stream ended never reaches the on-air prompt."""
+        self.rt.voice.stop_on_air_host = AsyncMock()      # the barge "misses": only the look check is left
         await self.set_mode("stream")
         self.descriptions = ["PRIVATE-SCREEN: looked at as the stream ended"]
         self.describe_gate = asyncio.Event()
@@ -190,7 +284,9 @@ class ScreenVisionModeTests(ModeCase):
 
     async def test_a_direct_look_whose_mode_ends_mid_turn_never_sends_pixels_on_air(self):
         """Vision "direct": the frame itself goes to the model. Held at the live-context capture (after the look),
-        the Studio leaves stream mode: no pixels and no vision-model override reach the on-air generation."""
+        the Studio leaves stream mode: no pixels and no vision-model override reach the on-air generation (second
+        layer, with the barge stubbed out as above)."""
+        self.rt.voice.stop_on_air_host = AsyncMock()
         self.rt.config.data["vision"]["mode"] = "direct"
         await self.set_mode("stream")
         gate, held = asyncio.Event(), asyncio.Event()
@@ -209,6 +305,20 @@ class ScreenVisionModeTests(ModeCase):
         self.assertTrue(await wait_for(lambda: self.rt._chat_turn is None))
         self.assertEqual(self.pixels, [("cohost", None, None)])
         self.assertEqual(self.describe.call_count, 0)
+
+    async def test_leaving_stream_mid_look_barges_the_on_air_turn(self):
+        await self.set_mode("stream")
+        self.descriptions = ["PRIVATE-SCREEN: looked at as the stream ended"]
+        self.describe_gate = asyncio.Event()
+        pending = asyncio.ensure_future(self.client.post("/api/chat", json={
+            "message": "look at this", "includeScreen": True, "imageDataUrl": frame(90)}))
+        self.assertTrue(await wait_for(self.describing.is_set))
+        await self.set_mode("personal")
+        self.describe_gate.set()
+        data = await (await pending).json()
+        self.assertTrue(data.get("interrupted"), data)
+        self.assertEqual(self.seen, [])
+        self.assertEqual(self.obs_speech(), [])
 
     async def test_an_explicit_look_on_air_is_used_on_air(self):
         await self.set_mode("stream")

@@ -3389,6 +3389,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         elif sec == "studio":
             if voice.host_role() != HOST_ROLE_COHOST:
                 _cohost_turns.clear()                     # the on-air thread with the host ends with stream mode
+                await voice.stop_on_air_host()            # and nothing on air to the host starts or keeps playing
             if not voice.public_lanes_open():
                 # personal mode: nothing already queued for the public lanes is spoken, and they go quiet now
                 twitch_session.clear_pending_replies()

@@ -278,6 +278,22 @@ class VoiceAdmission:
             info = rt.handle_interrupt()
             await rt.broadcast_json({"type": "interrupt", "interrupted": info["interrupted"], "spoken": info["spoken"]})
 
+    async def stop_on_air_host(self) -> None:
+        """The Studio left stream mode: an on-air reply to the host stops now, wherever it is - a turn admitted on air
+        that is still being prepared, generated or synthesized (barged before it can make a sound), its live or
+        queued audio, or a reply that is already playing after its turn finished. Private speech is never touched."""
+        rt = self._rt
+        current = getattr(rt, "_chat_turn", None)
+        speech = getattr(rt, "_active_speech", None) or {}
+        player = getattr(rt, "_segment_player", None)
+        owner_on_air = current is not None and current.active and current.host_role == HOST_ROLE_COHOST
+        on_air_player = (player is not None and getattr(player, "source", "") == ON_AIR_SOURCE
+                         and (player.remaining() > 0.05 or not player.task.done()))
+        on_air_speech = speech.get("source") == ON_AIR_SOURCE and rt.lipsync.is_speaking()
+        if owner_on_air or ((current is None or not current.active) and (on_air_player or on_air_speech)):
+            info = rt.handle_interrupt()
+            await rt.broadcast_json({"type": "interrupt", "interrupted": info["interrupted"], "spoken": info["spoken"]})
+
     def status(self) -> dict[str, Any]:
         return {"mode": self._mode(), "hostRole": self.host_role(), "publicLanesOpen": self.public_lanes_open(),
                 "hostInputs": self.host_inputs.names(), "hostSpeaking": self.host_inputs.speaking()}
