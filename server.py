@@ -3115,11 +3115,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             return ""
         text = res[0]
         turn = dict(getattr(runtime.ai, "last_turn", {}) or {})
-        if turn.get("blocked"):                 # cut at a rejected phrase: only what was voiced counts as said
-            text = str(turn.get("voicedText") or "").strip()
-            if not text:
-                player.cancel()
-                return ""
         clean, tag, act = parse_emotion_and_clean(text)
         player.tag, player.action = tag, act
         unvoiced = str(turn.get("unvoiced") or "").strip()          # already screened by the phrase gate
