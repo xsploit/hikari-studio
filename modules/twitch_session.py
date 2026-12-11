@@ -34,6 +34,7 @@ from modules.twitch_replies import (
     MAX_TWITCH_REVIEW_CHARS, TwitchContextBuffer, obvious_prompt_override, screen_twitch_context_reviewed,
     select_twitch_message_reviewed,
 )
+from modules.public_sink import UNSTAMPED, Provenance, merge
 from modules.voice_admission import ChatTurn
 
 CHAT_MOOD_WEIGHT = 0.3                # one reviewed chat line nudges her mood a little; a hyped chat moves it a lot
@@ -117,8 +118,11 @@ class TwitchSession:
                  emit_hook: Callable[[str, dict[str, Any]], Awaitable[Any]],
                  purge_ledger: Callable[..., Awaitable[None]],
                  run_turn: Callable[..., Awaitable[tuple[int, dict[str, Any]]]],
-                 cancel_narration_prep: Callable[..., None], closing: Callable[[], bool]) -> None:
+                 cancel_narration_prep: Callable[..., None], closing: Callable[[], bool],
+                 stamp: Callable[[], Provenance] = lambda: UNSTAMPED) -> None:
         self.replies = replies
+        self._stamp = stamp                     # a message's provenance, taken on the first line of on_message
+        self._stamps: collections.OrderedDict[int, Provenance] = collections.OrderedDict()
         self.context = context
         self.public_history: collections.deque[tuple[str, str, str, str]] = collections.deque(maxlen=6)
         self.stats: dict[str, int] = new_twitch_stats()
@@ -395,6 +399,9 @@ class TwitchSession:
         )
 
     async def on_message(self, message: TwitchMessage) -> None:
+        self._stamps[id(message)] = self._stamp()
+        while len(self._stamps) > 512:
+            self._stamps.popitem(last=False)
         if message.channel != self._channel or self._closing():
             return
         # Operator commands are consumed before viewer votes/help, the context window, the Decider hint hook and the
@@ -556,7 +563,8 @@ class TwitchSession:
             candidates = [item.message for item in queued_items]
             # Reserve the regular cancellable voice lane without barging in on the host (the busy check above ran
             # in this same tick, so the claim succeeds; a refusal puts the batch back untouched).
-            owner = ChatTurn()
+            # the reply turn's provenance: the most private / oldest of the messages it may answer
+            owner = ChatTurn(merge(*(self._stamps.get(id(m), UNSTAMPED) for m in candidates)))
             if not self._voice.try_claim_public(owner, lane="twitch"):
                 self.replies.requeue_front(queued_items, backoff_sec=0.3, count_attempt=False, stats=self.stats)
                 continue

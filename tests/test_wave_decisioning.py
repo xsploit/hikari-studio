@@ -415,7 +415,7 @@ async def test_server(tmp: Path) -> None:
             self._subtitle = ""
             self.broadcasts: list = []
 
-        async def broadcast_json(self, msg: Any, exclude: Any = None) -> None:
+        async def broadcast_json(self, msg: Any, exclude: Any = None, **_kw) -> None:
             self.broadcasts.append(msg)
 
     def done_task(d: Decision | None) -> asyncio.Task:
@@ -547,7 +547,7 @@ async def test_server(tmp: Path) -> None:
         async def record_turn(self, *a: Any, **k: Any) -> None:
             pass
 
-        async def broadcast_json(self, msg: Any, exclude: Any = None) -> None:
+        async def broadcast_json(self, msg: Any, exclude: Any = None, **_kw) -> None:
             self.broadcasts.append(msg)
 
     class _Mem:

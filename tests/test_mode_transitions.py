@@ -143,7 +143,7 @@ class LeavingStreamTests(ModeCase):
         await self.set_mode("stream")
         wav = write_wav(self.ai.tmp / "queued_on_air.wav")
         self.rt.lipsync.hold[wav.name] = threading.Event()
-        player = self.rt.new_segment_player(source="cohost")
+        player = self.rt.new_segment_player(prov=self.rt.modes.stamp("cohost"))
         player.push_wav(wav, "A queued on-air line.")
         player.close()
         self.assertTrue(await wait_for(lambda: wav.name in self.rt.lipsync.loading))
@@ -348,8 +348,8 @@ class ScreenVisionModeTests(ModeCase):
 
     async def test_an_explicit_look_whose_mode_ends_mid_look_never_reaches_a_public_prompt(self):
         """Second layer: leaving stream mode barges the on-air turn (LeavingStreamTests). Even if that barge missed
-        it, what she saw after the stream ended never reaches the on-air prompt."""
-        self.rt.voice.stop_on_air_host = AsyncMock()      # the barge "misses": only the look check is left
+        it, what she saw after the stream ended never reaches the on-air prompt (PublicSink)."""
+        self.rt.voice.stop_stale_public = AsyncMock()     # the barge "misses": only the sink is left
         await self.set_mode("stream")
         self.descriptions = ["PRIVATE-SCREEN: looked at as the stream ended"]
         self.describe_gate = asyncio.Event()
@@ -367,9 +367,9 @@ class ScreenVisionModeTests(ModeCase):
 
     async def test_a_direct_look_whose_mode_ends_mid_turn_never_sends_pixels_on_air(self):
         """Vision "direct": the frame itself goes to the model. Held at the live-context capture (after the look),
-        the Studio leaves stream mode: no pixels and no vision-model override reach the on-air generation (second
-        layer, with the barge stubbed out as above)."""
-        self.rt.voice.stop_on_air_host = AsyncMock()
+        the Studio leaves stream mode: the turn is stale, so PublicSink refuses it any public prompt - no pixels and
+        no vision-model override reach a generation (second layer, with the barge stubbed out as above)."""
+        self.rt.voice.stop_stale_public = AsyncMock()
         self.rt.config.data["vision"]["mode"] = "direct"
         await self.set_mode("stream")
         gate, held = asyncio.Event(), asyncio.Event()
@@ -384,10 +384,12 @@ class ScreenVisionModeTests(ModeCase):
         self.assertTrue(await wait_for(held.is_set))
         await self.set_mode("personal")
         gate.set()
-        await pending
+        data = await (await pending).json()
         self.assertTrue(await wait_for(lambda: self.rt._chat_turn is None))
-        self.assertEqual(self.pixels, [("cohost", None, None)])
+        self.assertTrue(data.get("interrupted"), data)
+        self.assertEqual(self.pixels, [])                 # no generation at all, so none with pixels
         self.assertEqual(self.describe.call_count, 0)
+        self.assertEqual(self.obs_speech(), [])
 
     async def test_leaving_stream_mid_look_barges_the_on_air_turn(self):
         await self.set_mode("stream")

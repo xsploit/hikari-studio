@@ -512,7 +512,7 @@ async def test_http(tmp: Path) -> None:
         def note_stage_event(self, text: str, kind: str) -> None:
             self.broadcasts.append({"stage": text, "kind": kind})
 
-        async def broadcast_json(self, msg, exclude=None) -> None:
+        async def broadcast_json(self, msg, exclude=None, **_kw) -> None:
             self.broadcasts.append(msg)
 
     class _Mem:

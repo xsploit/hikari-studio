@@ -344,7 +344,7 @@ async def test_http(tmp: Path) -> None:
         def stop_loop(self) -> None:
             pass
 
-        async def broadcast_json(self, msg, exclude=None) -> None:
+        async def broadcast_json(self, msg, exclude=None, **_kw) -> None:
             self.broadcasts.append(msg)
 
         class memory:                                   # noqa: N801 - on_cleanup closes it

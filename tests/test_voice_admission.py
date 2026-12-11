@@ -414,7 +414,7 @@ class QueuedPlayerGapTests(AppCase):
         rt = self.rt
         wav = write_wav(self.ai.tmp / name)
         rt.lipsync.hold[wav.name] = threading.Event()
-        player = rt.new_segment_player(source="twitch")
+        player = rt.new_segment_player(prov=rt.modes.stamp("twitch"))
         player.push_wav(wav, text)
         player.close()
         self.assertTrue(await wait_for(lambda: wav.name in rt.lipsync.loading))
@@ -453,7 +453,7 @@ class QueuedPlayerGapTests(AppCase):
 
     async def test_a_playing_segment_is_no_longer_unplayed(self):
         rt = self.rt
-        player = rt.new_segment_player(source="twitch")
+        player = rt.new_segment_player(prov=rt.modes.stamp("twitch"))
         player.push_wav(write_wav(self.ai.tmp / "long.wav", seconds=1.0), "A longer public line.")
         player.push_wav(write_wav(self.ai.tmp / "second.wav", seconds=2.0), "And a second.")
         player.close()
@@ -641,10 +641,11 @@ def bare_runtime(**over: Any) -> SimpleNamespace:
 
 class VoiceAdmissionOwnerTests(unittest.IsolatedAsyncioTestCase):
     def owner(self, mode: str = "auto", **over: Any):
+        from modules.public_sink import ModeEpochs
         from modules.voice_admission import VoiceAdmission
-        state = {"mode": mode}
+        modes = ModeEpochs(mode)
         rt = bare_runtime(**over)
-        return VoiceAdmission(rt, mode=lambda: state["mode"]), rt, state
+        return VoiceAdmission(rt, modes), rt, modes
 
     def test_default_host_inputs_are_studio_mic_and_fish_call(self):
         voice, _rt, _ = self.owner()
@@ -675,14 +676,14 @@ class VoiceAdmissionOwnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(voice.host_voice_busy())
 
     def test_modes(self):
-        voice, _rt, state = self.owner("auto")
-        self.assertEqual((voice.public_lanes_open(), voice.host_role()), (True, "private"))
+        voice, _rt, modes = self.owner("auto")
+        self.assertEqual((voice.public_lanes_open(), modes.stamp("cohost").public), (True, False))
         self.assertFalse(voice.public_voice_busy())
-        state["mode"] = "stream"
-        self.assertEqual((voice.public_lanes_open(), voice.host_role()), (True, "cohost"))
+        modes.switch("stream")
+        self.assertEqual((voice.public_lanes_open(), modes.stamp("cohost").public), (True, True))
         self.assertFalse(voice.public_voice_busy())
-        state["mode"] = "personal"
-        self.assertEqual((voice.public_lanes_open(), voice.host_role()), (False, "private"))
+        modes.switch("personal")
+        self.assertEqual((voice.public_lanes_open(), modes.stamp("cohost").public), (False, False))
         self.assertTrue(voice.public_voice_busy())
         self.assertEqual(voice.status()["mode"], "personal")
 
@@ -691,7 +692,7 @@ class VoiceAdmissionOwnerTests(unittest.IsolatedAsyncioTestCase):
         public = server.ChatTurn()
         self.assertFalse(voice.try_claim_public(public, lane="twitch"))
         self.assertIsNone(rt._chat_turn)
-        host, prev, _info = voice.admit_private_turn()
+        host, prev, _info = voice.admit_private_turn(voice.modes.stamp("cohost"))
         self.assertIs(rt._chat_turn, host)
         self.assertIsNone(prev)
 
@@ -702,7 +703,7 @@ class VoiceAdmissionOwnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(rt._chat_turn, first)
         self.assertIs(voice.lane_turn("twitch"), first)
         self.assertFalse(voice.try_claim_public(server.ChatTurn(), lane="commentary"))   # the voice is held
-        host, prev, info = voice.admit_private_turn()                                   # the host barges
+        host, prev, info = voice.admit_private_turn(voice.modes.stamp("cohost"))                                 # the host barges
         self.assertIs(prev, first)
         self.assertIsNotNone(info)
         voice.release_turn(first)                      # the old public owner's cleanup never drops the host
@@ -730,7 +731,7 @@ class VoiceAdmissionOwnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [1])
         rt.broadcast_json.assert_awaited_once_with({"type": "interrupt", "interrupted": True, "spoken": "hi"})
         voice.release_turn(public)
-        host, _prev, _info = voice.admit_private_turn()
+        host, _prev, _info = voice.admit_private_turn(voice.modes.stamp("cohost"))
         rt.lipsync = SimpleNamespace(is_speaking=lambda: True)
         rt._active_speech = {"source": "", "text": "private"}
         await voice.stop_public_voice()
@@ -912,9 +913,10 @@ class StudioModeAppTests(AppCase):
                 self.rt.onair = ledger
                 self.rt.onair_channel = lambda: CH
                 self.ai.last_route = {}
-                self.assertTrue(await server.StudioRuntime.onair_record(self.rt, "cohost", "Co-host line on air."))
+                self.assertTrue(await server.StudioRuntime.onair_record(self.rt, "cohost", "Co-host line on air.",
+                                                                        channel=CH))
                 self.assertTrue(await server.StudioRuntime.onair_record(self.rt, "twitch", "A viewer reply.",
-                                                                        msg_id="m1", login="mallory"))
+                                                                        channel=CH, msg_id="m1", login="mallory"))
                 self.assertEqual(ledger.count(CH), {"reply": 2})
                 self.assertIn("Co-host line on air.", ledger.render(CH, kinds=("reply",)))
                 ledger.purge(CH, msg_id="m1")
@@ -953,7 +955,8 @@ class StudioModeAppTests(AppCase):
         rt = self.rt
         wav = write_wav(self.ai.tmp / "queued_cohost.wav")
         rt.lipsync.hold[wav.name] = threading.Event()
-        player = rt.new_segment_player(source="cohost")
+        rt.modes.switch("stream")
+        player = rt.new_segment_player(prov=rt.modes.stamp("cohost"))
         self.assertTrue(player.public)
         player.push_wav(wav, "An on-air line to the host.")
         player.close()
@@ -968,7 +971,8 @@ class StudioModeAppTests(AppCase):
         rt = self.rt
         recorded = Mock()
         self.ai.record_interruption = recorded
-        player = rt.new_segment_player(source="cohost")
+        rt.modes.switch("stream")
+        player = rt.new_segment_player(prov=rt.modes.stamp("cohost"))
         player.push_wav(write_wav(self.ai.tmp / "long_cohost.wav", seconds=2.0), "A long on-air answer for the host.")
         self.assertTrue(await wait_for(lambda: ("cohost", "A long on-air answer for the host.") in rt.speeches()))
         info = rt.handle_interrupt()

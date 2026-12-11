@@ -809,7 +809,10 @@ class ProductionCommentaryQueueTests(unittest.TestCase):
                     return True
 
                 async def _speak_text(text: str, **_k):
-                    return {"text": text, "cancelled": False, "audioUrl": ""}
+                    # like the real one: a WAV starts playing and its speech event passes PublicSink (it aired)
+                    evt = {"type": "speech", "text": text, "cancelled": False, "audioUrl": "/uploads/audio/fake.wav"}
+                    rt.sink.voice(_k.get("prov"), evt)
+                    return evt
 
                 rt.onair_record = _onair_record
                 rt.speak_text = _speak_text

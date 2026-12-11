@@ -133,7 +133,7 @@ class ModerationClearTests(SuspendedTurnCase):
             rows[:] = [r for r in rows if not (full_clear or (msg_id and r["msg_id"] == msg_id)
                                                or (login and r["login"].lower() == login.lower()))]
 
-        async def onair_record(lane, text, *, msg_id="", login=""):
+        async def onair_record(lane, text, *, channel, msg_id="", login=""):
             writing.set()
             await write_gate.wait()                              # the insert is still in flight
             rows.append({"lane": lane, "text": text, "msg_id": msg_id, "login": login})
@@ -157,18 +157,19 @@ class ModerationClearTests(SuspendedTurnCase):
         rows: list[dict] = []
         write_gate, writing, inserted = threading.Event(), threading.Event(), threading.Event()
 
-        def purge(channel, *, msg_id="", login="", full_clear=False):
-            rows[:] = [r for r in rows if not (full_clear or (msg_id and r["msg_id"] == msg_id)
-                                               or (login and r["login"].lower() == login.lower()))]
+        def purge(channel, *, msg_id="", login="", full_clear=False):    # (per channel, like the real ledger)
+            rows[:] = [r for r in rows if not (r["channel"] == channel and (
+                full_clear or (msg_id and r["msg_id"] == msg_id) or (login and r["login"].lower() == login.lower())))]
 
-        def insert(lane, text, msg_id, login):
+        def insert(channel, lane, text, msg_id, login):
             writing.set()
             write_gate.wait(5.0)                                 # a real ledger insert on its worker thread
-            rows.append({"lane": lane, "text": text, "msg_id": msg_id, "login": login})
+            rows.append({"channel": channel, "lane": lane, "text": text, "msg_id": msg_id, "login": login})
             inserted.set()
 
-        async def onair_record(lane, text, *, msg_id="", login=""):
-            await asyncio.to_thread(insert, lane, text, msg_id, login)   # cancelling the await never stops it
+        async def onair_record(lane, text, *, channel, msg_id="", login=""):
+            # the task may start after the channel changed: it must still write where the turn started (CH)
+            await asyncio.to_thread(insert, channel, lane, text, msg_id, login)   # cancelling never stops it
             return True
         self.rt.onair = SimpleNamespace(purge=purge)
         self.rt.onair_record = onair_record
@@ -198,7 +199,7 @@ class ModerationClearTests(SuspendedTurnCase):
             rows.append({"lane": lane, "text": text, "msg_id": msg_id, "login": login})
             inserted.set()
 
-        async def onair_record(lane, text, *, msg_id="", login=""):
+        async def onair_record(lane, text, *, channel, msg_id="", login=""):
             await asyncio.to_thread(insert, lane, text, msg_id, login)
             return True
         self.rt.onair = SimpleNamespace(purge=purge)
@@ -233,7 +234,7 @@ class ModerationClearTests(SuspendedTurnCase):
             rows.append({"lane": lane, "text": text, "msg_id": msg_id, "login": login})
             inserted.set()
 
-        async def onair_record(lane, text, *, msg_id="", login=""):
+        async def onair_record(lane, text, *, channel, msg_id="", login=""):
             await asyncio.to_thread(insert, lane, text, msg_id, login)
             return True
         self.rt.onair = SimpleNamespace(purge=purge)

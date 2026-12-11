@@ -1607,6 +1607,14 @@ class ProductionCommentaryDeliveryTests(unittest.TestCase):
                             return True
 
                     rt = ProdRuntime()
+                    spoken: list[tuple[str, str]] = []
+                    real_speak = rt.speak_text
+
+                    async def speak_text(text: str, **kw: Any) -> dict[str, Any]:
+                        prov = kw.get("prov")
+                        spoken.append((prov.lane if prov is not None else "", text))
+                        return await real_speak(text, **kw)
+                    rt.speak_text = speak_text
                     rt.plugins.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
                     rt.plugins.set_enabled("neuro_sdk_bridge", True)
                     bridge = rt.plugins.plugins["neuro_sdk_bridge"]
@@ -1623,14 +1631,16 @@ class ProductionCommentaryDeliveryTests(unittest.TestCase):
                                 "Leshy played a Grizzly right in front of your Stoat!",
                                 silent=False,
                             )
-                            delivered = await wait_until(lambda: bool(rt.onair_lines), timeout=6.0)
+                            delivered = await wait_until(lambda: bool(spoken), timeout=6.0)
                             self.assertTrue(delivered, f"Narrator did not deliver event; reqs={narrator_requests}")
 
                     self.assertTrue(narrator_requests)
                     prompt_blob = json.dumps(narrator_requests[0]["messages"])
                     self.assertIn("Grizzly", prompt_blob)
                     self.assertIn("Inscryption", prompt_blob)
-                    self.assertEqual(rt.onair_lines[0][0], "commentary")
+                    self.assertEqual(spoken[0][0], "commentary")
+                    # TTS is off in this fixture: nothing was audible, so nothing counts as said on air (PublicSink)
+                    self.assertEqual(rt.onair_lines, [])
             finally:
                 server._prune_audio_cache = orig_prune  # type: ignore[assignment]
                 await llm_runner.cleanup()

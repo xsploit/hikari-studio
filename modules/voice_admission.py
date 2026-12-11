@@ -8,9 +8,11 @@ Three kinds of speech share one voice (lip-sync, Studio audio, the OBS voice sou
 * **Public lanes** - ``twitch`` (replies to viewers) and ``commentary`` (the Auto Yapper narrator). A public lane
   never cuts anyone off: it claims the voice only when nothing else holds it (``try_claim_public``), and waits
   otherwise.
-* **Studio mode** (``studio.mode``) - ``auto`` (the default) keeps the long-standing behaviour exactly;
-  ``personal`` is one-on-one with Hikari, so the public lanes never speak; ``stream`` is live on Twitch: the public
-  lanes speak and host speech is co-host speech on stream (same priority as today).
+* **Studio mode** (``studio.mode``, owned by ``modules.public_sink.ModeEpochs``) - ``auto`` (the default) keeps the
+  long-standing behaviour exactly; ``personal`` is one-on-one with Hikari, so the public lanes never speak;
+  ``stream`` is live on Twitch: the public lanes speak and host speech is co-host speech on stream. Whether a turn
+  is private or public is its ``Provenance`` (stamped at its entry point), never the mode read later; what may be
+  published is decided only by ``modules.public_sink.PublicSink``.
 
 Host input is pluggable: a ``HostInput`` is anything with a ``name`` and a ``speaking()`` predicate. The Studio mic
 (``StudioMicInput``) and the Fish realtime call (``FishCallInput``) are registered by default; a future source
@@ -27,9 +29,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable, Protocol
 
+from modules.public_sink import UNSTAMPED, ModeEpochs, Provenance
+
 PUBLIC_LANES = ("twitch", "commentary")
-HOST_ROLE_PRIVATE = "private"
-HOST_ROLE_COHOST = "cohost"
 ON_AIR_SOURCE = "cohost"                 # speech source of her on-air replies to the host (stream mode)
 COHOST_ON_AIR_INSTRUCTION = (
     "You are live on stream right now. The host is talking to you on air as your co-host, and everything you say "
@@ -47,15 +49,13 @@ class ChatTurn:
     owner that is between stages, or still waiting for the chat lock, sees `barged` before it starts the next one.
     `settled` fires when the request has finished all of its bookkeeping: the replacement waits for it."""
 
-    def __init__(self) -> None:
+    def __init__(self, prov: Provenance = UNSTAMPED) -> None:
+        self.prov = prov                         # who may hear this turn: stamped at its entry point, never re-read
         self.turn_id: int | None = None          # AICompanion turn id once the viewer's line is in history
         self.stage: asyncio.Task | None = None   # the cancellable stage running right now
         self.barged = False
         self.active = True
         self.settled = asyncio.Event()
-        # How this turn treats the host, captured ONCE when it is admitted (never re-read mid-turn): a Studio mode
-        # switch while the turn is in flight cannot turn a private request into an on-air one, or the reverse.
-        self.host_role = HOST_ROLE_PRIVATE
 
     def barge(self) -> None:
         self.barged = True
@@ -133,14 +133,20 @@ class StudioMicInput:
 
     name = "studio_mic"
 
-    def __init__(self) -> None:
+    def __init__(self, stamp: Callable[[], Provenance] = lambda: UNSTAMPED) -> None:
         self._active: set[Any] = set()
+        self._stamp = stamp
+        self.held: Provenance | None = None      # stamped when the host started talking (first line, no await)
 
     def set_active(self, key: Any, active: bool) -> None:
         if active:
+            if not self._active:
+                self.held = self._stamp()
             self._active.add(key)
         else:
             self._active.discard(key)
+            if not self._active:
+                self.held = None
 
     def speaking(self) -> bool:
         return bool(self._active)
@@ -162,26 +168,22 @@ class FishCallInput:
 class VoiceAdmission:
     """The one voice-admission owner per Studio runtime (installed as ``runtime.voice`` at composition)."""
 
-    def __init__(self, runtime: Any, *, mode: Callable[[], str] = lambda: "auto") -> None:
+    def __init__(self, runtime: Any, modes: ModeEpochs) -> None:
         self._rt = runtime
-        self._mode = mode
+        self.modes = modes
         self.host_inputs = HostInputs()
-        self.studio_mic = StudioMicInput()
+        self.studio_mic = StudioMicInput(lambda: modes.stamp(ON_AIR_SOURCE))
         self.host_inputs.register(self.studio_mic)
         self.host_inputs.register(FishCallInput(runtime))
         self._lanes: dict[str, ChatTurn | None] = {lane: None for lane in PUBLIC_LANES}
 
     # ------------------------------------------------------------------ mode
     def mode(self) -> str:
-        return self._mode()
+        return self.modes.mode
 
     def public_lanes_open(self) -> bool:
         """Personal mode keeps the public lanes (Twitch replies, the narrator) silent."""
-        return self._mode() != "personal"
-
-    def host_role(self) -> str:
-        """Stream mode: the host is a co-host on stream. Otherwise the host talks to her privately."""
-        return HOST_ROLE_COHOST if self._mode() == "stream" else HOST_ROLE_PRIVATE
+        return self.modes.mode != "personal"
 
     # ------------------------------------------------------------------ busy checks
     def host_voice_busy(self) -> bool:
@@ -196,16 +198,19 @@ class VoiceAdmission:
         lip = getattr(self._rt, "lipsync", None)
         return bool(not self.public_lanes_open() or self.host_voice_busy()
                     or (turn and turn.active and turn is not owner) or (lip and lip.is_speaking())
-                    or self._queued_segments())
+                    or self._queued_segments(owner))
 
-    def _queued_segments(self) -> bool:
-        """A reply's next segment is queued or its WAV still loading (lip-sync quiet in the gap)."""
+    def _queued_segments(self, owner: ChatTurn | None = None) -> bool:
+        """ANOTHER reply's next segment is queued or its WAV still loading (lip-sync quiet in the gap). The asking
+        turn's own queued audio never counts against itself."""
         player = getattr(self._rt, "_segment_player", None)
+        if owner is not None and getattr(player, "prov", None) == owner.prov and owner.prov.turn:
+            return False
         unplayed = getattr(player, "has_unplayed", None)
         return bool(callable(unplayed) and unplayed())
 
     # ------------------------------------------------------------------ ownership
-    def admit_private_turn(self) -> tuple[ChatTurn, ChatTurn | None, dict[str, Any] | None]:
+    def admit_private_turn(self, prov: Provenance) -> tuple[ChatTurn, ChatTurn | None, dict[str, Any] | None]:
         """Make a host request the owner of the conversation. ONE synchronous step (no await between reading the
         previous owner and installing the new one): if she is speaking, or a previous request is anywhere between
         admission and the end of its delivery, that is barged first. Returns (turn, previous owner, interrupt
@@ -223,8 +228,7 @@ class VoiceAdmission:
                 info = fn()
             elif prev is not None:
                 prev.barge()
-        turn = ChatTurn()
-        turn.host_role = self.host_role()          # the mode at admission rules this whole turn
+        turn = ChatTurn(prov)                      # private or on air: stamped before the request did anything
         rt._chat_turn = turn
         return turn, prev, info
 
@@ -278,22 +282,28 @@ class VoiceAdmission:
             info = rt.handle_interrupt()
             await rt.broadcast_json({"type": "interrupt", "interrupted": info["interrupted"], "spoken": info["spoken"]})
 
-    async def stop_on_air_host(self) -> None:
-        """The Studio left stream mode: an on-air reply to the host stops now, wherever it is - a turn admitted on air
-        that is still being prepared, generated or synthesized (barged before it can make a sound), its live or
-        queued audio, or a reply that is already playing after its turn finished. Private speech is never touched."""
+    async def stop_stale_public(self) -> None:
+        """A mode switch: public speech whose provenance is no longer live stops now (the sink already refuses it
+        anything further) - a narration line in preparation, the owner turn wherever it is, its live or queued audio,
+        or a public reply still playing after its turn finished. Live public turns and private speech are untouched."""
         rt = self._rt
+
+        def stale(prov: Provenance | None) -> bool:
+            return prov is not None and prov.public and not self.modes.live(prov)
         current = getattr(rt, "_chat_turn", None)
         speech = getattr(rt, "_active_speech", None) or {}
         player = getattr(rt, "_segment_player", None)
-        owner_on_air = current is not None and current.active and current.host_role == HOST_ROLE_COHOST
-        on_air_player = (player is not None and getattr(player, "source", "") == ON_AIR_SOURCE
-                         and (player.remaining() > 0.05 or not player.task.done()))
-        on_air_speech = speech.get("source") == ON_AIR_SOURCE and rt.lipsync.is_speaking()
-        if owner_on_air or ((current is None or not current.active) and (on_air_player or on_air_speech)):
+        for turn in self._lanes.values():
+            if turn is not None and turn.active and turn is not current and stale(turn.prov):
+                turn.barge()
+        owner_stale = current is not None and current.active and stale(current.prov)
+        player_stale = (player is not None and stale(getattr(player, "prov", None))
+                        and (player.remaining() > 0.05 or not player.task.done()))
+        speech_stale = stale(speech.get("prov")) and rt.lipsync.is_speaking()
+        if owner_stale or ((current is None or not current.active) and (player_stale or speech_stale)):
             info = rt.handle_interrupt()
             await rt.broadcast_json({"type": "interrupt", "interrupted": info["interrupted"], "spoken": info["spoken"]})
 
     def status(self) -> dict[str, Any]:
-        return {"mode": self._mode(), "hostRole": self.host_role(), "publicLanesOpen": self.public_lanes_open(),
+        return {"mode": self.modes.mode, "modeEpoch": self.modes.epoch, "publicLanesOpen": self.public_lanes_open(),
                 "hostInputs": self.host_inputs.names(), "hostSpeaking": self.host_inputs.speaking()}
