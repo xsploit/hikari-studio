@@ -8,7 +8,9 @@ AICompanion._messages and the on-air ledger is the real one (temp SQLite). Every
 input it answers (QH host, QV viewer, QN narrator beat), and an event log records, in order, every mode change
 (ModeEpochs.switch), every input as it is stamped and every audible event that reaches the OBS voice.
 
-The oracle knows nothing about provenance - only that log:
+The oracle knows nothing about provenance - only that log and the rule that the audience depends on the kind of
+source: Twitch chat and game events are public whatever the mode (a mention or beat sent in Personal may appear in
+later public prompts as context - it is just never voiced), host words are private unless sent in Stream:
   - no private host text (a message sent outside Stream, or its reply), no seeded private marker and no
     "Host reply" ever reaches the OBS voice, the ledger or a public prompt;
   - a viewer or narrator line is heard on OBS only if it was sent outside Personal and no switch to Personal
@@ -97,7 +99,7 @@ class PropAI(FakeAI):
         self.prompts.append((lane, blob))
         self.generations.append((lane, text))
         line = (f"Co-host reply {latest('H', text, blob)}." if lane == "cohost"
-                else f"Viewer reply {latest('V', blob)}.")
+                else f"Viewer reply {latest('V', text, blob)}.")     # the mention it answers, not context
         result = await reply_guard(line)
         self.last_error = "" if result else "Public chat reply skipped."
         return result
@@ -123,7 +125,7 @@ class PropAI(FakeAI):
         self.prompts.append((lane, blob))
         self.generations.append((lane, blob))
         tag = latest({"cohost": "H", "twitch": "V", "commentary": "N"}.get(lane, "H"),
-                     *((text or "", blob) if lane == "cohost" else (blob,)))
+                     *((text or "", blob) if lane in ("cohost", "twitch") else (blob,)))
         phrases = [f"First part {tag}. ", f"Second part {tag}. "]
         said: list[str] = []
         await self.jitter()

@@ -7,6 +7,12 @@
   ``broadcast_json``; ``broadcast_json`` decides public voice only through ``_public_voice``, which asks
   ``sink.voice``; a single-socket send (``send_json``) refuses voice events for stage-only (OBS) lanes; and only
   those two methods offer anything to a lane.
+* A public prompt is assembled only by the sink: a ``PromptContext`` is built only by the memory store (private
+  memory), ``StudioRuntime.prompt_context`` (the private turn) and ``PublicPrompt.context`` (what
+  ``PublicSink.public_prompt`` returns); the fields that make a prompt public (``history_override``, which keeps
+  private memory out, and ``aux_user_message``) are set nowhere else; every reply generation in server.py comes after
+  a sink gate in its function, and a turn's ``ctx`` is only the private context or ``PublicPrompt.context()``.
+  (The game plugins' own model calls decide game actions from game state - public by kind, no private source.)
 
     py -3.13 -B tests/test_public_sink_bypass.py
 """
@@ -142,6 +148,93 @@ class ObsBypassTests(unittest.TestCase):
                 if owner(node) not in ("StudioRuntime.broadcast_json", "StudioRuntime.send_json") \
                         and not owner(node).startswith("ViewerChannel."):
                     bad.append(f"{path.name}:{node.lineno} {owner(node)}")
+        self.assertEqual(bad, [])
+
+
+MODEL_CALLS = ("generate_reply", "generate_reply_with_voice", "_complete_commentary")
+SINK_GATES = ("public_prompt", "_public_gate")
+PUBLIC_FIELDS = ("history_override", "aux_user_message")
+
+
+def name_of(call: ast.Call) -> str:
+    f = call.func
+    return f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
+
+
+def enclosing_def(node: ast.AST) -> ast.AST | None:
+    cur = getattr(node, "parent", None)
+    while cur is not None and not isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        cur = getattr(cur, "parent", None)
+    return cur
+
+
+def named_def(tree: ast.AST, name: str) -> ast.AST:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return node
+    raise AssertionError(f"{name} not found")
+
+
+class PromptBypassTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = parse(ROOT / "server.py")
+
+    def test_a_prompt_context_is_built_only_by_the_memory_store_and_the_sink(self):
+        allowed = {("public_sink.py", "PublicPrompt.context"), ("server.py", "StudioRuntime.prompt_context")}
+        bad = []
+        for path in SOURCES:
+            for node in ast.walk(self.server if path.name == "server.py" else parse(path)):
+                if isinstance(node, ast.Call) and name_of(node) == "PromptContext":
+                    if path.name != "memory_store.py" and (path.name, owner(node)) not in allowed:
+                        bad.append(f"{path.name}:{node.lineno} {owner(node)}")
+        self.assertEqual(bad, [])
+
+    def test_the_public_prompt_fields_are_set_only_by_the_sink(self):
+        bad = []
+        for path in SOURCES:
+            for node in ast.walk(self.server if path.name == "server.py" else parse(path)):
+                targets = (node.targets if isinstance(node, ast.Assign)
+                           else [node.target] if isinstance(node, (ast.AugAssign, ast.AnnAssign)) else [])
+                for t in targets:
+                    if isinstance(t, ast.Attribute) and t.attr in PUBLIC_FIELDS:
+                        bad.append(f"{path.name}:{node.lineno} {owner(node)} sets .{t.attr}")
+                if (isinstance(node, ast.Call) and name_of(node) == "PromptContext" and path.name != "public_sink.py"
+                        and any(k.arg in PUBLIC_FIELDS for k in node.keywords)):
+                    bad.append(f"{path.name}:{node.lineno} {owner(node)} builds a public PromptContext")
+                if isinstance(node, ast.Call) and name_of(node) == "setattr" and len(node.args) > 1 \
+                        and isinstance(node.args[1], ast.Constant) and node.args[1].value in PUBLIC_FIELDS:
+                    bad.append(f"{path.name}:{node.lineno} {owner(node)} setattr")
+        self.assertEqual(bad, [])
+
+    def test_every_reply_generation_comes_after_a_sink_gate(self):
+        bad, seen = [], 0
+        for node in ast.walk(self.server):
+            if not (isinstance(node, ast.Call) and name_of(node) in MODEL_CALLS):
+                continue
+            seen += 1
+            fn = enclosing_def(node)
+            gates = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and name_of(c) in SINK_GATES
+                     and c.lineno < node.lineno]
+            if not gates:
+                bad.append(f"server.py:{node.lineno} {owner(node)}")
+        self.assertEqual(bad, [])
+        self.assertGreaterEqual(seen, 6)
+        gate = named_def(self.server, "_public_gate")
+        self.assertTrue([c for c in calls(gate, "public_prompt")
+                         if isinstance(c.func.value, ast.Name) and c.func.value.id == "sink"])
+
+    def test_a_turn_context_is_the_private_one_or_the_sinks(self):
+        turn = named_def(self.server, "_chat_turn")
+        bad = []
+        for node in ast.walk(turn):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ctx" for t in node.targets):
+                v = node.value
+                ok = ((isinstance(v, ast.Constant) and v.value is None)
+                      or (isinstance(v, ast.Call) and name_of(v) == "context" and owner(node) == "_public_gate")
+                      or (isinstance(v, ast.Await) and isinstance(v.value, ast.Call)
+                          and name_of(v.value) == "prompt_context"))
+                if not ok:
+                    bad.append(f"server.py:{node.lineno} {owner(node)}")
         self.assertEqual(bad, [])
 
 
