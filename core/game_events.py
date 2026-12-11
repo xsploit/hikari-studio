@@ -20,6 +20,7 @@ Event shape (all keys except ``kind`` are optional, so legacy events stay valid 
             "killer": "[BOT]Morgan",
             "victim": "Hikari",
             "bits": {...},              # session tallies for callbacks (see BITS_KEYS)
+            "reset_bits": True,         # optional: a new map / round / level began; forget running bits
         },
     }
 
