@@ -9,10 +9,14 @@ Silent-context policy:
     session context log for future decisions and broadcast to ``on_game_event``
     with ``speak="silent"``, and are **never** enqueued onto
     ``studio.enqueue_commentary``.
+
+Ephemeral-force policy:
+    ``actions/force`` messages with ``ephemeral_context: true`` keep their
+    ``state`` and ``query`` strictly scoped to the force's lifetime: they are
+    neither persisted to ``context_log`` nor copied into a commentary event.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 from typing import Any
@@ -23,6 +27,7 @@ from modules.decision_engine import ChoiceQuestion, TYPED_DECIDERS, run_typed_de
 from modules.neuro_sdk import (
     ActionSpec,
     DEFAULT_ACTION_TIMEOUT_SEC,
+    DEFAULT_DECISION_TIMEOUT_SEC,
     DEFAULT_HOST,
     DEFAULT_PORT,
     DEFAULT_PROACTIVE_INTERVAL_SEC,
@@ -33,7 +38,6 @@ from modules.neuro_sdk import (
     PRIORITY_TO_URGENCY,
     PendingForce,
     SpeechLine,
-    strip_unsupported_schema_keywords,
 )
 from modules.vercel_gateway import complete_openai_compat
 
@@ -48,6 +52,7 @@ def sanitize_neuro_settings(patch: dict[str, Any], current: dict[str, Any] | Non
     - ``proactive``: ``bool`` only.
     - ``proactiveIntervalSec``: finite float clamped to ``[1.0, 300.0]``.
     - ``actionTimeoutSec``: finite float clamped to ``[0.05, 120.0]``.
+    - ``decisionTimeoutSec``: finite float clamped to ``[0.05, 60.0]``.
     """
     _ = current
     if not isinstance(patch, dict):
@@ -75,6 +80,7 @@ def sanitize_neuro_settings(patch: dict[str, Any], current: dict[str, Any] | Non
     for key, low, high in (
         ("proactiveIntervalSec", 1.0, 300.0),
         ("actionTimeoutSec", 0.05, 120.0),
+        ("decisionTimeoutSec", 0.05, 60.0),
     ):
         if key in patch and not isinstance(patch[key], bool):
             try:
@@ -104,13 +110,13 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
         "proactive": False,
         "proactiveIntervalSec": DEFAULT_PROACTIVE_INTERVAL_SEC,
         "actionTimeoutSec": DEFAULT_ACTION_TIMEOUT_SEC,
+        "decisionTimeoutSec": DEFAULT_DECISION_TIMEOUT_SEC,
     }
 
     def __init__(self) -> None:
         super().__init__()
         self.decider: DecideCallback | None = None
         self.server: NeuroSdkServer | None = None
-        self._restart_task: asyncio.Task[Any] | None = None
 
     def set_decider(self, decider: DecideCallback | None) -> None:
         """Inject a custom async decider ``(game, state, query, actions, context_tail, last_failure) -> (name, data)``."""
@@ -140,6 +146,7 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
             on_action_result=self._handle_action_result,
             on_speech_ended=self._handle_speech_ended,
             action_timeout_sec=float(self.settings["actionTimeoutSec"]),
+            decision_timeout_sec=float(self.settings["decisionTimeoutSec"]),
             proactive=bool(self.settings["proactive"]),
             proactive_interval_sec=float(self.settings["proactiveIntervalSec"]),
         )
@@ -155,6 +162,7 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
         if self.server is not None:
             self.server.configure(
                 action_timeout_sec=float(self.settings["actionTimeoutSec"]),
+                decision_timeout_sec=float(self.settings["decisionTimeoutSec"]),
                 proactive=bool(self.settings["proactive"]),
                 proactive_interval_sec=float(self.settings["proactiveIntervalSec"]),
             )
@@ -162,20 +170,34 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
                 self.settings.get("host") != prev_host
                 or self.settings.get("port") != prev_port
             )
-            if addr_changed and self.server.is_running:
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    return
-                if self._restart_task is not None and not self._restart_task.done():
-                    self._restart_task.cancel()
-                self._restart_task = loop.create_task(self._restart_server())
+            if addr_changed and (self._running or self.server.is_running):
+                self.schedule_lifecycle(self._apply_address_change())
 
-    async def _restart_server(self) -> None:
+    async def _apply_address_change(self) -> None:
+        """Restart the underlying WebSocket server under the shared lifecycle lock (no self-await)."""
         async with self._get_lifecycle_lock():
-            if self._running and self.enabled:
-                await self.stop()
-                await self.start()
+            should_run = bool(
+                self.enabled and self.hooks is not None and self.hooks.studio_started
+            )
+            if self.server is None:
+                return
+            if self.server.is_running:
+                await self.server.stop()
+            self._running = False
+            if not should_run:
+                return
+            host = str(self.settings.get("host") or DEFAULT_HOST)
+            if host != "127.0.0.1":
+                host = "127.0.0.1"
+            port = int(self.settings.get("port", DEFAULT_PORT))
+            try:
+                await self.server.start(host=host, port=port)
+            except Exception as exc:
+                self._running = False
+                self.last_lifecycle_error = f"{exc.__class__.__name__}: {exc}"
+                raise
+            self._running = True
+            self.last_lifecycle_error = ""
 
     async def start(self) -> None:
         """Start the local Neuro SDK WebSocket server on loopback."""
@@ -188,6 +210,7 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
         port = int(self.settings.get("port", DEFAULT_PORT))
         self.server.configure(
             action_timeout_sec=float(self.settings["actionTimeoutSec"]),
+            decision_timeout_sec=float(self.settings["decisionTimeoutSec"]),
             proactive=bool(self.settings["proactive"]),
             proactive_interval_sec=float(self.settings["proactiveIntervalSec"]),
         )
@@ -195,10 +218,6 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
 
     async def stop(self) -> None:
         """Stop the local Neuro SDK WebSocket server and release all active tasks."""
-        if self._restart_task is not None and not self._restart_task.done():
-            self._restart_task.cancel()
-            await asyncio.gather(self._restart_task, return_exceptions=True)
-            self._restart_task = None
         if self.server is not None:
             await self.server.stop()
 
@@ -231,6 +250,9 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
         self.emit_game_event(event)
 
     def _handle_game_force(self, game: str, force: PendingForce) -> None:
+        # Never copy ephemeral force query/state into a commentary event that outlives the force.
+        if force.ephemeral_context:
+            return
         urgency = PRIORITY_TO_URGENCY.get(force.priority, "low")
         q_prio = PRIORITY_TO_QUEUE_PRIORITY.get(force.priority, 1)
         speak = "silent" if force.silent else "maybe"
@@ -360,7 +382,7 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
             raise ValueError("Hikari AI gateway is unavailable for structured Neuro SDK decision")
 
         if chosen_spec is not None:
-            param_schema = strip_unsupported_schema_keywords(chosen_spec.schema or {"type": "object"})
+            param_schema = chosen_spec.schema or {"type": "object"}
             instruction = (
                 f"Generate valid JSON parameters for action '{chosen_spec.name}' in {game}. "
                 f"Action description: {chosen_spec.description}. "

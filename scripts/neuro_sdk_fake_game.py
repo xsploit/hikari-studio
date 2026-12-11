@@ -136,9 +136,6 @@ class FakeNeuroGameClient:
     async def send_speech_ended(self, line_id: str) -> None:
         await self.send_command("speech/ended", {"id": line_id})
 
-    async def send_shutdown_ready(self) -> None:
-        await self.send_command("shutdown/ready")
-
     async def recv_message(self, *, timeout: float = 3.0) -> dict[str, Any]:
         assert self._ws is not None, "Client is not connected"
         raw = await asyncio.wait_for(self._ws.recv(), timeout=timeout)
