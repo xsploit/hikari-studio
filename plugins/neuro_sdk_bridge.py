@@ -117,6 +117,7 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
         super().__init__()
         self.decider: DecideCallback | None = None
         self.server: NeuroSdkServer | None = None
+        self._bound_requested_addr: tuple[str, int] | None = None
 
     def set_decider(self, decider: DecideCallback | None) -> None:
         """Inject a custom async decider ``(game, state, query, actions, context_tail, last_failure) -> (name, data)``."""
@@ -151,12 +152,34 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
             proactive_interval_sec=float(self.settings["proactiveIntervalSec"]),
         )
 
+    def _desired_addr(self) -> tuple[str, int]:
+        host = str(self.settings.get("host") or DEFAULT_HOST)
+        if host != "127.0.0.1":
+            host = "127.0.0.1"
+        return host, int(self.settings.get("port", DEFAULT_PORT))
+
+    def needs_restart(self) -> bool:
+        """Return True when the bound address differs from the latest desired host/port."""
+        return self._bound_requested_addr != self._desired_addr()
+
+    def status(self) -> dict[str, Any]:
+        """Return bridge listener status and last bind/lifecycle error for PluginManager metadata."""
+        host, configured_port = self._desired_addr()
+        return {
+            "enabled": bool(self.enabled),
+            "listening": self.is_listening,
+            "host": self.bound_host or host,
+            "port": self.bound_port,
+            "configuredPort": configured_port,
+            "connectedGames": self.server.connected_games if self.server is not None else [],
+            "lastError": self.last_lifecycle_error,
+        }
+
     def on_settings_changed(self, patch: dict[str, Any]) -> None:
         clean = sanitize_neuro_settings(patch, self.settings)
         if not clean:
             return
-        prev_host = self.settings.get("host", DEFAULT_HOST)
-        prev_port = self.settings.get("port", DEFAULT_PORT)
+        prev_addr = self._desired_addr()
         self.settings.update(clean)
 
         if self.server is not None:
@@ -166,48 +189,16 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
                 proactive=bool(self.settings["proactive"]),
                 proactive_interval_sec=float(self.settings["proactiveIntervalSec"]),
             )
-            addr_changed = (
-                self.settings.get("host") != prev_host
-                or self.settings.get("port") != prev_port
-            )
-            if addr_changed and (self._running or self.server.is_running):
-                self.schedule_lifecycle(self._apply_address_change())
-
-    async def _apply_address_change(self) -> None:
-        """Restart the underlying WebSocket server under the shared lifecycle lock (no self-await)."""
-        async with self._get_lifecycle_lock():
-            should_run = bool(
-                self.enabled and self.hooks is not None and self.hooks.studio_started
-            )
-            if self.server is None:
-                return
-            if self.server.is_running:
-                await self.server.stop()
-            self._running = False
-            if not should_run:
-                return
-            host = str(self.settings.get("host") or DEFAULT_HOST)
-            if host != "127.0.0.1":
-                host = "127.0.0.1"
-            port = int(self.settings.get("port", DEFAULT_PORT))
-            try:
-                await self.server.start(host=host, port=port)
-            except Exception as exc:
-                self._running = False
-                self.last_lifecycle_error = f"{exc.__class__.__name__}: {exc}"
-                raise
-            self._running = True
-            self.last_lifecycle_error = ""
+            addr_changed = self._desired_addr() != prev_addr
+            if addr_changed and self.enabled and self.hooks is not None and self.hooks.studio_started:
+                self.schedule_lifecycle(self._reconcile_lifecycle())
 
     async def start(self) -> None:
         """Start the local Neuro SDK WebSocket server on loopback."""
         if self.server is None:
             self.on_register(self.hooks, self.studio)
         assert self.server is not None
-        host = str(self.settings.get("host") or DEFAULT_HOST)
-        if host != "127.0.0.1":
-            host = "127.0.0.1"
-        port = int(self.settings.get("port", DEFAULT_PORT))
+        host, port = self._desired_addr()
         self.server.configure(
             action_timeout_sec=float(self.settings["actionTimeoutSec"]),
             decision_timeout_sec=float(self.settings["decisionTimeoutSec"]),
@@ -215,9 +206,11 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
             proactive_interval_sec=float(self.settings["proactiveIntervalSec"]),
         )
         await self.server.start(host=host, port=port)
+        self._bound_requested_addr = (host, port)
 
     async def stop(self) -> None:
         """Stop the local Neuro SDK WebSocket server and release all active tasks."""
+        self._bound_requested_addr = None
         if self.server is not None:
             await self.server.stop()
 
@@ -267,6 +260,9 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
         self.emit_game_event(event)
 
     def _handle_action_result(self, game: str, action: InFlightAction, success: bool, message: str) -> None:
+        # Suppress commentary for results tied to an ephemeral force so ephemeral context never leaks.
+        if action.ephemeral_context:
+            return
         text = str(message or "").strip()
         if not text:
             return
