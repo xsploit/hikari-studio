@@ -205,6 +205,7 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
             ensure_memory=AsyncMock(), onair_block=lambda *_a, **_k: "", onair_record=AsyncMock(side_effect=record_onair),
             handle_interrupt=lambda: {"interrupted": False, "spoken": ""}, broadcast_json=AsyncMock(),
             deliver_reply=AsyncMock(side_effect=deliver),
+            spawn=asyncio.ensure_future,                 # (StudioRuntime.spawn: the ledger write runs as its own task)
             memory=SimpleNamespace(close=AsyncMock(), last_recall=[]),
             attach_viewer=lambda *args, **kwargs: None, detach_viewer=lambda _: None,
         )
