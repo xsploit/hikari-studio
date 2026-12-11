@@ -140,6 +140,7 @@ class TwitchSession:
         self._approved_hook_ids: collections.deque[str] = collections.deque(maxlen=128)
         self._inflight_msgs: list[TwitchMessage] = []
         self._inflight_purged_ids: set[int] = set()
+        self._inflight_turn: dict[str, Any] = {}          # the in-flight reply turn's state (audio_started, voiced)
         self._ledger_writes: set[_LedgerWrite] = set()    # ledger rows of recorded replies still being written
         self._worker: asyncio.Task | None = None
         self._channel = ""
@@ -337,9 +338,11 @@ class TwitchSession:
     def clear_pending_replies(self) -> None:
         """The public lanes closed (Personal mode): everything they had is removed - the queue, and the mentions in
         flight right now (in review or synthesis), which are marked like moderator-removed ones so no preemption
-        path re-queues them for when the lanes open again."""
+        path re-queues them for when the lanes open again. A reply that already reached the audience is not purged:
+        it aired, so it stays on the record (and is never re-queued anyway)."""
         self.replies.pending.clear()
-        self._inflight_purged_ids.update(id(m) for m in self._inflight_msgs)
+        if not (self._inflight_turn.get("audio_started") or self._inflight_turn.get("voiced")):
+            self._inflight_purged_ids.update(id(m) for m in self._inflight_msgs)
 
     def _apply_operator_command(self, command: OperatorCommand) -> str:
         """Apply one parsed command. Only parser enum values reach here; the result string is built from enum values
@@ -567,6 +570,7 @@ class TwitchSession:
             self._inflight_msgs[:] = candidates
             self._inflight_purged_ids.clear()
             turn_state: dict[str, Any] = {"audio_started": False, "preempted_before_audio": False, "voiced": False}
+            self._inflight_turn = turn_state
             try:
                 valid, res = await owner.run_stage(
                     asyncio.wait_for(

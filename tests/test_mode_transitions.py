@@ -340,6 +340,28 @@ class ReviewedSeamTests(ModeCase):
         await (await self.client.post("/api/chat", json={"message": "and again"})).json()
         self.assertIn("Fallback co-host line.", seen[0])                # and in the co-host thread
 
+    async def test_a_twitch_reply_that_aired_stays_on_the_record_when_personal_starts_before_it_settles(self):
+        """Her reply to a mention already reached OBS while its reaction decision is still pending; a switch to
+        Personal then purges only replies that have not aired - this one is in the ledger and the reply history."""
+        rt = self.rt
+        ledger = real_ledger(self)
+        await self.set_mode("auto")
+        held = asyncio.Event()
+
+        async def decide(*_a, **_k):
+            await held.wait()                                            # the reaction decision is still pending
+            return Decision(source="user")
+        rt.decide_and_apply = AsyncMock(side_effect=decide)
+        await self.callback(mention("hello?", 45))
+        self.assertTrue(await wait_for(lambda: [m for m in self.obs_speech() if m.get("source") == "twitch"]))
+        self.assertTrue(await wait_for(lambda: not rt.lipsync.is_speaking()))   # heard in full
+        await self.set_mode("personal")
+        held.set()
+        self.assertTrue(await wait_for(lambda: [r[2] for r in ledger_rows(ledger)] == ["Viewer reply here."]),
+                        ledger_rows(ledger))
+        self.assertTrue(any(reply == "Viewer reply here."
+                            for *_h, reply in self.intake.on_clear.__self__.public_history))
+
     async def test_a_time_sensitive_narration_never_blocks_its_own_second_phrase(self):
         """Auto must match integration: while the narrator's first WAV is still loading, its own queued segment
         does not make the voice busy for its second phrase."""
