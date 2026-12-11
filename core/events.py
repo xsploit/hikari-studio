@@ -19,6 +19,7 @@ HOOK_NAMES = (
     "on_ai_reply",            # (ctx, payload: dict[str, Any]) -> None
     "on_external_trigger",    # (ctx, payload: dict[str, Any]) -> dict | None
     "on_twitch_message_approved",  # (ctx, payload: dict[str, Any]) -> None
+    "on_game_event",          # (ctx, event: dict[str, Any]) -> None  (normalized core.game_events dict)
     "on_studio_start",        # (ctx, None) -> None
     "on_studio_stop",         # (ctx, None) -> None
     "on_prompt_context",      # (ctx, payload: dict[str, Any]) -> str | None
@@ -40,6 +41,16 @@ class HookEntry:
 class HookRegistry:
     def __init__(self) -> None:
         self._hooks: dict[str, list[HookEntry]] = {name: [] for name in HOOK_NAMES}
+        self._studio_started: bool = False
+
+    @property
+    def studio_started(self) -> bool:
+        """True between ``on_studio_start`` and ``on_studio_stop`` emissions.
+
+        Lets plugins enabled at runtime (after startup) know whether Studio is already running
+        without starting prematurely during offline discovery or pre-start configuration.
+        """
+        return self._studio_started
 
     def register(self, plugin_id: str, hook_name: str, callback: Callable[..., Any], priority: int = 100) -> HookEntry:
         if hook_name not in self._hooks:
@@ -84,6 +95,10 @@ class HookRegistry:
 
     async def emit_async(self, hook_name: str, ctx: Any, data: Any) -> list[Any]:
         """Async dispatcher for chat, AI reply, and external webhook events."""
+        if hook_name == "on_studio_start":
+            self._studio_started = True
+        elif hook_name == "on_studio_stop":
+            self._studio_started = False
         results = []
         for entry in self._hooks.get(hook_name, ()):
             if not entry.enabled:

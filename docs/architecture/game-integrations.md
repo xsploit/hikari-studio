@@ -25,4 +25,20 @@ game code belongs, so each new game reuses the same pieces instead of bolting on
 ## Event contract
 
 See the docstring in `core/game_events.py`. Build events with `make_event(...)` or `speech_event(...)`
-and pass them to `studio.enqueue_commentary(event)`.
+and pass them to `studio.enqueue_commentary(event)` (or `GameIntegrationPlugin.emit_game_event(event)`).
+
+## Core extension points
+
+To keep game integrations first-class without duplicating boilerplate or modifying `server.py`, core
+provides three small, game-agnostic extension points:
+
+- **`on_game_event` hook (`core/events.py`)**: synchronous notification hook `(ctx, event)` fired whenever
+  a game integration publishes a normalized `core.game_events` dict (including `speak == "silent"` events
+  that are not enqueued for speech). Other plugins can observe game moments without coupling to a specific game.
+- **`HookRegistry.studio_started` (`core/events.py`)**: read-only lifecycle flag set between `on_studio_start`
+  and `on_studio_stop`, so `default_enabled = False` integrations enabled live at runtime know Studio is
+  already running without starting prematurely during discovery.
+- **`GameIntegrationPlugin` (`core/plugins.py`)**: abstract `StudioPlugin` base class (`is_abstract = True`,
+  skipped by auto-discovery) with `default_enabled = False`, automatic `on_studio_start` / `on_studio_stop` /
+  `on_prompt_context` wiring, live toggle handling, `emit_game_event(...)`, and uniform `start()`, `stop()`,
+  `describe()`, and `decide(...)` extension points.

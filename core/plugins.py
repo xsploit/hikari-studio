@@ -4,11 +4,13 @@ Supports live enable/disable, per-plugin configurable settings, and hook introsp
 """
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 from pathlib import Path
 from typing import Any
 
 from .events import HookRegistry
+from .game_events import effective_speak
 
 
 class StudioPlugin:
@@ -35,6 +37,109 @@ class StudioPlugin:
         return dict(self.settings)
 
 
+class GameIntegrationPlugin(StudioPlugin):
+    """Minimal, game-agnostic base class for Hikari Studio game integrations.
+
+    Provides first-class lifecycle and event-contract wiring as defined in
+    ``docs/architecture/game-integrations.md``:
+    - Disabled by default (``default_enabled = False``).
+    - Auto-binds ``on_studio_start``, ``on_studio_stop``, and ``on_prompt_context``.
+    - Supports both normal Studio startup/shutdown and live runtime enable/disable toggles.
+    - Routes normalized ``core.game_events`` dicts through the ``on_game_event`` hook and
+      ``studio.enqueue_commentary`` (never enqueuing ``speak == "silent"`` events as speech).
+    - Defines uniform ``start``, ``stop``, ``decide``, and ``describe`` extension points.
+    """
+
+    is_abstract: bool = True
+    default_enabled: bool = False
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.studio: Any = None
+        self.hooks: HookRegistry | None = None
+        self._running: bool = False
+        self._lifecycle_lock: asyncio.Lock | None = None
+        self._lifecycle_tasks: set[asyncio.Task[Any]] = set()
+
+    def _get_lifecycle_lock(self) -> asyncio.Lock:
+        if self._lifecycle_lock is None:
+            self._lifecycle_lock = asyncio.Lock()
+        return self._lifecycle_lock
+
+    def register(self, hooks: HookRegistry, ctx: Any) -> None:
+        """Bind Studio lifecycle and prompt-context hooks, then invoke ``on_register``."""
+        self.studio = ctx
+        self.hooks = hooks
+        self._running = False
+        self._lifecycle_lock = None
+        hooks.register(self.id, "on_studio_start", self._on_studio_start)
+        hooks.register(self.id, "on_studio_stop", self._on_studio_stop)
+        hooks.register(self.id, "on_prompt_context", self._on_prompt_context)
+        self.on_register(hooks, ctx)
+
+    def on_register(self, hooks: HookRegistry, ctx: Any) -> None:
+        """Optional hook for subclasses to initialize state or bind extra hooks."""
+
+    async def _on_studio_start(self, _ctx: Any = None, _data: Any = None) -> None:
+        async with self._get_lifecycle_lock():
+            if self.enabled and not self._running:
+                await self.start()
+                self._running = True
+
+    async def _on_studio_stop(self, _ctx: Any = None, _data: Any = None) -> None:
+        async with self._get_lifecycle_lock():
+            if self._running:
+                self._running = False
+                await self.stop()
+
+    def on_enabled_changed(self) -> None:
+        """Start or stop live when toggled after ``on_studio_start`` has already fired."""
+        if self.hooks is None or not self.hooks.studio_started:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        coro = self._on_studio_start() if self.enabled else self._on_studio_stop()
+        task = loop.create_task(coro)
+        self._lifecycle_tasks.add(task)
+        task.add_done_callback(self._lifecycle_tasks.discard)
+
+    async def _on_prompt_context(self, _ctx: Any = None, _data: Any = None) -> str:
+        if not self.enabled:
+            return ""
+        result = self.describe()
+        if asyncio.iscoroutine(result):
+            result = await result
+        return str(result or "")
+
+    def emit_game_event(self, event: dict[str, Any], *, enqueue: bool = True) -> bool:
+        """Broadcast a normalized game event to ``on_game_event`` hooks and, unless silent,
+        enqueue it on ``studio.enqueue_commentary``. Returns True iff commentary enqueued it."""
+        if self.hooks is not None:
+            self.hooks.emit_sync("on_game_event", self.studio, event)
+        if not enqueue or effective_speak(event) == "silent":
+            return False
+        enqueue_fn = getattr(self.studio, "enqueue_commentary", None)
+        if not callable(enqueue_fn):
+            return False
+        return bool(enqueue_fn(event))
+
+    async def start(self) -> None:
+        """Start the game integration (open sockets, servers, or background loops)."""
+
+    async def stop(self) -> None:
+        """Stop the game integration and release sockets, tasks, and transient state."""
+
+    def describe(self) -> str:
+        """Return a short plain-language or JSON context fragment for Hikari's chat prompt."""
+        return ""
+
+    async def decide(self, *args: Any, **kwargs: Any) -> Any:
+        """Choose a legal in-game action using Hikari's decision path."""
+        raise NotImplementedError
+
+
 class PluginManager:
     def __init__(self, plugins_dir: Path, hooks: HookRegistry) -> None:
         self.plugins_dir = plugins_dir
@@ -59,7 +164,12 @@ class PluginManager:
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             for attr in vars(mod).values():
-                if isinstance(attr, type) and issubclass(attr, StudioPlugin) and attr is not StudioPlugin:
+                if (
+                    isinstance(attr, type)
+                    and issubclass(attr, StudioPlugin)
+                    and attr is not StudioPlugin
+                    and not attr.__dict__.get("is_abstract", False)
+                ):
                     inst = attr()
                     st = saved_states.get(inst.id, {})
                     if "enabled" in st:
