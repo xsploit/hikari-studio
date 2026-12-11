@@ -46,6 +46,7 @@ from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 import server  # noqa: E402
 from core.config import ConfigStore  # noqa: E402
 from modules import http_pool  # noqa: E402
+from modules import narrator_reactor  # noqa: E402
 from modules.ai_companion import AICompanion  # noqa: E402
 from modules.decision_engine import Decision  # noqa: E402
 from modules.lipsync import LiveLipSyncEngine  # noqa: E402
@@ -578,6 +579,24 @@ async def rehearsal(tmp: Path) -> None:
             check("6r. both attempts banned: the line is dropped silently (two generations, no audio, no line)",
                   len(cloud.chat) - n_chat == 2 and len(cloud.tts) == n_tts and len(rt.onair_lines) == n_lines,
                   f"gens={len(cloud.chat) - n_chat} tts={len(cloud.tts) - n_tts}")
+            # an allowed opening, then a banned phrase once she is audible: the line ends there, no retry, and only
+            # the voiced prefix is recorded (on-air ledger and the reactor's repeat memory)
+            await wait_for(lambda: rt._chat_turn is None and not rt.lipsync.is_speaking(), 8.0)
+            n_chat, n_tts, n_lines = len(cloud.chat), len(cloud.tts), len(rt.onair_lines)
+            cloud.scripts["event"] = ["The depot ", "is mine. ", "And ", "so ", "is ", "the ", "bridge, ", "and ",
+                                      "the ", "tank. ", "Bold move, ", "chat. "]
+            rt.enqueue_commentary(dict(lost, kind="objective_held", expires_at=time.monotonic() + 30,
+                                       facts={"event": "objective_held", "objective": "Hold the bridge"}))
+            ok = await wait_for(lambda: len(rt.onair_lines) > n_lines, 10.0)
+            said = rt.onair_lines[-1][1] if ok else ""
+            memory = list(getattr(rt.narrator, "_lines", []))
+            check("6r. a banned later phrase ends the line there: one generation, no retry, nothing banned voiced",
+                  ok and "depot" in said and "bold" not in said.lower() and len(cloud.chat) - n_chat == 1
+                  and not any("bold" in str(t.get("text") or "").lower() for t in cloud.tts[n_tts:]),
+                  f"{said!r} gens={len(cloud.chat) - n_chat}")
+            check("6r. only the voiced prefix is recorded (ledger and repeat memory)",
+                  memory and memory[-1] == narrator_reactor.normalize(said) and "bold" not in memory[-1],
+                  f"{memory[-1:]} vs {said!r}")
             cloud.scripts.pop("event", None)
             cloud.scripts.pop("nudged", None)
 
