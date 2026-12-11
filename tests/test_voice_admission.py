@@ -396,47 +396,93 @@ class SameTickAdmissionTests(AppCase):
 
 
 class QueuedPlayerGapTests(AppCase):
-    async def test_queued_public_wav_with_quiet_lipsync(self):
-        """CURRENT BEHAVIOUR (review section 5, queued-player gap): a public SegmentPlayer whose next WAV is
-        still loading has queued work but no audible lip-sync and no turn owner. The host mic does not stop it
-        (stop_twitch_voice's playback path requires audible lip-sync), so the stale public line starts after the
-        host began speaking; and the public busy check ignores the queued work, so a viewer reply claims the
-        lane at the same time."""
+    """Fixed race 2 (was CURRENT BEHAVIOUR): a public SegmentPlayer whose next WAV is still loading has queued
+    work but no audible lip-sync and no turn owner."""
+
+    async def queued_public_line(self, name: str, text: str):
         rt = self.rt
-        wav = write_wav(self.ai.tmp / "queued_public.wav")
+        wav = write_wav(self.ai.tmp / name)
         rt.lipsync.hold[wav.name] = threading.Event()
         player = rt.new_segment_player(source="twitch")
-        player.push_wav(wav, "An old public line.")
+        player.push_wav(wav, text)
         player.close()
         self.assertTrue(await wait_for(lambda: wav.name in rt.lipsync.loading))
         self.assertFalse(player.task.done())
         self.assertEqual(player.remaining(), 0.0)
         self.assertFalse(rt.lipsync.is_speaking())
+        return wav, player
 
+    async def test_host_mic_flushes_a_queued_public_wav(self):
+        rt = self.rt
+        wav, player = await self.queued_public_line("queued_public.wav", "An old public line.")
         ws = await self.client.ws_connect("/ws")
         await ws.send_json({"type": "host_mic", "active": True})
-        await asyncio.sleep(0.1)
-        self.assertEqual([m for m in rt.studio.got if m.get("type") == "interrupt"], [],
-                         "the host mic did not stop the queued public line")
+        self.assertTrue(await wait_for(lambda: [m for m in rt.studio.got if m.get("type") == "interrupt"]),
+                        "the host mic stops the queued public line")
+        self.assertTrue(await wait_for(lambda: player.task.done()))
         rt.lipsync.hold[wav.name].set()
-        self.assertTrue(await wait_for(lambda: ("twitch", "An old public line.") in rt.speeches()),
-                        "the stale public line played while the host mic was open")
+        await asyncio.sleep(0.4)
+        self.assertNotIn(("twitch", "An old public line."), rt.speeches())
+        self.assertFalse(rt.lipsync.is_speaking())
         await ws.send_json({"type": "host_mic", "active": False})
         await ws.close()
+
+    async def test_viewer_reply_waits_for_a_queued_public_wav(self):
+        rt = self.rt
+        wav, player = await self.queued_public_line("queued_public_2.wav", "Another queued line.")
+        self.assertTrue(rt.voice.public_voice_busy())
+        await self.callback(mention("you there?", 3))
+        await asyncio.sleep(0.5)
+        self.assertEqual([g for g in self.ai.generations if g[0] == "twitch"], [], "no reply over the queued line")
+        rt.lipsync.hold[wav.name].set()
+        self.assertTrue(await wait_for(lambda: ("twitch", "Viewer reply here.") in rt.speeches(), 8.0),
+                        rt.speeches())
+        sources = [text for _, text in rt.speeches()]
+        self.assertEqual(sources[:2], ["Another queued line.", "Viewer reply here."])
+
+    async def test_a_playing_segment_is_no_longer_unplayed(self):
+        rt = self.rt
+        player = rt.new_segment_player(source="twitch")
+        player.push_wav(write_wav(self.ai.tmp / "long.wav", seconds=1.0), "A longer public line.")
+        player.push_wav(write_wav(self.ai.tmp / "second.wav", seconds=2.0), "And a second.")
+        player.close()
+        self.assertTrue(player.has_unplayed())
+        self.assertTrue(await wait_for(lambda: ("twitch", "A longer public line.") in rt.speeches()))
+        self.assertTrue(player.has_unplayed())             # the second segment still waits its turn
+        self.assertTrue(await wait_for(lambda: ("twitch", "And a second.") in rt.speeches()))
+        self.assertFalse(player.task.done())                # still playing the last segment
+        self.assertFalse(player.has_unplayed())
+
+    async def test_host_activity_leaves_a_private_owner_alone_over_a_queued_public_wav(self):
+        """A private turn owns the conversation while an older public line is still queued: host activity must not
+        fire an interrupt that would cut the private owner's reply."""
+        rt = self.rt
+        wav, player = await self.queued_public_line("queued_under_private.wav", "A queued public line.")
+        private = server.ChatTurn()
+        rt._chat_turn = private
+        try:
+            await rt.voice.stop_public_voice()
+            self.assertEqual([m for m in rt.studio.got if m.get("type") == "interrupt"], [])
+            self.assertFalse(private.barged)
+            self.assertTrue(player.has_unplayed())
+        finally:
+            private.finish()
+            rt._chat_turn = None
+            rt.lipsync.hold[wav.name].set()
         self.assertTrue(await wait_for(lambda: player.task.done()))
 
-        # the busy check ignores queued player work: with a second queued line, a viewer reply is admitted
-        wav2 = write_wav(self.ai.tmp / "queued_public_2.wav")
-        rt.lipsync.hold[wav2.name] = threading.Event()
-        player2 = rt.new_segment_player(source="twitch")
-        player2.push_wav(wav2, "Another queued line.")
-        player2.close()
-        self.assertTrue(await wait_for(lambda: wav2.name in rt.lipsync.loading))
-        await self.callback(mention("you there?", 3))
-        self.assertTrue(await wait_for(lambda: ("twitch", "you there?") in [
-            (lane, text.split(": ", 1)[-1].replace("@hikari ", "")) for lane, text in self.ai.generations]),
-            self.ai.generations)
-        rt.lipsync.hold[wav2.name].set()
+    async def test_host_activity_never_flushes_a_private_queued_wav(self):
+        rt = self.rt
+        wav = write_wav(self.ai.tmp / "queued_private.wav")
+        rt.lipsync.hold[wav.name] = threading.Event()
+        player = rt.new_segment_player()                  # private reply (no public source)
+        player.push_wav(wav, "A private line.")
+        player.close()
+        self.assertTrue(await wait_for(lambda: wav.name in rt.lipsync.loading))
+        await rt.voice.stop_public_voice()
+        self.assertEqual([m for m in rt.studio.got if m.get("type") == "interrupt"], [])
+        rt.lipsync.hold[wav.name].set()
+        self.assertTrue(await wait_for(lambda: ("", "A private line.") in rt.speeches()))
 
 
 class DelayedWavAcrossBargeTests(AppCase):

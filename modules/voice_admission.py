@@ -186,7 +186,14 @@ class VoiceAdmission:
         turn = getattr(self._rt, "_chat_turn", None)
         lip = getattr(self._rt, "lipsync", None)
         return bool(not self.public_lanes_open() or self.host_voice_busy()
-                    or (turn and turn.active and turn is not owner) or (lip and lip.is_speaking()))
+                    or (turn and turn.active and turn is not owner) or (lip and lip.is_speaking())
+                    or self._queued_segments())
+
+    def _queued_segments(self) -> bool:
+        """A reply's next segment is queued or its WAV still loading (lip-sync quiet in the gap)."""
+        player = getattr(self._rt, "_segment_player", None)
+        unplayed = getattr(player, "has_unplayed", None)
+        return bool(callable(unplayed) and unplayed())
 
     # ------------------------------------------------------------------ ownership
     def admit_private_turn(self) -> tuple[ChatTurn, ChatTurn | None, dict[str, Any] | None]:
@@ -236,8 +243,9 @@ class VoiceAdmission:
 
     async def stop_public_voice(self) -> None:
         """Host activity: stop public speech. A narration line still in preparation (not holding the voice) is
-        only barged (clear-prep); a public turn that owns the voice, or public audio that is audibly playing with
-        no other owner, is interrupted like a barge-in (full stop). Private speech is never touched here."""
+        only barged (clear-prep); a public turn that owns the voice, or public audio with no other owner that is
+        audibly playing or still queued / loading its next WAV, is interrupted like a barge-in (full stop). Private
+        speech, and a private owner's turn, are never touched here."""
         rt = self._rt
         current = getattr(rt, "_chat_turn", None)
         speech = getattr(rt, "_active_speech", None) or {}
@@ -247,9 +255,11 @@ class VoiceAdmission:
         player = getattr(rt, "_segment_player", None)
         public_stream = (player is not None and getattr(player, "public", False)
                          and (player.remaining() > 0.05 or not player.task.done()))
-        playing = ((speech.get("source") in PUBLIC_LANES or public_stream)
-                   and (current is None or current is twitch_turn or current is commentary_turn)
-                   and rt.lipsync.is_speaking())
+        public_owner = current is None or current is twitch_turn or current is commentary_turn
+        # audible public speech, or a public reply whose next WAV is queued / still loading (quiet lip-sync)
+        playing = public_owner and (
+            ((speech.get("source") in PUBLIC_LANES or public_stream) and rt.lipsync.is_speaking())
+            or (public_stream and callable(getattr(player, "has_unplayed", None)) and player.has_unplayed()))
         if queued_comm and current is not commentary_turn:
             commentary_turn.barge()
             queued_comm = False

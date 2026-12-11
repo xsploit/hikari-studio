@@ -676,6 +676,7 @@ class SegmentPlayer:
         self._timeline: list[list[Any]] = []
         self.reply_emote: str | None = None      # the viewer turn's on_reply wave, fired with her first audio
         self._audible = False                    # some audio of this reply really started playing
+        self._unplayed = 0                       # queued segments (waiting or loading) that have not started yet
         self.task = runtime.spawn(self._run())
 
     def _voice_expected(self) -> bool:
@@ -706,6 +707,7 @@ class SegmentPlayer:
             clean = clean_for_speech(text)
             self._all_texts.append(clean)
             self._wavs.add(wav.name)
+            self._unplayed += 1
             self.q.put_nowait((wav, clean))
 
     async def push_stream(self, _idx: int, text: str, rate: int, chunks: Any) -> None:
@@ -805,6 +807,7 @@ class SegmentPlayer:
             self._all_texts.append(clean)
             if wav is not None:
                 self._wavs.add(wav.name)
+            self._unplayed += 1
             self.q.put_nowait((wav, clean))
 
     def snapshot_progress(self) -> tuple[str, str]:
@@ -862,6 +865,11 @@ class SegmentPlayer:
     def remaining(self) -> float:
         return max(0.0, self.end_at - time.monotonic())
 
+    def has_unplayed(self) -> bool:
+        """A queued segment has not started playing yet (waiting its turn or its WAV still loading): lip-sync can
+        be quiet while this reply still holds the voice."""
+        return self._unplayed > 0 and not self.task.done()
+
     async def _run(self) -> None:
         try:
             while True:
@@ -889,6 +897,7 @@ class SegmentPlayer:
                         return                   # interrupted while decoding in worker thread
                     audio_url = f"/uploads/audio/{wav.name}"
                 now = time.monotonic()
+                self._unplayed = max(0, self._unplayed - 1)   # this segment is playing now (before any await)
                 self._cur_text, self._cur_start, self._cur_dur = text, now, dur
                 self.end_at = now + dur + self.GAP_SEC
                 self.rt._subtitle = text
