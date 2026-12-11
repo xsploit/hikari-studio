@@ -1442,6 +1442,50 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
         self.assertEqual(speech[0]["facts"]["text"], "Play a card.")
         self.assertEqual(speech[1]["facts"]["text"], "The lantern flickers.")
 
+    def test_an_action_result_in_personal_is_still_recorded_as_a_game_fact(self) -> None:
+        """Game results are public whatever the mode: in Personal the narrator refuses the result (it is not voiced),
+        but it is recorded like an ET map result, so a later public prompt has it."""
+        class PersonalStudio(FakeStudio):
+            def __init__(self) -> None:
+                super().__init__()
+                self.facts: list[str] = []
+
+            def enqueue_commentary(self, event: dict[str, Any]) -> bool:
+                self.enqueued.append(event)
+                return False                                     # Personal: no public lane takes it
+
+            def record_round_result(self, sentence: str) -> None:
+                self.facts.append(sentence)
+
+        studio = PersonalStudio()
+        hooks, pm, plugin = _load_bridge(studio)
+        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
+        pm.set_enabled("neuro_sdk_bridge", True)
+
+        async def fake_decider(_game, _state, _query, actions, _context_tail, _last_failure):
+            return actions[0].name, {}
+
+        plugin.set_decider(fake_decider)
+
+        async def go() -> None:
+            await hooks.emit_async("on_studio_start", studio, None)
+            try:
+                async with FakeNeuroGameClient(f"ws://127.0.0.1:{plugin.bound_port}", game="Inscryption") as game:
+                    await game.send_startup()
+                    await game.recv_message()
+                    await game.register_actions([{"name": "ring_bell", "description": "End turn"}])
+                    await game.force_actions("Your turn", ["ring_bell"])
+                    act = await game.recv_action()
+                    await game.send_action_result(act["data"]["id"], success=True, message="The bell rang; Leshy lost a candle.")
+                    self.assertTrue(await wait_until(lambda: bool(studio.facts)))
+            finally:
+                await hooks.emit_async("on_studio_stop", studio, None)
+
+        run(go())
+        self.assertEqual(len(studio.facts), 1, studio.facts)
+        self.assertIn("The bell rang; Leshy lost a candle.", studio.facts[0])
+        self.assertIn("Inscryption", studio.facts[0])
+
     def test_default_decide_reuses_hikari_decision_engine_and_gateway(self) -> None:
         studio = FakeStudio()
         studio.decisions = SimpleNamespace(

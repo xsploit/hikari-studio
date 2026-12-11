@@ -1,9 +1,10 @@
 """Public sink: the one place that decides what is published - the OBS voice, the on-air ledger, a public prompt.
 
 Audience follows the KIND of source, not the mode something arrived in:
-* public whatever the mode: Twitch chat, game events and results, her own on-air replies - no stamp needed;
-* private unless captured in Stream: the host's words (chat, mic transcripts), screen frames and Watch / Screen
-  Vision descriptions, private notes / history / recall. These carry a ``Provenance`` stamped at capture.
+* public whatever the mode: Twitch chat, game events and results, her own on-air replies, and a Gameplay Vision
+  description of the OBS game source (viewers already see that window) - no stamp needed;
+* private unless captured in Stream: the host's words (chat, mic transcripts), frames of the host's desktop and Watch /
+  Screen Vision descriptions, private notes / history / recall. These carry a ``Provenance`` stamped at capture.
 
 * **One mode epoch.** Every Studio mode change goes through ``ModeEpochs.switch`` (one step, one lock), recording
   which lanes it closed. A stamp is *live* while no later epoch closed its lane: a switch - or a bounce - between
