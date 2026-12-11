@@ -1,41 +1,44 @@
-"""Pure Neuro SDK WebSocket protocol, session state, schema validation, and server.
+"""Pure Neuro SDK WebSocket protocol, session state, deterministic schema validation, and server.
 
 Implements the server (AI) side of the official VedalAI Neuro SDK protocol
-(``API/SPECIFICATION.md`` and selected ``API/PROPOSALS.md`` messages) with no
-dependency on Hikari Studio internals so every protocol rule can be tested in
-isolation.
+(``API/SPECIFICATION.md``) with no dependency on Hikari Studio internals so every
+protocol rule and safety bound can be tested in isolation.
 """
 from __future__ import annotations
 
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+from http import HTTPStatus
 import json
 import math
-import re
 import time
 from typing import Any, Awaitable, Callable
 import uuid
 
-from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.asyncio.server import Request, Response, Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
-
-try:
-    import jsonschema as _jsonschema  # type: ignore[import-untyped]
-    HAS_JSONSCHEMA = True
-except ImportError:
-    _jsonschema = None
-    HAS_JSONSCHEMA = False
 
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 DEFAULT_ACTION_TIMEOUT_SEC = 20.0
+DEFAULT_DECISION_TIMEOUT_SEC = 15.0
 DEFAULT_PROACTIVE_INTERVAL_SEC = 15.0
+DEFAULT_SPEECH_EXPIRY_SEC = 30.0
 DEFAULT_MAX_FORCE_ATTEMPTS = 3
-DEFAULT_CONTEXT_LOG_LIMIT = 50
 DEFAULT_CHARACTER_ID = "hikari"
 DEFAULT_DISPLAY_NAME = "Hikari"
+
+# Safety bounds
+MAX_WS_MESSAGE_BYTES = 256 * 1024
+MAX_JSON_DEPTH = 32
+MAX_SCHEMA_DEPTH = 8
+MAX_ACTIONS_PER_GAME = 64
+MAX_CONTEXT_LOG = 50
+MAX_CONTEXT_MESSAGE_CHARS = 4000
+MAX_ACTIVE_SPEECH_LINES = 16
+MAX_RETAINED_SESSIONS = 16
 
 FORCE_PRIORITIES: tuple[str, ...] = ("low", "medium", "high", "critical")
 SPEECH_REPLY_MODES: tuple[str, ...] = ("never", "maybe", "always")
@@ -54,41 +57,32 @@ PRIORITY_TO_QUEUE_PRIORITY: dict[str, int] = {
     "critical": 4,
 }
 
-# Exact list of JSON Schema keywords noted as unsupported in VedalAI/neuro-sdk API/SPECIFICATION.md.
-UNSUPPORTED_SCHEMA_KEYWORDS: frozenset[str] = frozenset({
-    "$anchor",
-    "$comment",
-    "$defs",
-    "$dynamicAnchor",
-    "$dynamicRef",
-    "$id",
-    "$ref",
-    "$schema",
-    "$vocabulary",
+# Every supported constraint keyword is validated at registration AND strictly enforced on payloads.
+# Regex `pattern` is intentionally omitted to avoid unbounded backtracking on the event loop.
+SUPPORTED_SCHEMA_KEYWORDS: frozenset[str] = frozenset({
+    "type",
+    "properties",
+    "required",
     "additionalProperties",
-    "allOf",
-    "anyOf",
-    "contentEncoding",
-    "contentMediaType",
-    "contentSchema",
-    "dependentRequired",
-    "dependentSchemas",
-    "deprecated",
-    "description",
-    "else",
-    "if",
-    "maxProperties",
-    "minProperties",
-    "multipleOf",
-    "not",
-    "oneOf",
-    "patternProperties",
-    "readOnly",
-    "then",
-    "title",
-    "unevaluatedItems",
-    "unevaluatedProperties",
-    "writeOnly",
+    "enum",
+    "const",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "items",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+})
+
+# Non-constraining metadata annotations permitted in schemas (never alter validation outcome).
+ANNOTATION_SCHEMA_KEYWORDS: frozenset[str] = frozenset({"description", "title"})
+
+_VALID_JSON_TYPES: frozenset[str] = frozenset({
+    "object", "string", "integer", "number", "boolean", "array", "null",
 })
 
 
@@ -102,7 +96,6 @@ class ActionSpec:
     name: str
     description: str
     schema: dict[str, Any] | None = None
-    unsupported_keywords: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -131,7 +124,7 @@ class PendingForce:
 
 @dataclass
 class InFlightAction:
-    """An ``action`` message sent to a game awaiting its matching ``action/result``."""
+    """The single outstanding ``action`` awaiting its matching ``action/result``."""
     action_id: str
     game: str
     name: str
@@ -165,67 +158,90 @@ class ClientMessage:
 
 
 # ---------------------------------------------------------------------------
-# JSON Schema helpers (Neuro SDK supported subset)
+# Deterministic JSON Schema validator (single built-in implementation)
 # ---------------------------------------------------------------------------
 
-def find_unsupported_schema_keywords(schema: Any) -> list[str]:
-    """Return sorted unique unsupported JSON Schema keywords used in ``schema``.
-
-    Keys inside ``properties`` are field names, not schema keywords, and are never flagged.
-    """
-    found: set[str] = set()
-
-    def _walk(node: Any) -> None:
-        if not isinstance(node, dict):
-            return
-        for key, value in node.items():
-            if key in UNSUPPORTED_SCHEMA_KEYWORDS:
-                found.add(key)
-            if key == "properties" and isinstance(value, dict):
-                for prop_schema in value.values():
-                    _walk(prop_schema)
-            elif key == "items":
-                if isinstance(value, dict):
-                    _walk(value)
-                elif isinstance(value, list):
-                    for item in value:
-                        _walk(item)
-            elif isinstance(value, dict) and key not in ("const",):
-                _walk(value)
-            elif isinstance(value, list) and key in ("allOf", "anyOf", "oneOf", "prefixItems"):
-                for item in value:
-                    _walk(item)
-
-    _walk(schema)
-    return sorted(found)
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
 
 
-def strip_unsupported_schema_keywords(schema: dict[str, Any]) -> dict[str, Any]:
-    """Return a deep copy of ``schema`` restricted to the Neuro SDK's supported keyword subset."""
-    def _clean(node: dict[str, Any]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key, value in node.items():
-            if key in UNSUPPORTED_SCHEMA_KEYWORDS:
-                continue
-            if key == "properties" and isinstance(value, dict):
-                out[key] = {
-                    str(prop_name): (_clean(prop_schema) if isinstance(prop_schema, dict) else prop_schema)
-                    for prop_name, prop_schema in value.items()
-                }
-            elif key == "items" and isinstance(value, dict):
-                out[key] = _clean(value)
-            else:
-                out[key] = value
-        return out
+def _is_non_neg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
-    return _clean(schema)
+
+def _validate_schema_node(node: Any, depth: int = 0) -> tuple[bool, str | None]:
+    if depth > MAX_SCHEMA_DEPTH:
+        return False, f"Action schema exceeds max depth {MAX_SCHEMA_DEPTH}"
+    if not isinstance(node, dict):
+        return False, "Schema node must be a JSON object"
+
+    for key in node:
+        if key not in SUPPORTED_SCHEMA_KEYWORDS and key not in ANNOTATION_SCHEMA_KEYWORDS:
+            return False, f"Unsupported JSON schema keyword: '{key}'"
+
+    for ann in ANNOTATION_SCHEMA_KEYWORDS:
+        if ann in node and not isinstance(node[ann], str):
+            return False, f"Schema annotation '{ann}' must be a string"
+
+    if "type" in node:
+        t = node["type"]
+        if isinstance(t, str):
+            if t not in _VALID_JSON_TYPES:
+                return False, f"Unknown JSON schema type '{t}'"
+        elif isinstance(t, list) and t and all(isinstance(x, str) and x in _VALID_JSON_TYPES for x in t):
+            pass
+        else:
+            return False, "Schema 'type' must be a valid JSON type name or non-empty list of type names"
+
+    if "properties" in node:
+        props = node["properties"]
+        if not isinstance(props, dict):
+            return False, "Schema 'properties' must be an object"
+        for prop_schema in props.values():
+            ok, err = _validate_schema_node(prop_schema, depth + 1)
+            if not ok:
+                return False, err
+
+    if "required" in node:
+        req = node["required"]
+        if not isinstance(req, list) or not all(isinstance(item, str) for item in req):
+            return False, "Schema 'required' must be a list of strings"
+
+    if "additionalProperties" in node and not isinstance(node["additionalProperties"], bool):
+        return False, "Schema 'additionalProperties' must be a boolean"
+
+    if "enum" in node:
+        if not isinstance(node["enum"], list) or not node["enum"]:
+            return False, "Schema 'enum' must be a non-empty list"
+
+    for num_key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+        if num_key in node and not _is_finite_number(node[num_key]):
+            return False, f"Schema '{num_key}' must be a finite number"
+
+    for int_key in ("minLength", "maxLength", "minItems", "maxItems"):
+        if int_key in node and not _is_non_neg_int(node[int_key]):
+            return False, f"Schema '{int_key}' must be a non-negative integer"
+
+    if "uniqueItems" in node and not isinstance(node["uniqueItems"], bool):
+        return False, "Schema 'uniqueItems' must be a boolean"
+
+    if "items" in node:
+        ok, err = _validate_schema_node(node["items"], depth + 1)
+        if not ok:
+            return False, err
+
+    return True, None
 
 
 def validate_action_schema(schema: Any) -> tuple[bool, str | None]:
-    """Validate an action's registration schema against the Neuro SDK rules.
+    """Validate an action's registration schema.
 
-    Empty or omitted schemas are valid (parameterless actions). Non-empty schemas must be
-    dicts of ``type: "object"``.
+    Empty/omitted schemas are valid (parameterless actions). Non-empty schemas must be
+    ``type: "object"`` and contain only supported/enforced keywords.
     """
     if schema is None or schema == {}:
         return True, None
@@ -233,15 +249,7 @@ def validate_action_schema(schema: Any) -> tuple[bool, str | None]:
         return False, "Action schema must be a JSON object"
     if schema.get("type") != "object":
         return False, "Action schema root type must be 'object'"
-    props = schema.get("properties")
-    if props is not None:
-        if not isinstance(props, dict) or not all(isinstance(v, dict) for v in props.values()):
-            return False, "Action schema 'properties' must map field names to schema objects"
-    req = schema.get("required")
-    if req is not None:
-        if not isinstance(req, list) or not all(isinstance(item, str) for item in req):
-            return False, "Action schema 'required' must be a list of strings"
-    return True, None
+    return _validate_schema_node(schema, depth=0)
 
 
 def _is_json_type(value: Any, expected: str) -> bool:
@@ -252,22 +260,18 @@ def _is_json_type(value: Any, expected: str) -> bool:
     if expected == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected == "number":
-        return (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(float(value))
-        )
+        return _is_finite_number(value)
     if expected == "string":
         return isinstance(value, str)
     if expected == "array":
         return isinstance(value, list)
     if expected == "object":
         return isinstance(value, dict)
-    return True
+    return False
 
 
 def _json_equal(a: Any, b: Any) -> bool:
-    """JSON-typed equality where ``True != 1`` and ``False != 0``."""
+    """Strict JSON-typed equality where ``True != 1`` and ``False != 0``."""
     if isinstance(a, bool) != isinstance(b, bool):
         return False
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
@@ -281,96 +285,79 @@ def _json_equal(a: Any, b: Any) -> bool:
     return a == b
 
 
-def validate_action_data_minimal(schema: dict[str, Any], value: Any, path: str = "$") -> tuple[bool, str | None]:
-    """Minimal pure-Python validator for the Neuro SDK's supported JSON Schema subset."""
-    if not isinstance(schema, dict):
-        return True, None
-
+def _validate_value(schema: dict[str, Any], value: Any, path: str = "$") -> tuple[bool, str | None]:
     expected_type = schema.get("type")
     if isinstance(expected_type, str):
         if not _is_json_type(value, expected_type):
             return False, f"{path}: expected type '{expected_type}', got {type(value).__name__}"
     elif isinstance(expected_type, list):
-        if not any(_is_json_type(value, t) for t in expected_type if isinstance(t, str)):
+        if not any(_is_json_type(value, t) for t in expected_type):
             return False, f"{path}: expected one of types {expected_type}, got {type(value).__name__}"
 
     if "const" in schema and not _json_equal(value, schema["const"]):
         return False, f"{path}: value must equal {schema['const']!r}"
 
-    if "enum" in schema and isinstance(schema["enum"], list):
+    if "enum" in schema:
         if not any(_json_equal(value, candidate) for candidate in schema["enum"]):
             return False, f"{path}: value {value!r} is not in enum {schema['enum']!r}"
 
     if isinstance(value, str):
-        if isinstance(schema.get("minLength"), int) and len(value) < schema["minLength"]:
+        if "minLength" in schema and len(value) < schema["minLength"]:
             return False, f"{path}: string shorter than minLength {schema['minLength']}"
-        if isinstance(schema.get("maxLength"), int) and len(value) > schema["maxLength"]:
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
             return False, f"{path}: string longer than maxLength {schema['maxLength']}"
-        if isinstance(schema.get("pattern"), str):
-            try:
-                if re.search(schema["pattern"], value) is None:
-                    return False, f"{path}: string does not match pattern {schema['pattern']!r}"
-            except re.error:
-                return False, f"{path}: invalid regex pattern {schema['pattern']!r}"
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         fval = float(value)
         if not math.isfinite(fval):
             return False, f"{path}: number must be finite"
-        if isinstance(schema.get("minimum"), (int, float)) and not isinstance(schema["minimum"], bool):
-            if fval < float(schema["minimum"]):
-                return False, f"{path}: {value} < minimum {schema['minimum']}"
-        if isinstance(schema.get("maximum"), (int, float)) and not isinstance(schema["maximum"], bool):
-            if fval > float(schema["maximum"]):
-                return False, f"{path}: {value} > maximum {schema['maximum']}"
-        if isinstance(schema.get("exclusiveMinimum"), (int, float)) and not isinstance(schema["exclusiveMinimum"], bool):
-            if fval <= float(schema["exclusiveMinimum"]):
-                return False, f"{path}: {value} <= exclusiveMinimum {schema['exclusiveMinimum']}"
-        if isinstance(schema.get("exclusiveMaximum"), (int, float)) and not isinstance(schema["exclusiveMaximum"], bool):
-            if fval >= float(schema["exclusiveMaximum"]):
-                return False, f"{path}: {value} >= exclusiveMaximum {schema['exclusiveMaximum']}"
+        if "minimum" in schema and fval < float(schema["minimum"]):
+            return False, f"{path}: {value} < minimum {schema['minimum']}"
+        if "maximum" in schema and fval > float(schema["maximum"]):
+            return False, f"{path}: {value} > maximum {schema['maximum']}"
+        if "exclusiveMinimum" in schema and fval <= float(schema["exclusiveMinimum"]):
+            return False, f"{path}: {value} <= exclusiveMinimum {schema['exclusiveMinimum']}"
+        if "exclusiveMaximum" in schema and fval >= float(schema["exclusiveMaximum"]):
+            return False, f"{path}: {value} >= exclusiveMaximum {schema['exclusiveMaximum']}"
 
     if isinstance(value, list):
-        if isinstance(schema.get("minItems"), int) and len(value) < schema["minItems"]:
+        if "minItems" in schema and len(value) < schema["minItems"]:
             return False, f"{path}: array shorter than minItems {schema['minItems']}"
-        if isinstance(schema.get("maxItems"), int) and len(value) > schema["maxItems"]:
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
             return False, f"{path}: array longer than maxItems {schema['maxItems']}"
         if schema.get("uniqueItems") is True:
             for idx, item in enumerate(value):
                 for prev in value[:idx]:
                     if _json_equal(item, prev):
                         return False, f"{path}: array items must be unique"
-        item_schema = schema.get("items")
-        if isinstance(item_schema, dict):
+        if "items" in schema:
+            item_schema = schema["items"]
             for idx, item in enumerate(value):
-                ok, err = validate_action_data_minimal(item_schema, item, f"{path}[{idx}]")
+                ok, err = _validate_value(item_schema, item, f"{path}[{idx}]")
                 if not ok:
                     return False, err
 
     if isinstance(value, dict):
-        required = schema.get("required")
-        if isinstance(required, list):
-            for req_key in required:
-                if req_key not in value:
-                    return False, f"{path}: missing required property '{req_key}'"
-        properties = schema.get("properties")
-        if isinstance(properties, dict):
-            for prop_name, prop_schema in properties.items():
-                if prop_name in value and isinstance(prop_schema, dict):
-                    ok, err = validate_action_data_minimal(prop_schema, value[prop_name], f"{path}.{prop_name}")
-                    if not ok:
-                        return False, err
+        required = schema.get("required") or ()
+        for req_key in required:
+            if req_key not in value:
+                return False, f"{path}: missing required property '{req_key}'"
+        properties = schema.get("properties") or {}
+        if schema.get("additionalProperties") is False:
+            extra = [k for k in value if k not in properties]
+            if extra:
+                return False, f"{path}: unexpected additional property '{extra[0]}'"
+        for prop_name, prop_schema in properties.items():
+            if prop_name in value:
+                ok, err = _validate_value(prop_schema, value[prop_name], f"{path}.{prop_name}")
+                if not ok:
+                    return False, err
 
     return True, None
 
 
-def validate_action_data(schema: dict[str, Any] | None, data: Any, *,
-                         use_jsonschema: bool = True) -> tuple[bool, str | None]:
-    """Validate action payload ``data`` against an action's JSON schema.
-
-    Uses ``jsonschema`` when installed (against the Neuro SDK's supported keyword subset) and
-    falls back cleanly to :func:`validate_action_data_minimal` when ``jsonschema`` is absent.
-    """
+def validate_action_data(schema: dict[str, Any] | None, data: Any) -> tuple[bool, str | None]:
+    """Validate action payload ``data`` deterministically against an accepted action schema."""
     if not isinstance(data, dict):
         return False, f"Action data must be a JSON object, got {type(data).__name__}"
     if not schema:
@@ -380,37 +367,52 @@ def validate_action_data(schema: dict[str, Any] | None, data: Any, *,
     ok_schema, schema_err = validate_action_schema(schema)
     if not ok_schema:
         return False, schema_err
-
-    cleaned = strip_unsupported_schema_keywords(schema)
-    if use_jsonschema and HAS_JSONSCHEMA and _jsonschema is not None:
-        try:
-            validator = _jsonschema.Draft7Validator(cleaned)
-            err = next(iter(validator.iter_errors(data)), None)
-            if err is not None:
-                loc = ".".join(str(p) for p in err.absolute_path)
-                prefix = f"$.{loc}: " if loc else "$: "
-                return False, f"{prefix}{err.message}"
-            return True, None
-        except Exception as exc:
-            return False, f"Schema validation error: {exc}"
-    return validate_action_data_minimal(cleaned, data)
+    return _validate_value(schema, data, "$")
 
 
 # ---------------------------------------------------------------------------
 # Protocol parsing & S2C message builders
 # ---------------------------------------------------------------------------
 
+def _json_depth_exceeded(raw: str, max_depth: int = MAX_JSON_DEPTH) -> bool:
+    """Linear-time JSON nesting depth check that ignores brackets inside string literals."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]":
+            depth -= 1
+    return False
+
+
 def parse_client_message(raw: str | bytes) -> ClientMessage | None:
     """Parse and validate a single plaintext C2S Neuro SDK JSON message.
 
-    Per ``API/SPECIFICATION.md``, binary frames, malformed JSON, missing required fields, and
-    unrecognized commands return ``None`` so the server silently ignores them without disconnecting.
+    Per ``API/SPECIFICATION.md``, binary frames, malformed/deeply nested JSON, missing
+    required fields, and unrecognized commands return ``None`` so the server silently
+    ignores them without disconnecting.
     """
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or len(raw.encode("utf-8", errors="ignore")) > MAX_WS_MESSAGE_BYTES:
+        return None
+    if _json_depth_exceeded(raw, MAX_JSON_DEPTH):
         return None
     try:
         obj = json.loads(raw)
-    except (json.JSONDecodeError, TypeError, ValueError):
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
         return None
     if not isinstance(obj, dict):
         return None
@@ -440,34 +442,39 @@ def parse_client_message(raw: str | bytes) -> ClientMessage | None:
         silent = data.get("silent")
         if not isinstance(message, str) or not isinstance(silent, bool):
             return None
-        return ClientMessage(command, game, data, {"message": message, "silent": silent})
+        return ClientMessage(command, game, data, {
+            "message": message[:MAX_CONTEXT_MESSAGE_CHARS],
+            "silent": silent,
+        })
 
     if command == "actions/register":
         actions_raw = data.get("actions")
         if not isinstance(actions_raw, list):
             return None
         specs: list[ActionSpec] = []
+        rejected_count = 0
         for item in actions_raw:
             if not isinstance(item, dict):
+                rejected_count += 1
                 continue
             name = item.get("name")
             desc = item.get("description")
             if not isinstance(name, str) or not name.strip() or not isinstance(desc, str):
+                rejected_count += 1
                 continue
             raw_schema = item.get("schema")
             if raw_schema == {}:
                 raw_schema = None
             ok_schema, _ = validate_action_schema(raw_schema)
             if not ok_schema:
+                rejected_count += 1
                 continue
-            unsupported = tuple(find_unsupported_schema_keywords(raw_schema)) if raw_schema else ()
             specs.append(ActionSpec(
                 name=name.strip(),
                 description=desc,
                 schema=dict(raw_schema) if isinstance(raw_schema, dict) else None,
-                unsupported_keywords=unsupported,
             ))
-        return ClientMessage(command, game, data, {"actions": specs})
+        return ClientMessage(command, game, data, {"actions": specs, "rejected": rejected_count})
 
     if command == "actions/unregister":
         names_raw = data.get("action_names")
@@ -534,7 +541,7 @@ def parse_client_message(raw: str | bytes) -> ClientMessage | None:
         if text is not None and (not isinstance(text, str) or len(text) > 4000):
             return None
         if expected_ms is not None:
-            if isinstance(expected_ms, bool) or not isinstance(expected_ms, (int, float)):
+            if isinstance(expected_ms, bool) or not isinstance(expected_ms, (int, float)) or not math.isfinite(float(expected_ms)):
                 return None
             if expected_ms < 0 or expected_ms > 600000:
                 return None
@@ -557,9 +564,6 @@ def parse_client_message(raw: str | bytes) -> ClientMessage | None:
         if not isinstance(line_id, str) or not line_id.strip() or len(line_id) > 256:
             return None
         return ClientMessage(command, game, data, {"id": line_id.strip()})
-
-    if command == "shutdown/ready":
-        return ClientMessage(command, game, data, {})
 
     return None
 
@@ -592,65 +596,59 @@ def build_action_message(action_id: str, name: str, data: dict[str, Any] | None 
     }
 
 
-def build_reregister_all_message() -> dict[str, Any]:
-    """Build the S2C ``actions/reregister_all`` proposal command."""
-    return {"command": "actions/reregister_all"}
-
-
-def build_shutdown_graceful_message(wants_shutdown: bool = True) -> dict[str, Any]:
-    """Build the S2C ``shutdown/graceful`` proposal command."""
-    return {
-        "command": "shutdown/graceful",
-        "data": {"wants_shutdown": bool(wants_shutdown)},
-    }
-
-
-def build_shutdown_immediate_message() -> dict[str, Any]:
-    """Build the S2C ``shutdown/immediate`` proposal command."""
-    return {"command": "shutdown/immediate"}
-
-
 # ---------------------------------------------------------------------------
 # Pure per-game session state
 # ---------------------------------------------------------------------------
 
 class GameSession:
-    """Mutable per-game Neuro SDK session state (pure, no I/O)."""
+    """Mutable per-game Neuro SDK session state (pure, bounded, no I/O)."""
 
-    def __init__(self, game: str, *, context_limit: int = DEFAULT_CONTEXT_LOG_LIMIT,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        game: str,
+        *,
+        context_limit: int = MAX_CONTEXT_LOG,
+        max_actions: int = MAX_ACTIONS_PER_GAME,
+        max_speech_lines: int = MAX_ACTIVE_SPEECH_LINES,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.game: str = game
         self._clock = clock
+        self._max_actions = max(1, int(max_actions))
+        self._max_speech_lines = max(1, int(max_speech_lines))
         self.started: bool = False
         self.actions: dict[str, ActionSpec] = {}
         self.context_log: deque[ContextEntry] = deque(maxlen=max(1, int(context_limit)))
         self.pending_force: PendingForce | None = None
-        self.in_flight: dict[str, InFlightAction] = {}
+        self.in_flight: InFlightAction | None = None
         self.expired_action_ids: deque[str] = deque(maxlen=64)
         self.active_speech: dict[str, SpeechLine] = {}
         self.ended_speech_ids: deque[str] = deque(maxlen=128)
         self.last_failure: str | None = None
-        self.wants_shutdown: bool = False
-        self.shutdown_ready: bool = False
 
     def handle_startup(self) -> None:
         """Reset registered actions and active transactional state per the ``startup`` spec."""
         self.started = True
         self.actions.clear()
         self.pending_force = None
-        self.in_flight.clear()
+        self.in_flight = None
         self.active_speech.clear()
         self.last_failure = None
-        self.wants_shutdown = False
-        self.shutdown_ready = False
 
-    def register_actions(self, specs: list[ActionSpec]) -> list[str]:
-        """Register or replace actions by name; returns the list of registered names."""
+    def register_actions(self, specs: list[ActionSpec]) -> tuple[list[str], int]:
+        """Register or replace actions by name up to ``max_actions``.
+
+        Returns ``(registered_names, dropped_over_limit)``.
+        """
         added: list[str] = []
+        dropped = 0
         for spec in specs:
+            if spec.name not in self.actions and len(self.actions) >= self._max_actions:
+                dropped += 1
+                continue
             self.actions[spec.name] = spec
             added.append(spec.name)
-        return added
+        return added, dropped
 
     def unregister_actions(self, action_names: list[str]) -> list[str]:
         """Remove registered actions by name; unknown names are safely ignored."""
@@ -662,14 +660,25 @@ class GameSession:
         return removed
 
     def add_context(self, message: str, *, silent: bool) -> ContextEntry:
-        """Append a context message to the bounded history."""
-        entry = ContextEntry(message=message, silent=silent, timestamp=self._clock())
+        """Append a bounded context message to the session history."""
+        entry = ContextEntry(
+            message=message[:MAX_CONTEXT_MESSAGE_CHARS],
+            silent=silent,
+            timestamp=self._clock(),
+        )
         self.context_log.append(entry)
         return entry
 
-    def begin_force(self, *, state: str | None, query: str, action_names: tuple[str, ...],
-                    ephemeral_context: bool = False, priority: str = "low",
-                    silent: bool = False) -> tuple[PendingForce | None, str | None]:
+    def begin_force(
+        self,
+        *,
+        state: str | None,
+        query: str,
+        action_names: tuple[str, ...],
+        ephemeral_context: bool = False,
+        priority: str = "low",
+        silent: bool = False,
+    ) -> tuple[PendingForce | None, str | None]:
         """Start a forced-action turn if no other force is active and at least one action exists."""
         if self.pending_force is not None:
             return None, "force_already_in_progress"
@@ -703,10 +712,20 @@ class GameSession:
                 self.add_context("\n".join(parts), silent=True)
         return force
 
-    def register_in_flight(self, action_id: str, name: str, data: dict[str, Any], *,
-                           from_force: bool, timeout_sec: float,
-                           priority: str = "low", silent: bool = False) -> InFlightAction:
-        """Track an outgoing ``action`` waiting on ``action/result``."""
+    def register_in_flight(
+        self,
+        action_id: str,
+        name: str,
+        data: dict[str, Any],
+        *,
+        from_force: bool,
+        timeout_sec: float,
+        priority: str = "low",
+        silent: bool = False,
+    ) -> InFlightAction | None:
+        """Claim the session's single outstanding-action slot; returns None if already occupied."""
+        if self.in_flight is not None:
+            return None
         item = InFlightAction(
             action_id=action_id,
             game=self.game,
@@ -718,21 +737,37 @@ class GameSession:
             sent_at=self._clock(),
             timeout_sec=timeout_sec,
         )
-        self.in_flight[action_id] = item
+        self.in_flight = item
         if from_force and self.pending_force is not None:
             self.pending_force.in_flight_action_id = action_id
         return item
 
-    def resolve_action_result(self, action_id: str, *, success: bool,
-                              message: str = "") -> tuple[InFlightAction | None, bool]:
-        """Apply an incoming ``action/result``.
+    def clear_in_flight(self, action_id: str) -> InFlightAction | None:
+        """Release the in-flight slot if it matches ``action_id`` (e.g. send failure)."""
+        if self.in_flight is None or self.in_flight.action_id != action_id:
+            return None
+        item = self.in_flight
+        self.in_flight = None
+        if self.pending_force is not None and self.pending_force.in_flight_action_id == action_id:
+            self.pending_force.in_flight_action_id = None
+        return item
+
+    def resolve_action_result(
+        self,
+        action_id: str,
+        *,
+        success: bool,
+        message: str = "",
+    ) -> tuple[InFlightAction | None, bool]:
+        """Apply an incoming ``action/result`` against the single in-flight action.
 
         Returns ``(in_flight_action, should_retry_force)``. Unknown or already-expired ids
         return ``(None, False)`` and are discarded cleanly.
         """
-        item = self.in_flight.pop(action_id, None)
-        if item is None:
+        if self.in_flight is None or self.in_flight.action_id != action_id:
             return None, False
+        item = self.in_flight
+        self.in_flight = None
 
         should_retry = False
         if success:
@@ -750,21 +785,31 @@ class GameSession:
         return item, should_retry
 
     def expire_in_flight(self, action_id: str, *, reason: str = "") -> InFlightAction | None:
-        """Mark an in-flight action timed out, releasing any waiting force cleanly."""
-        item = self.in_flight.pop(action_id, None)
-        if item is None:
+        """Mark the single in-flight action timed out, releasing any waiting force cleanly."""
+        if self.in_flight is None or self.in_flight.action_id != action_id:
             return None
+        item = self.in_flight
+        self.in_flight = None
         self.expired_action_ids.append(action_id)
         self.last_failure = reason or f"Action '{item.name}' timed out after {item.timeout_sec:.1f}s."
         if self.pending_force is not None and self.pending_force.in_flight_action_id == action_id:
             self.finish_force(persist_context=False)
         return item
 
-    def start_speech(self, line_id: str, speaker: str, *, text: str = "", reply: str = "maybe",
-                     expected_duration_ms: int | None = None,
-                     responder: str | None = None) -> SpeechLine | None:
-        """Record a ``speech/started`` line; ignores ids that already ended or are already open."""
+    def start_speech(
+        self,
+        line_id: str,
+        speaker: str,
+        *,
+        text: str = "",
+        reply: str = "maybe",
+        expected_duration_ms: int | None = None,
+        responder: str | None = None,
+    ) -> SpeechLine | None:
+        """Record a ``speech/started`` line; enforces ``max_speech_lines`` and deduplicates ids."""
         if line_id in self.ended_speech_ids or line_id in self.active_speech:
+            return None
+        if len(self.active_speech) >= self._max_speech_lines:
             return None
         line = SpeechLine(
             id=line_id,
@@ -796,34 +841,56 @@ class GameSession:
         return [{"message": e.message, "silent": e.silent} for e in entries]
 
     def summary(self) -> dict[str, Any]:
-        """Compact public summary of this game session for prompt context or diagnostics."""
+        """Compact public summary of this game session (never includes ephemeral force context)."""
         return {
             "game": self.game,
             "actions": list(self.actions.keys()),
             "recent_context": [e.message for e in list(self.context_log)[-6:]],
             "has_pending_force": self.pending_force is not None,
-            "in_flight_count": len(self.in_flight),
+            "has_in_flight_action": self.in_flight is not None,
         }
 
 
 class NeuroSessionStore:
-    """Registry of per-game :class:`GameSession` objects."""
+    """Bounded registry of per-game :class:`GameSession` objects."""
 
-    def __init__(self, *, context_limit: int = DEFAULT_CONTEXT_LOG_LIMIT,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        context_limit: int = MAX_CONTEXT_LOG,
+        max_actions: int = MAX_ACTIONS_PER_GAME,
+        max_speech_lines: int = MAX_ACTIVE_SPEECH_LINES,
+        max_sessions: int = MAX_RETAINED_SESSIONS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._context_limit = context_limit
+        self._max_actions = max_actions
+        self._max_speech_lines = max_speech_lines
+        self._max_sessions = max(1, int(max_sessions))
         self._clock = clock
         self._sessions: dict[str, GameSession] = {}
 
     def get(self, game: str) -> GameSession | None:
         return self._sessions.get(game)
 
-    def get_or_create(self, game: str) -> GameSession:
+    def get_or_create(self, game: str) -> GameSession | None:
         session = self._sessions.get(game)
-        if session is None:
-            session = GameSession(game, context_limit=self._context_limit, clock=self._clock)
-            self._sessions[game] = session
+        if session is not None:
+            return session
+        if len(self._sessions) >= self._max_sessions:
+            return None
+        session = GameSession(
+            game,
+            context_limit=self._context_limit,
+            max_actions=self._max_actions,
+            max_speech_lines=self._max_speech_lines,
+            clock=self._clock,
+        )
+        self._sessions[game] = session
         return session
+
+    def remove(self, game: str) -> GameSession | None:
+        return self._sessions.pop(game, None)
 
     def all_sessions(self) -> list[GameSession]:
         return list(self._sessions.values())
@@ -849,8 +916,9 @@ SpeechCallback = Callable[[str, SpeechLine], None]
 class NeuroSdkServer:
     """WebSocket server implementing the AI side of the Neuro SDK protocol.
 
-    Uses ``websockets.asyncio.server.serve`` (websockets 15.x). Binds to loopback by default
-    and keeps protocol/session handling cleanly decoupled from Hikari Studio via callbacks.
+    Uses ``websockets.asyncio.server.serve`` (websockets 15.x), rejects browser ``Origin``
+    headers, binds each game to the connection that sent ``startup``, enforces a single
+    outstanding action slot per session, and keeps protocol handling decoupled from Studio.
     """
 
     def __init__(
@@ -862,9 +930,12 @@ class NeuroSdkServer:
         on_action_result: ActionResultCallback | None = None,
         on_speech_ended: SpeechCallback | None = None,
         action_timeout_sec: float = DEFAULT_ACTION_TIMEOUT_SEC,
+        decision_timeout_sec: float = DEFAULT_DECISION_TIMEOUT_SEC,
         proactive: bool = False,
         proactive_interval_sec: float = DEFAULT_PROACTIVE_INTERVAL_SEC,
         max_force_attempts: int = DEFAULT_MAX_FORCE_ATTEMPTS,
+        max_actions_per_game: int = MAX_ACTIONS_PER_GAME,
+        max_sessions: int = MAX_RETAINED_SESSIONS,
         character_id: str = DEFAULT_CHARACTER_ID,
         display_name: str = DEFAULT_DISPLAY_NAME,
     ) -> None:
@@ -874,32 +945,44 @@ class NeuroSdkServer:
         self._on_action_result = on_action_result
         self._on_speech_ended = on_speech_ended
         self.action_timeout_sec = float(action_timeout_sec)
+        self.decision_timeout_sec = float(decision_timeout_sec)
         self.proactive = bool(proactive)
         self.proactive_interval_sec = float(proactive_interval_sec)
         self.max_force_attempts = max(1, int(max_force_attempts))
         self.character_id = character_id
         self.display_name = display_name
 
-        self.sessions = NeuroSessionStore()
+        self.sessions = NeuroSessionStore(
+            max_actions=max_actions_per_game,
+            max_sessions=max_sessions,
+        )
         self._server: Server | None = None
         self._bound_host: str | None = None
         self._bound_port: int | None = None
         self._connections: set[ServerConnection] = set()
-        self._game_conns: dict[str, ServerConnection] = {}
+        self._game_owners: dict[str, ServerConnection] = {}
         self._conn_games: dict[ServerConnection, set[str]] = {}
         self._timeout_tasks: dict[str, asyncio.Task[Any]] = {}
         self._force_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._speech_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
         self._proactive_task: asyncio.Task[Any] | None = None
         self.stats: dict[str, int] = {
             "messages_received": 0,
             "messages_ignored": 0,
+            "ownership_rejected": 0,
+            "actions_rejected_schema": 0,
+            "actions_dropped_limit": 0,
+            "actions_dropped_unregistered": 0,
             "actions_sent": 0,
             "action_results_ok": 0,
             "action_results_failed": 0,
             "action_timeouts": 0,
+            "decision_timeouts": 0,
             "validation_retries": 0,
             "decision_failures": 0,
             "forces_rejected_busy": 0,
+            "speech_expired": 0,
+            "origins_rejected": 0,
         }
 
     @property
@@ -916,7 +999,14 @@ class NeuroSdkServer:
 
     @property
     def connected_games(self) -> list[str]:
-        return list(self._game_conns.keys())
+        return list(self._game_owners.keys())
+
+    def _reject_browser_origins(self, connection: ServerConnection, request: Request) -> Response | None:
+        """Reject WebSocket handshakes carrying a browser ``Origin`` header."""
+        if "Origin" in request.headers:
+            self.stats["origins_rejected"] += 1
+            return connection.respond(HTTPStatus.FORBIDDEN, "Browser Origin headers are not allowed\n")
+        return None
 
     async def start(self, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
         """Start listening for Neuro SDK game clients on ``(host, port)``."""
@@ -926,6 +1016,8 @@ class NeuroSdkServer:
             self._handle_connection,
             host,
             port,
+            process_request=self._reject_browser_origins,
+            max_size=MAX_WS_MESSAGE_BYTES,
             ping_interval=20,
             ping_timeout=20,
             close_timeout=3,
@@ -941,7 +1033,7 @@ class NeuroSdkServer:
         self._sync_proactive_task()
 
     async def stop(self) -> None:
-        """Stop the WebSocket server, close connections, and cancel all pending tasks."""
+        """Stop the WebSocket server, close connections, cancel tasks, and evict sessions."""
         tasks: list[asyncio.Task[Any]] = []
         if self._proactive_task is not None:
             tasks.append(self._proactive_task)
@@ -950,6 +1042,8 @@ class NeuroSdkServer:
         self._timeout_tasks.clear()
         tasks.extend(self._force_tasks.values())
         self._force_tasks.clear()
+        tasks.extend(self._speech_tasks.values())
+        self._speech_tasks.clear()
         for task in tasks:
             task.cancel()
         if tasks:
@@ -964,14 +1058,23 @@ class NeuroSdkServer:
             await srv.wait_closed()
 
         self._connections.clear()
-        self._game_conns.clear()
+        self._game_owners.clear()
         self._conn_games.clear()
+        self.sessions.clear()
 
-    def configure(self, *, action_timeout_sec: float | None = None, proactive: bool | None = None,
-                  proactive_interval_sec: float | None = None) -> None:
+    def configure(
+        self,
+        *,
+        action_timeout_sec: float | None = None,
+        decision_timeout_sec: float | None = None,
+        proactive: bool | None = None,
+        proactive_interval_sec: float | None = None,
+    ) -> None:
         """Update runtime tuning knobs without restarting the socket."""
         if action_timeout_sec is not None:
             self.action_timeout_sec = float(action_timeout_sec)
+        if decision_timeout_sec is not None:
+            self.decision_timeout_sec = float(decision_timeout_sec)
         if proactive_interval_sec is not None:
             self.proactive_interval_sec = float(proactive_interval_sec)
         if proactive is not None:
@@ -994,6 +1097,18 @@ class NeuroSdkServer:
         except (ConnectionClosed, OSError, RuntimeError):
             return False
 
+    def _cancel_game_tasks(self, game: str) -> None:
+        ftask = self._force_tasks.pop(game, None)
+        if ftask is not None and not ftask.done():
+            ftask.cancel()
+        session = self.sessions.get(game)
+        if session is not None and session.in_flight is not None:
+            self._cancel_timeout(session.in_flight.action_id)
+        for key in [k for k in self._speech_tasks if k[0] == game]:
+            stask = self._speech_tasks.pop(key, None)
+            if stask is not None and not stask.done():
+                stask.cancel()
+
     async def _handle_connection(self, ws: ServerConnection) -> None:
         session_id = uuid.uuid4().hex
         self._connections.add(ws)
@@ -1005,38 +1120,37 @@ class NeuroSdkServer:
                     self.stats["messages_ignored"] += 1
                     continue
                 self.stats["messages_received"] += 1
-                self._conn_games[ws].add(msg.game)
-                self._game_conns[msg.game] = ws
                 await self._dispatch(ws, session_id, msg)
         except ConnectionClosed:
             pass
         finally:
             self._connections.discard(ws)
-            games = self._conn_games.pop(ws, set())
-            for game in games:
-                if self._game_conns.get(game) is ws:
-                    del self._game_conns[game]
-                    session = self.sessions.get(game)
+            owned_games = self._conn_games.pop(ws, set())
+            for game in owned_games:
+                if self._game_owners.get(game) is ws:
+                    del self._game_owners[game]
+                    self._cancel_game_tasks(game)
+                    session = self.sessions.remove(game)
                     if session is not None:
                         session.clear_active_speech_on_disconnect()
                         session.finish_force(persist_context=False)
-                        for action_id in list(session.in_flight):
-                            self._cancel_timeout(action_id)
-                        session.in_flight.clear()
-                    ftask = self._force_tasks.pop(game, None)
-                    if ftask is not None and not ftask.done():
-                        ftask.cancel()
+                        session.in_flight = None
 
     async def _dispatch(self, ws: ServerConnection, session_id: str, msg: ClientMessage) -> None:
-        session = self.sessions.get_or_create(msg.game)
+        owner = self._game_owners.get(msg.game)
 
         if msg.command == "startup":
-            old_ids = list(session.in_flight)
-            for action_id in old_ids:
-                self._cancel_timeout(action_id)
-            ftask = self._force_tasks.pop(msg.game, None)
-            if ftask is not None and not ftask.done():
-                ftask.cancel()
+            if owner is not None and owner is not ws:
+                self.stats["ownership_rejected"] += 1
+                self.stats["messages_ignored"] += 1
+                return
+            session = self.sessions.get_or_create(msg.game)
+            if session is None:
+                self.stats["messages_ignored"] += 1
+                return
+            self._game_owners[msg.game] = ws
+            self._conn_games.setdefault(ws, set()).add(msg.game)
+            self._cancel_game_tasks(msg.game)
             session.handle_startup()
             await self._send_json(
                 ws,
@@ -1048,6 +1162,17 @@ class NeuroSdkServer:
             )
             return
 
+        # Every non-startup message MUST come from the connection that owns `msg.game`.
+        if owner is not ws:
+            self.stats["ownership_rejected"] += 1
+            self.stats["messages_ignored"] += 1
+            return
+
+        session = self.sessions.get(msg.game)
+        if session is None:
+            self.stats["messages_ignored"] += 1
+            return
+
         if msg.command == "context":
             message = msg.parsed["message"]
             silent = msg.parsed["silent"]
@@ -1057,7 +1182,9 @@ class NeuroSdkServer:
             return
 
         if msg.command == "actions/register":
-            session.register_actions(msg.parsed["actions"])
+            self.stats["actions_rejected_schema"] += int(msg.parsed.get("rejected", 0))
+            _added, dropped = session.register_actions(msg.parsed["actions"])
+            self.stats["actions_dropped_limit"] += dropped
             return
 
         if msg.command == "actions/unregister":
@@ -1079,7 +1206,10 @@ class NeuroSdkServer:
                 return
             if self._on_force is not None:
                 self._on_force(msg.game, force)
-            self._schedule_force_decision(msg.game, force)
+            # Respect the single outstanding-action slot: if a proactive action is still awaiting
+            # its result, defer dispatch until that result (or its timeout) clears `in_flight`.
+            if session.in_flight is None:
+                self._schedule_force_decision(msg.game, force)
             return
 
         if msg.command == "action/result":
@@ -1106,10 +1236,13 @@ class NeuroSdkServer:
                 else:
                     self.stats["decision_failures"] += 1
                     session.finish_force(persist_context=False)
+            elif session.pending_force is not None and session.in_flight is None:
+                # A force queued while a proactive action held the slot can dispatch now.
+                self._schedule_force_decision(msg.game, session.pending_force)
             return
 
         if msg.command == "speech/started":
-            session.start_speech(
+            line = session.start_speech(
                 msg.parsed["id"],
                 msg.parsed["speaker"],
                 text=msg.parsed["text"],
@@ -1117,16 +1250,16 @@ class NeuroSdkServer:
                 expected_duration_ms=msg.parsed["expected_duration_ms"],
                 responder=msg.parsed["responder"],
             )
+            if line is not None:
+                self._arm_speech_expiry(msg.game, line)
             return
 
         if msg.command == "speech/ended":
-            line = session.end_speech(msg.parsed["id"])
+            line_id = msg.parsed["id"]
+            self._cancel_speech_expiry(msg.game, line_id)
+            line = session.end_speech(line_id)
             if line is not None and self._on_speech_ended is not None:
                 self._on_speech_ended(msg.game, line)
-            return
-
-        if msg.command == "shutdown/ready":
-            session.shutdown_ready = True
             return
 
     def _schedule_force_decision(self, game: str, force: PendingForce) -> None:
@@ -1135,7 +1268,9 @@ class NeuroSdkServer:
             prev.cancel()
         task = asyncio.create_task(self._execute_force_step(game, force))
         self._force_tasks[game] = task
-        task.add_done_callback(lambda t, g=game: self._force_tasks.pop(g, None) if self._force_tasks.get(g) is t else None)
+        task.add_done_callback(
+            lambda t, g=game: self._force_tasks.pop(g, None) if self._force_tasks.get(g) is t else None
+        )
 
     async def _decide_and_validate(
         self,
@@ -1146,53 +1281,63 @@ class NeuroSdkServer:
         candidate_names: tuple[str, ...],
         last_failure: str | None,
     ) -> tuple[ActionSpec, dict[str, Any]] | None:
-        """Run decision, validate action name + schema, and retry ONCE with validation error."""
+        """Run decision within a total deadline, validate, and retry ONCE with validation error."""
         allowed = [session.actions[n] for n in candidate_names if n in session.actions]
         if not allowed:
             return None
         allowed_map = {a.name: a for a in allowed}
         context_tail = session.context_tail()
+        deadline_sec = max(0.05, float(self.decision_timeout_sec))
 
-        failure_hint = last_failure
-        for attempt in range(2):
-            try:
-                chosen_name, chosen_data = await self._decide_cb(
-                    session.game,
-                    state,
-                    query,
-                    allowed,
-                    context_tail,
-                    failure_hint,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
+        async def _attempt_loop() -> tuple[ActionSpec, dict[str, Any]] | None:
+            failure_hint = last_failure
+            for attempt in range(2):
+                try:
+                    chosen_name, chosen_data = await self._decide_cb(
+                        session.game,
+                        state,
+                        query,
+                        allowed,
+                        context_tail,
+                        failure_hint,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.stats["decision_failures"] += 1
+                    session.last_failure = f"Decision error: {exc}"
+                    return None
+
+                spec = allowed_map.get(chosen_name) if isinstance(chosen_name, str) else None
+                if spec is None:
+                    err = f"Unknown or disallowed action '{chosen_name}'. Allowed: {sorted(allowed_map)}."
+                else:
+                    ok, err = validate_action_data(spec.schema, chosen_data)
+                    if ok:
+                        return spec, dict(chosen_data)
+
+                if attempt == 0:
+                    self.stats["validation_retries"] += 1
+                    failure_hint = f"Invalid action output: {err}"
+                    continue
+
                 self.stats["decision_failures"] += 1
-                session.last_failure = f"Decision error: {exc}"
+                session.last_failure = f"Invalid action output after retry: {err}"
                 return None
-
-            spec = allowed_map.get(chosen_name) if isinstance(chosen_name, str) else None
-            if spec is None:
-                err = f"Unknown or disallowed action '{chosen_name}'. Allowed: {sorted(allowed_map)}."
-            else:
-                ok, err = validate_action_data(spec.schema, chosen_data)
-                if ok:
-                    return spec, dict(chosen_data)
-
-            if attempt == 0:
-                self.stats["validation_retries"] += 1
-                failure_hint = f"Invalid action output: {err}"
-                continue
-
-            self.stats["decision_failures"] += 1
-            session.last_failure = f"Invalid action output after retry: {err}"
             return None
 
-        return None
+        try:
+            async with asyncio.timeout(deadline_sec):
+                return await _attempt_loop()
+        except TimeoutError:
+            self.stats["decision_timeouts"] += 1
+            self.stats["decision_failures"] += 1
+            session.last_failure = f"Decision timed out after {deadline_sec:.1f}s."
+            return None
 
     async def _execute_force_step(self, game: str, force: PendingForce) -> None:
         session = self.sessions.get(game)
-        if session is None or session.pending_force is not force:
+        if session is None or session.pending_force is not force or session.in_flight is not None:
             return
         force.attempts += 1
         failure_hint = force.last_failure if force.last_failure is not None else session.last_failure
@@ -1231,28 +1376,43 @@ class NeuroSdkServer:
         priority: str = "low",
         silent: bool = False,
     ) -> bool:
-        ws = self._game_conns.get(session.game)
-        if ws is None:
+        """Send an ``action`` if the owner is live, the single slot is free, and the action is still registered."""
+        ws = self._game_owners.get(session.game)
+        if ws is None or self.sessions.get(session.game) is not session or session.in_flight is not None:
             return False
+
+        # Re-check at send time that the action was not unregistered or changed incompatibly during inference.
+        current_spec = session.actions.get(spec.name)
+        if current_spec is None:
+            self.stats["actions_dropped_unregistered"] += 1
+            return False
+        ok_still, _ = validate_action_data(current_spec.schema, data_dict)
+        if not ok_still:
+            self.stats["actions_dropped_unregistered"] += 1
+            return False
+
         action_id = uuid.uuid4().hex
         timeout = max(0.05, float(self.action_timeout_sec))
-        session.register_in_flight(
+        item = session.register_in_flight(
             action_id,
-            spec.name,
+            current_spec.name,
             data_dict,
             from_force=from_force,
             timeout_sec=timeout,
             priority=priority,
             silent=silent,
         )
-        ok = await self._send_json(ws, build_action_message(action_id, spec.name, data_dict))
+        if item is None:
+            return False
+
+        # Arm watchdog BEFORE awaiting send so a fast action/result never races ahead of it.
+        self._start_timeout(session.game, action_id, timeout)
+        ok = await self._send_json(ws, build_action_message(action_id, current_spec.name, data_dict))
         if not ok:
-            session.in_flight.pop(action_id, None)
-            if from_force and session.pending_force is not None and session.pending_force.in_flight_action_id == action_id:
-                session.pending_force.in_flight_action_id = None
+            self._cancel_timeout(action_id)
+            session.clear_in_flight(action_id)
             return False
         self.stats["actions_sent"] += 1
-        self._start_timeout(session.game, action_id, timeout)
         return True
 
     def _start_timeout(self, game: str, action_id: str, timeout_sec: float) -> None:
@@ -1270,6 +1430,9 @@ class NeuroSdkServer:
             expired = session.expire_in_flight(action_id)
             if expired is not None:
                 self.stats["action_timeouts"] += 1
+                # If a force was waiting behind a timed-out proactive action, dispatch it now.
+                if session.pending_force is not None and session.in_flight is None:
+                    self._schedule_force_decision(game, session.pending_force)
 
         self._timeout_tasks[action_id] = asyncio.create_task(_watchdog())
 
@@ -1278,13 +1441,49 @@ class NeuroSdkServer:
         if task is not None and not task.done():
             task.cancel()
 
+    def _arm_speech_expiry(self, game: str, line: SpeechLine) -> None:
+        key = (game, line.id)
+        self._cancel_speech_expiry(game, line.id)
+        delay = (
+            max(0.02, line.expected_duration_ms / 1000.0)
+            if line.expected_duration_ms is not None
+            else DEFAULT_SPEECH_EXPIRY_SEC
+        )
+
+        async def _expire() -> None:
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                return
+            self._speech_tasks.pop(key, None)
+            session = self.sessions.get(game)
+            if session is None:
+                return
+            ended = session.end_speech(line.id)
+            if ended is not None:
+                self.stats["speech_expired"] += 1
+                if self._on_speech_ended is not None:
+                    self._on_speech_ended(game, ended)
+
+        self._speech_tasks[key] = asyncio.create_task(_expire())
+
+    def _cancel_speech_expiry(self, game: str, line_id: str) -> None:
+        task = self._speech_tasks.pop((game, line_id), None)
+        if task is not None and not task.done():
+            task.cancel()
+
     async def _proactive_loop(self) -> None:
         try:
             while self.is_running and self.proactive:
-                await asyncio.sleep(max(0.5, float(self.proactive_interval_sec)))
-                for game in list(self._game_conns):
+                await asyncio.sleep(max(0.05, float(self.proactive_interval_sec)))
+                for game in list(self._game_owners):
                     session = self.sessions.get(game)
-                    if session is None or not session.actions or session.pending_force is not None or session.in_flight:
+                    if (
+                        session is None
+                        or not session.actions
+                        or session.pending_force is not None
+                        or session.in_flight is not None
+                    ):
                         continue
                     picked = await self._decide_and_validate(
                         session,
@@ -1293,48 +1492,12 @@ class NeuroSdkServer:
                         candidate_names=tuple(session.actions.keys()),
                         last_failure=session.last_failure,
                     )
-                    if picked is not None and not session.pending_force and not session.in_flight:
+                    if (
+                        picked is not None
+                        and session.pending_force is None
+                        and session.in_flight is None
+                    ):
                         spec, data_dict = picked
                         await self._send_action(session, spec, data_dict, from_force=False)
         except asyncio.CancelledError:
             return
-
-    # -- Proposals (API/PROPOSALS.md) ---------------------------------------
-
-    async def request_reregister_all(self, game: str | None = None) -> int:
-        """Send ``actions/reregister_all`` to one game or all connected games."""
-        targets = [self._game_conns[game]] if (game and game in self._game_conns) else list(self._connections)
-        sent = 0
-        payload = build_reregister_all_message()
-        for ws in targets:
-            if await self._send_json(ws, payload):
-                sent += 1
-        return sent
-
-    async def request_graceful_shutdown(self, game: str | None = None, *, wants_shutdown: bool = True) -> int:
-        """Send ``shutdown/graceful`` to one game or all connected games."""
-        if game:
-            session = self.sessions.get(game)
-            if session is not None:
-                session.wants_shutdown = bool(wants_shutdown)
-            targets = [self._game_conns[game]] if game in self._game_conns else []
-        else:
-            for session in self.sessions.all_sessions():
-                session.wants_shutdown = bool(wants_shutdown)
-            targets = list(self._connections)
-        sent = 0
-        payload = build_shutdown_graceful_message(wants_shutdown=wants_shutdown)
-        for ws in targets:
-            if await self._send_json(ws, payload):
-                sent += 1
-        return sent
-
-    async def request_immediate_shutdown(self, game: str | None = None) -> int:
-        """Send ``shutdown/immediate`` to one game or all connected games."""
-        targets = [self._game_conns[game]] if (game and game in self._game_conns) else list(self._connections)
-        sent = 0
-        payload = build_shutdown_immediate_message()
-        for ws in targets:
-            if await self._send_json(ws, payload):
-                sent += 1
-        return sent
