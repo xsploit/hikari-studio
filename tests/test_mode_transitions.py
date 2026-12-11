@@ -407,6 +407,33 @@ class ReviewedSeamTests(ModeCase):
         await asyncio.sleep(0.3)
         self.assertEqual(ledger_rows(ledger), [])
 
+    async def test_a_mention_queued_across_a_bounce_never_airs_even_if_the_queue_clear_was_lost(self):
+        """Privacy is held at the sink, not by Personal's queue clear: with that clear lost, a mention queued before
+        an Auto -> Personal -> Auto bounce still never reaches OBS - and it does not hold up the next mention."""
+        from test_voice_admission import write_wav
+        rt = self.rt
+        session = self.intake.on_clear.__self__
+        session.clear_pending_replies = lambda: None                    # the clear is lost
+        await self.set_mode("auto")
+        normal_synth = self.ai.synthesize_tts
+
+        async def long_synth(text, emotion=None, **_kw):
+            return write_wav(self.ai.tmp / f"long_{len(self.ai.synth)}.wav", seconds=1.5)
+        self.ai.synthesize_tts = long_synth
+        self.assertTrue((await (await self.client.post("/api/chat", json={"message": "just us"})).json())["ok"])
+        self.assertTrue(rt.lipsync.is_speaking())                        # her private reply is playing
+        self.ai.synthesize_tts = normal_synth
+        await self.callback(mention("first?", 36))
+        self.assertTrue(rt.twitch_replies.has_pending())                 # waits for her
+        await self.set_mode("personal")
+        await self.set_mode("auto")
+        self.assertTrue(await wait_for(lambda: not rt.lipsync.is_speaking()))
+        await asyncio.sleep(1.0)                                         # the worker has tried it by now
+        self.assertEqual([m for m in self.obs_speech() if m.get("source") == "twitch"], [])
+        await self.callback(mention("second?", 37))
+        self.assertTrue(await wait_for(lambda: [m for m in self.obs_speech() if m.get("source") == "twitch"]),
+                        "a mention after the bounce never went on air")
+
     async def test_a_mode_switch_that_stops_public_speech_is_not_a_barge_in(self):
         """The Studio stopping a reply (mode switch) is not someone talking: no yield reaction and no "listening",
         which would hold every public lane until the rig's silence timeout."""

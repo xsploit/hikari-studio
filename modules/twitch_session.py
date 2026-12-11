@@ -119,9 +119,11 @@ class TwitchSession:
                  purge_ledger: Callable[..., Awaitable[None]],
                  run_turn: Callable[..., Awaitable[tuple[int, dict[str, Any]]]],
                  cancel_narration_prep: Callable[..., None], closing: Callable[[], bool],
-                 stamp: Callable[[], Provenance] = lambda: UNSTAMPED) -> None:
+                 stamp: Callable[[], Provenance] = lambda: UNSTAMPED,
+                 live: Callable[[Provenance], bool] = lambda prov: prov.public) -> None:
         self.replies = replies
         self._stamp = stamp                     # a message's provenance, taken on the first line of on_message
+        self._live = live                       # may a reply stamped so still go on air?
         self._stamps: collections.OrderedDict[int, Provenance] = collections.OrderedDict()
         self.context = context
         self.public_history: collections.deque[tuple[str, str, str, str]] = collections.deque(maxlen=6)
@@ -156,6 +158,10 @@ class TwitchSession:
     @property
     def channel(self) -> str:
         return self._channel
+
+    def _stamp_of(self, message: TwitchMessage) -> Provenance:
+        """The provenance `message` was stamped with on arrival (private when unknown)."""
+        return self._stamps.get(id(message), UNSTAMPED)
 
     def transport_status(self) -> dict[str, Any]:
         return self.transport.status()
@@ -557,6 +563,8 @@ class TwitchSession:
                 cfg.get("twitchPickQuestions") is True, cfg.get("twitchViewerCutoff", 10),
                 now=now, stats=self.stats,
             )
+            # a message whose lane closed since it arrived is never answered on air - nor holds up the others
+            queued_items = [item for item in queued_items if self._live(self._stamp_of(item.message))]
             if not queued_items:
                 await asyncio.sleep(0.25)
                 continue
@@ -564,7 +572,7 @@ class TwitchSession:
             # Reserve the regular cancellable voice lane without barging in on the host (the busy check above ran
             # in this same tick, so the claim succeeds; a refusal puts the batch back untouched).
             # the reply turn's provenance: the most private / oldest of the messages it may answer
-            owner = ChatTurn(merge(*(self._stamps.get(id(m), UNSTAMPED) for m in candidates)))
+            owner = ChatTurn(merge(*(self._stamp_of(m) for m in candidates)))
             if not self._voice.try_claim_public(owner, lane="twitch"):
                 self.replies.requeue_front(queued_items, backoff_sec=0.3, count_attempt=False, stats=self.stats)
                 continue

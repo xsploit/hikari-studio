@@ -3229,9 +3229,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 continue
             # Prepare asynchronously without blocking viewers; claim runtime._chat_turn only at playback handoff.
             pending_commentary = None
-            if not modes.live(event.get("prov")):
-                continue                                 # its lane closed since the beat came in
-            owner = ChatTurn(event["prov"])
+            owner = ChatTurn(event["prov"])              # (stale: PublicSink refuses its prompt and voice)
             commentary_turn = owner
             voice.reserve_public(owner, lane="commentary")
             commentary_phase = "preparing"
@@ -3335,7 +3333,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         gateway=lambda: runtime.ai.gateway, decisions=lambda: runtime.decisions,
         emit_hook=lambda name, payload: runtime.hooks.emit_async(name, runtime, payload),
         purge_ledger=_purge_ledger, run_turn=_run_twitch_turn, cancel_narration_prep=_cancel_narration_prep,
-        closing=lambda: _closing() is not None, stamp=lambda: modes.stamp("twitch"))
+        closing=lambda: _closing() is not None, stamp=lambda: modes.stamp("twitch"), live=modes.live)
     runtime.twitch_status = twitch_session.transport.status
     runtime.twitch_context = twitch_context
     runtime.twitch_replies = twitch_replies
