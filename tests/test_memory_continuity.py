@@ -252,7 +252,7 @@ def test_config_migration(tmp: Path) -> None:
     check("config. default memory section is exactly the new schema",
           DEFAULT_MEMORY_CFG == {"enabled": True, "persistHistory": True, "historyTurns": 24,
                                  "embeddingProvider": "vercel", "recallTopK": 6, "autoExtract": True,
-                                 "onAirLedger": True, "notesEnabled": False, "notesModel": "",
+                                 "onAirLedger": True, "notesEnabled": False, "consolidateFacts": True, "notesModel": "",
                                  "legacyPublicThroughId": 0})
     check("config. legacy brainMode in a patch is mapped", sanitize_ai_brain_patch({"brainMode": "local_4b_fish"})["brainMode"] == "vercel_fish")
     check("config. memory patch validates new keys",

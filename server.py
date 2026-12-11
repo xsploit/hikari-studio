@@ -54,7 +54,7 @@ from core.puppet_adapter import (
 )
 from core.rig_controller import EMOTE_CATALOG, VFX_PARAMS, RigController
 from core.wardrobe import WARDROBE_STYLES
-from modules import fish_asr_stream, http_pool, parakeet_asr, server_keys
+from modules import fish_asr_stream, http_pool, memory_consolidation, parakeet_asr, server_keys
 from modules.ai_companion import (
     BRAIN_MODES, MAX_CHAT_CHARS, AICompanion, HIKARI_PERSONALITY, explicit_cue_tag, TAG_TO_STATE, parse_emotion_and_clean,
 )
@@ -1598,6 +1598,25 @@ class StudioRuntime:
         except Exception as exc:
             print(f"[Hikari Studio] Running notes unavailable: {exc.__class__.__name__}", flush=True)
             self.ai.notes = None
+        try:
+            want = mem.get("consolidateFacts", True) is True and self.memory.enabled
+            if want and self.memory.consolidator is None:
+                route = self.ai.text_route
+                self.memory.consolidator = memory_consolidation.FactConsolidator(
+                    self.memory, self._consolidate_complete, label=route.model)
+                self.memory.consolidator.kick(delay=30.0)        # read any backlog shortly after startup
+            elif not want and self.memory.consolidator is not None:
+                self.memory.consolidator.cancel()
+                self.memory.consolidator = None
+        except Exception as exc:
+            print(f"[Hikari Studio] Fact consolidation unavailable: {exc.__class__.__name__}", flush=True)
+            self.memory.consolidator = None
+
+    async def _consolidate_complete(self, system: str, user: str) -> str:
+        """The fact consolidation call: the LOCAL model only (Basalt / Qwen on loopback), never the hosted
+        gateway. It runs while the conversation is idle and waits for the shared local slot."""
+        return await self.ai.text_route.background_complete(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}])
 
     async def _summarize_notes(self, system: str, user: str) -> str:
         """The notes rewrite: one hosted gateway completion, off the speech path (memory.notesModel or the chat

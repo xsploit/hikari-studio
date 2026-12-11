@@ -367,6 +367,35 @@ class LocalTextRoute:
             raise RouteFailure("before_output", "empty_reply")
         return text
 
+    async def background_complete(self, messages: list[dict[str, Any]], *, max_tokens: int = 1200,
+                                  temperature: float = 0.1, timeout: float = 240.0) -> str:
+        """One whole non-streamed reply for background work (memory consolidation), never spoken. Same server,
+        model and thinking-off value as the spoken lanes, and the same single slot: it waits its turn there, so
+        a spoken line never shares the model with it. Spoken-lane selection, lanes, latch and breaker do not
+        apply. Raises RouteFailure. Never falls back to the hosted route."""
+        if not server_keys.is_loopback_base(self.base_url):
+            raise RouteFailure("before_output", "not_loopback")
+        payload = {"model": self.model, "messages": messages, "stream": False, "temperature": float(temperature),
+                   "max_tokens": int(max_tokens), "reasoning_effort": self.thinking_off}
+        headers = {"Content-Type": "application/json", "x-session-id": self.session_id("memory")}
+        slot = self._slot_for_loop()
+        async with slot:
+            try:
+                resp = await http_pool.client().post(f"{self.base_url}/chat/completions", headers=headers,
+                                                     json=payload, timeout=httpx.Timeout(timeout, connect=3.0))
+            except (httpx.HTTPError, OSError) as exc:
+                raise RouteFailure("before_output", exc.__class__.__name__) from None
+        if resp.status_code >= 400:
+            raise RouteFailure("before_output", f"http_{resp.status_code}")
+        try:
+            msg = ((resp.json().get("choices") or [{}])[0].get("message") or {})
+        except (ValueError, AttributeError, IndexError):
+            raise RouteFailure("before_output", "bad_json") from None
+        text = msg.get("content") if isinstance(msg.get("content"), str) else ""
+        if not text.strip():
+            raise RouteFailure("before_output", "empty_reply")
+        return text
+
     def _lane_status(self, lane: str) -> dict[str, str]:
         why = self.blocked(lane)
         if not why:

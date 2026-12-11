@@ -468,7 +468,7 @@ def sanitize_memory_patch(values: dict[str, Any]) -> dict[str, Any]:
             out["recallTopK"] = max(1, min(12, int(values["recallTopK"])))
         except (TypeError, ValueError):
             out["recallTopK"] = DEFAULT_MEMORY_CFG["recallTopK"]
-    for k in ("onAirLedger", "notesEnabled"):             # context harness switches (strict booleans)
+    for k in ("onAirLedger", "notesEnabled", "consolidateFacts"):   # context harness switches (strict booleans)
         if k in values and isinstance(values[k], bool):
             out[k] = values[k]
     if "notesModel" in values:
