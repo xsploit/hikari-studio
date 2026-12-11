@@ -15,7 +15,6 @@ from modules.decision_engine import ChoiceQuestion, run_typed_decision
 from modules.etlegacy_game import (EtLegacyGame, GameActionResult, PLAYSTYLES, coarse_sector, objective_label,
                                    obs_output_live)
 from modules.fish_tts_stream import FISH_FREE_MODELS
-from modules.game_mood import GameMood
 from modules.game_viewer_votes import ViewerVotes, resolve_suggestion, suggestion_command
 from modules.match_context import match_state
 from modules.match_result import RoundResult, RoundResultFeed, result_commentary_facts, result_context
@@ -79,6 +78,17 @@ _EVENT_PRIORITY: dict[str, int] = {
 HELIX_VIEWER_MAX_AGE_SEC = 150.0
 DECIDER_MAX_CALLS_PER_MIN = 6
 DECIDER_MAX_CANDIDATES = 6
+STYLE_HOLD_SEC = 30.0          # the mood-driven playstyle changes at most this often (no flapping at the edges)
+
+
+def playstyle_for_mood(valence: float, arousal: float) -> str:
+    """Her one shared mood picks how she plays: upset and wound up (or very down) -> careful, happy and hyped ->
+    aggressive, anything else -> normal."""
+    if valence <= -0.25 and (arousal >= 0.2 or valence <= -0.4):
+        return "careful"
+    if valence >= 0.35 and arousal >= 0.4:
+        return "aggressive"
+    return "normal"
 _PRIMARY_OBJ_PREFIXES = ("BUILD_", "PLANT_", "ESCORT_", "FLAG_", "CAPPOINT_", "CHECKPOINT_", "SWITCH_", "RIDE_")
 _SUPPORT_FIRE_PREFIXES = ("MOUNT_", "MOUNTMG42_", "MOBILEMG42_", "REPAIRMG42_", "AIRSTRIKE_",
                           "MOBILEMORTAR_", "MORTAR_", "SMOKEBOMB_", "SATCHEL_", "ARTILLERY_")
@@ -295,7 +305,9 @@ class EtLegacyGamePlugin(StudioPlugin):
         self._decision_timestamps: deque[float] = deque(maxlen=16)
         self._last_decision_meta: dict | None = None
         self._detour_outcomes: dict[str, dict[str, int]] = {}
-        self.mood = GameMood()
+        self._mood_style = "normal"
+        self._mood_style_since = float("-inf")
+        self._mood_why = ""
         self._style_sent_at = float("-inf")
         self._last_action_ack: dict | None = None
         self._last_operator_at = float("-inf")
@@ -444,7 +456,7 @@ class EtLegacyGamePlugin(StudioPlugin):
         self.last_state = None
         self._detour_outcomes.clear()
         self._last_action_ack = None
-        self.mood.reset()
+        self._mood_why = ""
 
     async def fresh_context(self, ctx, data):
         match = self.match
@@ -468,8 +480,7 @@ class EtLegacyGamePlugin(StudioPlugin):
             return ""
         facts = _sanitized_public_facts(self.match if match is None else match, self.live, self.channel())
         facts["your_role"] = "You are the Hikari player being followed by the OBS camera."
-        if self.settings.get("playstyle", "auto") == "auto":
-            facts["your_mood"] = self.mood.public()
+        facts["your_playstyle"] = self._current_style()
         if previous:
             facts["previous_map_result"] = previous
         return "Live game observations (data): " + json.dumps(facts, ensure_ascii=False)
@@ -548,6 +559,16 @@ class EtLegacyGamePlugin(StudioPlugin):
         if command and argument:
             self._record_viewer_vote(channel, login, msg_id, argument, explicit=True)
         return command
+
+    def record_viewer_intent(self, channel: str, login: str, msg_id: str, goal: str) -> bool:
+        """A chat line the decision model read as asking for one of the current legal moves counts as that viewer's
+        vote, the same as a typed command (one vote per viewer, with the usual cooldown)."""
+        if goal not in self.viewer_options(channel):
+            return False
+        if self._viewer_votes.record(self.match.get("map_id", ""), login, msg_id, goal, time.monotonic()):
+            print(f"[Hikari Studio] ET viewer request queued for Decider: {goal}", flush=True)
+            return True
+        return False
 
     def on_twitch_approved(self, _ctx, payload) -> None:
         """A moderated, tagged chat message can cast the same vote as a typed command."""
@@ -831,6 +852,16 @@ class EtLegacyGamePlugin(StudioPlugin):
             self._seen_combat = set(sorted(self._seen_combat)[-32:])
         if newest_combat:
             kind = "died" if newest_combat == "died" else "elimination"
+            if kind == "died":
+                tac = self._build_tactical_context(curr, dict(curr.get("options") or {}), time.monotonic())
+                spot = tac.get("repeated_death_sector") or tac.get("approximate_death_sector") or {}
+                deaths = int(spot.get("deaths") or 0) if isinstance(spot, dict) else 0
+                if deaths >= 2:
+                    self._nudge_mood("angry", 2.0, f"died {deaths} times in the same spot")
+                else:
+                    self._nudge_mood("pout", 1.0, "just died")
+            else:
+                self._nudge_mood("excited", 1.0, "got a kill")
             self._emit_entertain_event(kind, "confirmed", curr, detail={"combat": newest_combat}, ambiguous=(kind == "died"))
             return
         # 4) Respawned back into action
@@ -1163,10 +1194,10 @@ class EtLegacyGamePlugin(StudioPlugin):
         if tactical:
             decision_state["tactical"] = tactical
         if self.settings.get("playstyle", "auto") == "auto":
-            decision_state["mood"] = self.mood.public()
-            instruction += (" Hikari's mood and playstyle are in state.mood; let them color the choice: when "
-                            "frustrated or rattled, avoid repeating the push that keeps failing; when confident, "
-                            "press the main objective.")
+            decision_state["mood"] = {"feeling": self._shared_mood()["label"], "playstyle": self._mood_style}
+            instruction += (" Hikari's mood and playstyle are in state.mood; let them color the choice: when she is "
+                            "upset or wound up, avoid repeating the push that keeps failing; when she is happy and "
+                            "hyped, press the main objective.")
         if viewer_hint:
             decision_state["viewer_hint"] = viewer_hint
         if controller == "decider":
@@ -1200,22 +1231,39 @@ class EtLegacyGamePlugin(StudioPlugin):
         result = json.loads(raw)
         return result.get("objective") if isinstance(result, dict) and set(result) == {"objective"} else None
 
+    def _shared_mood(self) -> dict:
+        """Studio's one mood (fed by chat, her own lines and game events); calm baseline when unavailable."""
+        get = getattr(getattr(self.studio, "decisions", None), "get_mood_state", None)
+        state = get() if callable(get) else None
+        return state if isinstance(state, dict) else {"valence": 0.0, "arousal": 0.0, "label": "calm, at baseline"}
+
+    def _nudge_mood(self, emotion: str, weight: float, why: str) -> None:
+        nudge = getattr(getattr(self.studio, "decisions", None), "nudge_mood", None)
+        if callable(nudge):
+            nudge(emotion, weight)
+            self._mood_why = why
+
+    def _current_style(self) -> str:
+        fixed = self.settings.get("playstyle", "auto")
+        return fixed if fixed in PLAYSTYLES else self._mood_style
+
     async def _update_mood(self, snap: dict) -> None:
-        """Recent play -> mood -> the bot's playstyle, plus one spoken cue when the mood changes.
+        """Shared mood -> the bot's playstyle, plus one spoken cue when the playstyle changes.
 
         playstyle "auto" follows the mood; a fixed playstyle setting pins it and keeps the mood out of prompts.
         The bot reports its style in every snapshot, so a restarted server is re-synced within ~10 seconds.
         """
         now = self.updated
-        fixed = self.settings.get("playstyle", "auto")
-        if fixed in PLAYSTYLES:
-            desired = fixed
-        else:
-            tactical = self._build_tactical_context(snap, dict(snap.get("options") or {}), now)
-            if self.mood.update(tactical, now):
-                print(f"[Hikari Studio] ET mood: {self.mood.mood} ({self.mood.reason}) -> {self.mood.style}", flush=True)
-                self._emit_entertain_event("mood_changed", "confirmed", snap, detail={"mood": self.mood.public()})
-            desired = self.mood.style
+        if self.settings.get("playstyle", "auto") not in PLAYSTYLES:
+            mood = self._shared_mood()
+            target = playstyle_for_mood(float(mood.get("valence") or 0.0), float(mood.get("arousal") or 0.0))
+            if target != self._mood_style and now - self._mood_style_since >= STYLE_HOLD_SEC:
+                self._mood_style, self._mood_style_since = target, now
+                why = self._mood_why or "her mood shifted"
+                print(f"[Hikari Studio] ET playstyle: {target} (feeling {mood.get('label')}; {why})", flush=True)
+                self._emit_entertain_event("mood_changed", "confirmed", snap, detail={
+                    "mood": {"feeling": mood.get("label"), "playstyle": target, "why": why}})
+        desired = self._current_style()
         if snap.get("playstyle") != desired and now - self._style_sent_at >= 10.0:
             self._style_sent_at = now
             await asyncio.to_thread(self.game.set_style, desired)

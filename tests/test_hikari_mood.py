@@ -1,4 +1,4 @@
-"""Hikari's mood -> Omni-Bot playstyle. Offline: fake game transport, no ET server, no AI calls."""
+"""Hikari's one shared mood -> Omni-Bot playstyle. Offline: fake game transport, no ET server, no AI calls."""
 from __future__ import annotations
 
 import asyncio
@@ -14,56 +14,33 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from modules import etlegacy_game as game_mod
-from modules.game_mood import HOLD_SEC, GameMood, read_mood
+from modules.decision_engine import DecisionEngine
 from plugins import etlegacy_game as plugin_mod
+from plugins.etlegacy_game import STYLE_HOLD_SEC, playstyle_for_mood
 
 GM = ROOT / "scripts" / "streaming" / "omnibot" / "adapters" / "et" / "scripts" / "hikari_game_plugin.gm"
 
 
-class ReadMoodTests(unittest.TestCase):
-    def test_repeated_deaths_in_one_spot_are_frustrating(self):
-        native = {"recent_deaths_90s": 2, "repeated_death_sector": {"sector": "3:4", "deaths": 2}}
-        self.assertEqual(read_mood(native), ("frustrated", "died 2 times in the same spot"))
-        approx = {"recent_deaths_90s": 3, "approximate_death_sector": {"sector": "1:1", "deaths": 3}}
-        self.assertEqual(read_mood(approx)[0], "frustrated")
-        objective = {"repeated_death_objectives": [{"objective": "BUILD_Tank", "label": "repair tank", "deaths": 2}]}
-        self.assertEqual(read_mood(objective), ("frustrated", "died 2 times going for repair tank"))
+class PlaystyleTests(unittest.TestCase):
+    def test_mood_regions(self):
+        self.assertEqual(playstyle_for_mood(0.0, 0.0), "normal")
+        self.assertEqual(playstyle_for_mood(-0.3, 0.4), "careful")      # upset and wound up
+        self.assertEqual(playstyle_for_mood(-0.5, -0.3), "careful")     # very down
+        self.assertEqual(playstyle_for_mood(-0.3, 0.0), "normal")       # a bit down but calm
+        self.assertEqual(playstyle_for_mood(0.4, 0.5), "aggressive")    # happy and hyped
+        self.assertEqual(playstyle_for_mood(0.5, 0.1), "normal")        # happy but relaxed
 
-    def test_scattered_deaths_rattle_and_a_clean_streak_is_confident(self):
-        self.assertEqual(read_mood({"recent_deaths_90s": 3})[0], "rattled")
-        self.assertEqual(read_mood({"recent_eliminations_90s": 3})[0], "confident")
-        # a streak that includes a death is not confidence
-        self.assertEqual(read_mood({"recent_eliminations_90s": 4, "recent_deaths_90s": 1})[0], "focused")
-
-    def test_quiet_or_missing_data_is_focused(self):
-        self.assertEqual(read_mood({})[0], "focused")
-        self.assertEqual(read_mood(None)[0], "focused")
-        self.assertEqual(read_mood({"recent_deaths_90s": 2})[0], "focused")
-        self.assertEqual(read_mood({"repeated_death_sector": {"deaths": 1}})[0], "focused")
-
-
-class GameMoodTests(unittest.TestCase):
-    def test_stronger_mood_takes_over_at_once_and_weaker_waits(self):
-        mood = GameMood()
-        self.assertTrue(mood.update({"recent_eliminations_90s": 3}, now=100.0))
-        self.assertEqual((mood.mood, mood.style), ("confident", "aggressive"))
-        # frustration outranks confidence: immediate
-        self.assertTrue(mood.update({"repeated_death_sector": {"deaths": 2}}, now=101.0))
-        self.assertEqual((mood.mood, mood.style), ("frustrated", "careful"))
-        # calming down has to wait out the hold
-        self.assertFalse(mood.update({}, now=101.0 + HOLD_SEC - 1))
-        self.assertEqual(mood.mood, "frustrated")
-        self.assertTrue(mood.update({}, now=101.0 + HOLD_SEC))
-        self.assertEqual((mood.mood, mood.style), ("focused", "normal"))
-
-    def test_same_mood_refreshes_reason_only(self):
-        mood = GameMood()
-        mood.update({"repeated_death_sector": {"deaths": 2}}, now=0.0)
-        self.assertFalse(mood.update({"repeated_death_sector": {"deaths": 3}}, now=1.0))
-        self.assertEqual(mood.public(), {"mood": "frustrated", "playstyle": "careful",
-                                         "why": "died 3 times in the same spot"})
-        mood.reset()
-        self.assertEqual(mood.public()["mood"], "focused")
+    def test_game_events_through_the_real_shared_mood(self):
+        def run(*nudges):
+            engine = DecisionEngine(clock=lambda: 0.0)
+            for emotion, weight in nudges:
+                engine.nudge_mood(emotion, weight)
+            st = engine.get_mood_state()
+            return playstyle_for_mood(st["valence"], st["arousal"])
+        self.assertEqual(run(("pout", 1.0)), "normal")                       # one death is not tilt
+        self.assertEqual(run(("pout", 1.0), ("angry", 2.0)), "careful")      # second death in the same spot
+        self.assertEqual(run(("excited", 1.0), ("excited", 1.0)), "normal")
+        self.assertEqual(run(*[("excited", 1.0)] * 3), "aggressive")         # a three-kill streak
 
 
 class _Transport(game_mod.EtLegacyGame):
@@ -124,46 +101,61 @@ class _FakeGame:
         return True
 
 
-def _bare_plugin():
+class _Decisions:
+    def __init__(self, valence=0.0, arousal=0.0, label="calm, at baseline"):
+        self.state = {"valence": valence, "arousal": arousal, "label": label}
+        self.nudges: list[tuple[str, float]] = []
+
+    def get_mood_state(self):
+        return dict(self.state)
+
+    def nudge_mood(self, emotion, weight):
+        self.nudges.append((emotion, weight))
+
+
+def _plugin(decisions=None):
     plugin = plugin_mod.EtLegacyGamePlugin()
-    plugin.studio = SimpleNamespace(ai=SimpleNamespace(cfg={}), config=SimpleNamespace(data={"ai": {}}))
-    plugin.live = None
-    plugin.results = None
-    plugin.match = {}
-    plugin._test_override_until = None
-    plugin._viewer_votes = plugin_mod.ViewerVotes()
-    return plugin
-
-
-def _plugin(tactical: dict):
-    plugin = _bare_plugin()
-    plugin.mood = GameMood()
-    plugin._style_sent_at = float("-inf")
+    studio = SimpleNamespace(ai=SimpleNamespace(cfg={}), config=SimpleNamespace(data={"ai": {}}),
+                             decisions=decisions or _Decisions())
+    plugin.register(SimpleNamespace(register=lambda *a: None), studio)
     plugin.game = _FakeGame()
     plugin.updated = 1000.0
     plugin.events = []
     plugin._emit_entertain_event = lambda kind, status, match, **kw: plugin.events.append((kind, status, kw))
-    plugin._build_tactical_context = lambda snap, pool, now: tactical
     return plugin
 
 
 class PluginMoodTests(unittest.TestCase):
-    def test_frustration_switches_to_careful_and_speaks_once(self):
-        plugin = _plugin({"repeated_death_sector": {"sector": "2:2", "deaths": 2}})
+    def test_upset_mood_switches_to_careful_and_speaks_once(self):
+        plugin = _plugin(_Decisions(-0.4, 0.5, "a bit down and energetic"))
+        plugin._mood_why = "died 2 times in the same spot"
         asyncio.run(plugin._update_mood({"playstyle": "normal"}))
         self.assertEqual(plugin.game.styles, ["careful"])
         self.assertEqual(len(plugin.events), 1)
         kind, status, kw = plugin.events[0]
         self.assertEqual((kind, status), ("mood_changed", "confirmed"))
-        self.assertEqual(kw["detail"]["mood"]["mood"], "frustrated")
-        # the bot confirmed careful: nothing new to send or say
+        self.assertEqual(kw["detail"]["mood"], {"feeling": "a bit down and energetic", "playstyle": "careful",
+                                                "why": "died 2 times in the same spot"})
         plugin.updated += 30
-        asyncio.run(plugin._update_mood({"playstyle": "careful"}))
-        self.assertEqual(plugin.game.styles, ["careful"])
-        self.assertEqual(len(plugin.events), 1)
+        asyncio.run(plugin._update_mood({"playstyle": "careful"}))       # bot confirmed: nothing new
+        self.assertEqual((plugin.game.styles, len(plugin.events)), (["careful"], 1))
+
+    def test_playstyle_holds_before_changing_again(self):
+        decisions = _Decisions(0.5, 0.6)
+        plugin = _plugin(decisions)
+        asyncio.run(plugin._update_mood({"playstyle": "normal"}))
+        self.assertEqual(plugin._mood_style, "aggressive")
+        decisions.state.update(valence=-0.5, arousal=0.5)
+        plugin.updated += STYLE_HOLD_SEC - 1
+        asyncio.run(plugin._update_mood({"playstyle": "aggressive"}))
+        self.assertEqual(plugin._mood_style, "aggressive")
+        plugin.updated += 1
+        asyncio.run(plugin._update_mood({"playstyle": "aggressive"}))
+        self.assertEqual(plugin._mood_style, "careful")
+        self.assertEqual(len(plugin.events), 2)
 
     def test_resync_after_server_restart_is_throttled(self):
-        plugin = _plugin({})
+        plugin = _plugin()
         asyncio.run(plugin._update_mood({}))              # old GM / fresh server: no style reported
         plugin.updated += 5
         asyncio.run(plugin._update_mood({}))
@@ -173,24 +165,48 @@ class PluginMoodTests(unittest.TestCase):
         self.assertEqual(plugin.events, [])
 
     def test_fixed_playstyle_pins_the_bot_and_skips_mood(self):
-        plugin = _plugin({"repeated_death_sector": {"deaths": 3}})
+        plugin = _plugin(_Decisions(-0.6, 0.6))
         plugin.on_settings_changed({"playstyle": "aggressive"})
         asyncio.run(plugin._update_mood({"playstyle": "normal"}))
         self.assertEqual(plugin.game.styles, ["aggressive"])
         self.assertEqual(plugin.events, [])
-        self.assertEqual(plugin.mood.mood, "focused")
 
     def test_playstyle_setting_is_validated(self):
-        plugin = _bare_plugin()
+        plugin = _plugin()
         self.assertEqual(plugin.settings["playstyle"], "auto")
         plugin.on_settings_changed({"playstyle": "careful"})
         self.assertEqual(plugin.settings["playstyle"], "careful")
         plugin.on_settings_changed({"playstyle": "kamikaze"})
         self.assertEqual(plugin.settings["playstyle"], "careful")
 
-    def test_decider_and_persona_see_the_mood_only_in_auto(self):
-        plugin = _plugin({})
-        plugin.mood.update({"recent_deaths_90s": 3}, now=0.0)
+    def test_deaths_and_kills_nudge_the_shared_mood(self):
+        decisions = _Decisions()
+        plugin = _plugin(decisions)
+        prev = {"map_id": "goldrush", "alive": True, "recent_combat": []}
+        tac = {"repeated_death_sector": {"sector": "2:2", "deaths": 2}}
+        with patch.object(plugin, "_build_tactical_context", return_value=tac):
+            plugin._detect_match_events(prev, {**prev, "alive": False,
+                                               "recent_combat": [{"match_time_ms": 1, "event": "died"}]})
+        with patch.object(plugin, "_build_tactical_context", return_value={}):
+            plugin._detect_match_events(prev, {**prev, "alive": False,
+                                               "recent_combat": [{"match_time_ms": 2, "event": "died"}]})
+            plugin._detect_match_events(prev, {**prev, "recent_combat": [{"match_time_ms": 3, "event": "killed"}]})
+        self.assertEqual(decisions.nudges, [("angry", 2.0), ("pout", 1.0), ("excited", 1.0)])
+        self.assertEqual(plugin._mood_why, "got a kill")
+
+    def test_reviewed_chat_request_counts_as_a_vote(self):
+        plugin = _plugin()
+        plugin.match = {"map_id": "goldrush"}
+        plugin.viewer_options = lambda channel: {"BUILD_Tank": "repair tank"}
+        self.assertTrue(plugin.record_viewer_intent("chan", "alice", "a1", "BUILD_Tank"))
+        self.assertFalse(plugin.record_viewer_intent("chan", "bob", "b1", "PLANT_Bank"))     # not legal now
+        self.assertFalse(plugin.record_viewer_intent("chan", "alice", "a2", "BUILD_Tank"))   # one vote per viewer
+        self.assertEqual(plugin._active_viewer_hint({"BUILD_Tank": "repair tank"})["votes"], 1)
+
+    def test_decider_and_persona_see_the_mood(self):
+        plugin = _plugin(_Decisions(-0.4, 0.5, "a bit down and energetic"))
+        plugin._mood_style = "careful"
+        plugin.live = None
         seen = {}
 
         async def fake_decision(cfg, provider, state, questions):
@@ -199,14 +215,12 @@ class PluginMoodTests(unittest.TestCase):
 
         with patch.object(plugin_mod, "run_typed_decision", fake_decision):
             asyncio.run(plugin.choose({"map": "Gold Rush"}, {"stock": "x"}, "decider"))
-        self.assertEqual(seen["state"]["mood"]["mood"], "rattled")
+        self.assertEqual(seen["state"]["mood"], {"feeling": "a bit down and energetic", "playstyle": "careful"})
         self.assertIn("state.mood", seen["instructions"])
-
         plugin.match = {"map": "Gold Rush", "class": "Engineer"}
         with patch.object(plugin_mod.time, "monotonic", return_value=plugin.updated + 1):
-            self.assertIn('"your_mood": {"mood": "rattled"', plugin.context(None, None))
-            plugin.on_settings_changed({"playstyle": "normal"})
-            self.assertNotIn("your_mood", plugin.context(None, None))
+            self.assertIn('"your_playstyle": "careful"', plugin.context(None, None))
+        plugin.on_settings_changed({"playstyle": "normal"})
         with patch.object(plugin_mod, "run_typed_decision", fake_decision):
             asyncio.run(plugin.choose({"map": "Gold Rush"}, {"stock": "x"}, "decider"))
         self.assertNotIn("mood", seen["state"])

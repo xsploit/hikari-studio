@@ -1068,8 +1068,12 @@ class DecisionEngine:
         self.note_activity()
 
     # -- main entry ---------------------------------------------------------
-    async def decide(self, text: str, source: str = "user", *, allow_llm: bool = True) -> Decision:
-        """Decide emotion + (gated) emote for one message. Never raises."""
+    async def decide(self, text: str, source: str = "user", *, allow_llm: bool = True,
+                     emotion: str | None = None) -> Decision:
+        """Decide emotion + (gated) emote for one message. Never raises.
+
+        `emotion`: already decided upstream (the batched Twitch chat review), so no second model call is made;
+        the local rules still pick the gated emote / wave for it."""
         t0 = time.perf_counter()
         now = self._clock()
         returning = False
@@ -1094,6 +1098,11 @@ class DecisionEngine:
         llm_pick: str | None = None
         model_timing: str | None = None         # a model's explicit IF + WHEN wave answer is authoritative
         backend = self.resolve_decider() if allow_llm else "heuristic"
+        if emotion in EMOTIONS:
+            decision.emotion = emotion
+            decision.tag = EMOTIONS[emotion]["tag"]
+            decision.backend = "chat-review"
+            backend = "heuristic"
         if backend != "heuristic" and str(text or "").strip():
             res = (await self._llm_choose(text, source)) if backend == "llm" else (await self._typed_choose(backend, text, source))
             if res is not None:
@@ -1248,6 +1257,18 @@ class DecisionEngine:
 
     def get_mood_state(self) -> dict[str, Any]:
         return self.mood.state()
+
+    def nudge_mood(self, emotion: str, weight: float = 1.0) -> None:
+        """Move the shared mood toward `emotion` from outside a decision (chat crowd, game events). Never raises."""
+        if emotion not in MOOD_TARGETS:
+            return
+        try:
+            self.mood.nudge(emotion, weight)
+            if self.on_mood is not None:
+                st = self.mood.state()
+                self.on_mood(st["valence"], st["arousal"])
+        except Exception:
+            pass
 
     def _record(self, d: Decision) -> None:
         self.last_decision = d

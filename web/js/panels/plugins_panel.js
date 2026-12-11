@@ -73,7 +73,7 @@ export function renderPluginsPanel(store) {
         selectRow({
           label: 'Hikari playstyle', value: playstyle,
           items: [
-            ['auto', 'Mood-driven (careful after repeated deaths, bold on a streak)'],
+            ['auto', 'Mood-driven (her mood from chat, her own lines and the match)'],
             ['careful', 'Careful (heals first below 75% health)'],
             ['normal', 'Normal (heals first below 50% health)'],
             ['aggressive', 'Aggressive (never stops for health)'],
