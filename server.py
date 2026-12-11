@@ -2714,10 +2714,11 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                     or getattr(runtime, "_fish_start_tasks", None)
                     or interaction in ("thinking", "listening"))
 
-    def twitch_busy() -> bool:
+    def twitch_busy(owner: ChatTurn | None = None) -> bool:
+        """`owner`: the asking lane's own turn, which never counts as blocking itself."""
         turn = getattr(runtime, "_chat_turn", None)
         lip = getattr(runtime, "lipsync", None)
-        return bool(host_voice_busy() or (turn and turn.active) or (lip and lip.is_speaking()))
+        return bool(host_voice_busy() or (turn and turn.active and turn is not owner) or (lip and lip.is_speaking()))
 
     async def stop_twitch_voice() -> None:
         current = getattr(runtime, "_chat_turn", None)
@@ -2997,7 +2998,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         if not fresh:
             return False
         if event.get("time_sensitive"):
-            return pending_commentary is None and not twitch_replies.has_pending() and not twitch_busy()
+            # its own installed turn (streamed path, before first audio) never makes the voice busy for itself
+            return pending_commentary is None and not twitch_replies.has_pending() and not twitch_busy(owner)
         return True
 
     def _commentary_lane_free() -> bool:
