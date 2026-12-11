@@ -230,7 +230,7 @@ class Rt(server.StudioRuntime):
         self.receipts = server.Receipts()
         self.decisions = SimpleNamespace(resolve_decider=lambda: "heuristic", cfg={},
                                          decide=AsyncMock(return_value=Decision(source="reply")),
-                                         get_mood_state=lambda: {})
+                                         get_mood_state=lambda: {"valence": 0.4, "arousal": 0.5, "label": "upbeat and energetic"})
         self.decide_and_apply = AsyncMock(return_value=Decision(source="user"))
         self.ensure_memory = AsyncMock()
         self.memory = SimpleNamespace(close=AsyncMock(), last_recall=[], last_recall_ms=0.0)
@@ -524,6 +524,11 @@ async def rehearsal(tmp: Path) -> None:
             check("6. narration prompt: event cue + chat not yet narrated (human, untagged; no bots / spam / tags)",
                   "Auto Yapper, game event" in blob and "lol that jump" in blob and "streamboo" not in blob
                   and "example-promo" not in blob and "favorite food" not in blob, blob[-700:])
+            check("6. narration prompt: unhinged narrator style, and the cue is still the last instruction",
+                  server.NARRATOR_STYLE in blob and "Auto Yapper" in str(cmsgs[-1].get("content")), blob[-300:])
+            check("6. narration prompt carries her shared mood when Studio has one",
+                  "Your mood right now: upbeat and energetic" in blob,
+                  str(type(getattr(rt, "decisions", None))))
             fresh_after = getattr(rt.twitch_context, "new_human_chat", None)
             check("6. delivery consumed that chat: nothing is new for the next beat",
                   fresh_after is not None and not fresh_after("example"), "no consumption tracking")

@@ -119,6 +119,13 @@ CONFIG_SECTIONS = ("stage", "camera", "shader", "rig", "lipsync", "visemes", "ai
 CHAT_MOOD_WEIGHT = 0.3                # one reviewed chat line nudges her mood a little; a hyped chat moves it a lot
 PROBE_VIEWER_COOLDOWN_SEC = 600.0     # she calls out the same viewer's injection attempt at most every 10 min
 PROBE_GLOBAL_COOLDOWN_SEC = 120.0     # and any injection attempt at most every 2 min
+# Auto Yapper (narrator) voice: chaotic AI-streamer energy, still Hikari's own character. Tune freely.
+NARRATOR_STYLE = (
+    "Narrator style: unhinged gremlin energy. Hot takes, petty grudges against whoever just killed you, overconfident "
+    "predictions that age badly, roasting chat and yourself, wildly dramatic overreactions to tiny things, deadpan "
+    "non-sequiturs, mock-villain plans for world domination. One or two punchy sentences; never explain the joke, "
+    "never apologize for being chaotic, never sound like a sports caster. You are Hikari, not any other streamer."
+)
 TMP_DIR = HERE / "data" / "tmp"                      # private (never served)
 CUSTOM_ASSETS_DIR = HERE / "data" / "custom_assets"  # validated eye / hair images (never served)
 MAX_VIDEO_BYTES = 120 * 1024 * 1024
@@ -2843,7 +2850,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         No synthetic user turn, no private pinned notes, no host chat, and no history/memory writes.
         Auto Yapper is its own lane: it never sees the direct-reply conversation, her earlier lines are not read
         back to it (they were being recycled), and chat appears only as lines that are NEW since her last delivered
-        beat (`new_chat_json`; bots / spam / blocked never count). The game block has no HP / ammo / timers
+        beat (`new_chat_json`; bots / spam / injection attempts never count). The game block has no HP / ammo / timers
         (narration_game_block). The cue says whether this is an actual game event or a quiet beat.
         `public_context` / `facts`: the game block and cue facts captured right before this request (context
         harness); None = the event's own. `ledger_block`: finished-map results only."""
@@ -2889,6 +2896,12 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 "only means an objective left the available list, NOT that it was completed; only 'confirmed' "
                 "has actually happened. Never invent events, completions, kills, or private details."
             )
+        get_mood = getattr(runtime.decisions, "get_mood_state", None)
+        mood = get_mood() if callable(get_mood) else None
+        label = mood.get("label") if isinstance(mood, dict) else None
+        msgs.append({"role": "system", "content": NARRATOR_STYLE + (
+            f" Your mood right now: {label}. Let it show: tilted when you keep dying, insufferable when you are winning."
+            if label else "")})
         msgs.append({"role": "system", "content": cue})
         return msgs
 
