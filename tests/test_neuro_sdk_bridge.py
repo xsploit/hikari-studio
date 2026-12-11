@@ -39,7 +39,6 @@ from modules.lipsync import LiveLipSyncEngine  # noqa: E402
 from modules.neuro_sdk import (  # noqa: E402
     ActionSpec,
     GameSession,
-    MAX_PATTERN_INPUT_LENGTH,
     MAX_PATTERN_LENGTH,
     NeuroSdkServer,
     parse_client_message,
@@ -325,59 +324,55 @@ class NeuroProtocolUnitTests(unittest.TestCase):
         self.assertTrue(validate_action_data(None, {})[0])
         self.assertFalse(validate_action_data(None, {"extra": 1})[0])
 
-        # Truly unsafe / impossible keywords are rejected at registration.
+        # Only impossible reference keywords ($ref / $dynamicRef) and structural errors reject registration.
         for bad_schema in (
             {"type": "array"},
             {"type": "object", "$ref": "#/defs/x"},
             {"type": "object", "$dynamicRef": "#meta"},
-            {"type": "object", "$defs": {"a": {"type": "string"}}},
         ):
             self.assertFalse(validate_action_schema(bad_schema)[0], f"Expected rejection for {bad_schema}")
 
-        # Poorly-supported non-ref keywords are accepted-and-skipped with a warning (never drop action).
+        # Unused $defs / $vocabulary / $dynamicAnchor and poorly-supported non-ref keywords are
+        # accepted-and-skipped with a warning (never drop an otherwise valid action).
         for warn_schema in (
+            {"type": "object", "$defs": {"a": {"type": "string"}}, "properties": {"x": {"type": "string"}}},
+            {"type": "object", "$vocabulary": {"https://example.invalid/v": True}},
+            {"type": "object", "$dynamicAnchor": "meta"},
             {"type": "object", "oneOf": [{"type": "object"}]},
             {"type": "object", "properties": {"n": {"type": "integer", "multipleOf": 2}}},
             {"type": "object", "additionalProperties": {"type": "string"}},
         ):
-            ok_w, err_w, _pats, warns = prepare_action_schema(warn_schema)
+            ok_w, err_w, _prep, warns = prepare_action_schema(warn_schema)
             self.assertTrue(ok_w, err_w)
             self.assertTrue(warns, f"Expected schema warning for {warn_schema}")
 
     def test_unity_format_pattern_and_inscryption_godot_schemas(self) -> None:
-        # 1) Official Unity SDK schema using `pattern` + `format`.
+        # 1) Official Unity SDK schema using `pattern` + `format`: both accepted with ZERO warnings,
+        #    neither enforced locally (so catastrophic regexes cannot stall the event loop).
         unity_schema = {
             "type": "object",
             "properties": {
-                "player_tag": {"type": "string", "pattern": "^[a-z0-9_]+$", "format": "uuid", "minLength": 3},
+                "player_tag": {"type": "string", "pattern": "^(a+)+$", "format": "uuid", "minLength": 3},
                 "timestamp": {"type": "string", "format": "date-time"},
             },
             "required": ["player_tag"],
         }
-        ok_u, err_u, compiled_u, warns_u = prepare_action_schema(unity_schema)
+        ok_u, err_u, prep_u, warns_u = prepare_action_schema(unity_schema)
         self.assertTrue(ok_u, err_u)
         self.assertEqual(warns_u, [])
-        # `format` is treated as annotation (not enforced), while `pattern` is strictly enforced.
-        self.assertTrue(validate_action_data(unity_schema, {"player_tag": "abc_123", "timestamp": "not-iso"}, compiled_patterns=compiled_u)[0])
-        self.assertFalse(validate_action_data(unity_schema, {"player_tag": "BAD TAG!"}, compiled_patterns=compiled_u)[0])
-        # Strings exceeding MAX_PATTERN_INPUT_LENGTH fail pattern check cleanly in bounded time.
-        self.assertFalse(validate_action_data(
-            unity_schema, {"player_tag": "a" * (MAX_PATTERN_INPUT_LENGTH + 1)}, compiled_patterns=compiled_u,
-        )[0])
+        self.assertEqual(prep_u["properties"]["player_tag"]["pattern"], "^(a+)+$")
+        # Non-matching pattern & format strings pass local validation without regex execution; minLength still applies.
+        self.assertTrue(validate_action_data(prep_u, {"player_tag": "BAD TAG!", "timestamp": "not-iso"})[0])
+        self.assertTrue(validate_action_data(prep_u, {"player_tag": "a" * 300 + "!"})[0])
+        self.assertFalse(validate_action_data(prep_u, {"player_tag": "ab"})[0])
 
-        # 2) Invalid or oversized regex pattern: action is STILL accepted, constraint skipped with warning.
-        bad_pat_schema = {"type": "object", "properties": {"s": {"type": "string", "pattern": "[unclosed"}}}
-        ok_bp, _err_bp, comp_bp, warns_bp = prepare_action_schema(bad_pat_schema)
-        self.assertTrue(ok_bp)
-        self.assertEqual(comp_bp, {})
-        self.assertTrue(warns_bp)
-        self.assertTrue(validate_action_data(bad_pat_schema, {"s": "anything"}, compiled_patterns=comp_bp)[0])
-
-        long_pat_schema = {"type": "object", "properties": {"s": {"type": "string", "pattern": "a" * (MAX_PATTERN_LENGTH + 1)}}}
-        ok_lp, _err_lp, comp_lp, warns_lp = prepare_action_schema(long_pat_schema)
-        self.assertTrue(ok_lp)
-        self.assertEqual(comp_lp, {})
-        self.assertTrue(warns_lp)
+        # 2) Oversized pattern (>256 chars) is truncated to MAX_PATTERN_LENGTH for the model with zero warnings.
+        long_pat = "a" * (MAX_PATTERN_LENGTH + 40)
+        long_pat_schema = {"type": "object", "properties": {"s": {"type": "string", "pattern": long_pat}}}
+        ok_lp, err_lp, prep_lp, warns_lp = prepare_action_schema(long_pat_schema)
+        self.assertTrue(ok_lp, err_lp)
+        self.assertEqual(warns_lp, [])
+        self.assertEqual(len(prep_lp["properties"]["s"]["pattern"]), MAX_PATTERN_LENGTH)
 
         # 3) Sampled Inscryption (ChooseAction / ChooseMultipleAction) & Godot (JsonUtils.wrap_schema) schemas.
         inscryption_choose = {
@@ -952,6 +947,132 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                     self.assertTrue(await wait_until(lambda: plugin.server.stats["actions_dropped_stale_epoch"] >= 1))
                     with self.assertRaises(asyncio.TimeoutError):
                         await game.recv_action(timeout=0.15)
+            finally:
+                await hooks.emit_async("on_studio_stop", studio, None)
+
+        run(go())
+
+    def test_studio_stop_awaits_in_progress_websocket_teardown_after_live_disable(self) -> None:
+        studio = FakeStudio()
+        hooks, pm, plugin = _load_bridge(studio)
+        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
+        pm.set_enabled("neuro_sdk_bridge", True)
+
+        async def go() -> None:
+            await hooks.emit_async("on_studio_start", studio, None)
+            assert plugin.server is not None and plugin.server._server is not None
+            srv = plugin.server._server
+            real_wait_closed = srv.wait_closed
+            wait_entered = asyncio.Event()
+            allow_close = asyncio.Event()
+            close_finished = False
+
+            async def slow_wait_closed() -> None:
+                nonlocal close_finished
+                wait_entered.set()
+                await allow_close.wait()
+                await real_wait_closed()
+                close_finished = True
+
+            srv.wait_closed = slow_wait_closed  # type: ignore[method-assign]
+
+            # Live disable starts teardown and blocks inside wait_closed().
+            pm.set_enabled("neuro_sdk_bridge", False)
+            await asyncio.wait_for(wait_entered.wait(), timeout=2.0)
+
+            # Studio stop cancels the live-disable task, but MUST still await shielded teardown!
+            stop_task = asyncio.create_task(hooks.emit_async("on_studio_stop", studio, None))
+            await asyncio.sleep(0.06)
+            self.assertFalse(stop_task.done(), "on_studio_stop returned before wait_closed() finished")
+            self.assertFalse(close_finished)
+
+            allow_close.set()
+            await asyncio.wait_for(stop_task, timeout=2.0)
+            self.assertTrue(close_finished)
+            self.assertFalse(plugin.is_listening)
+
+        run(go())
+
+    def test_ephemeral_retry_exhaustion_and_epoch_failure_isolation(self) -> None:
+        studio = FakeStudio()
+        hooks, pm, plugin = _load_bridge(studio)
+        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
+        pm.set_enabled("neuro_sdk_bridge", True)
+
+        seen_failures: list[str | None] = []
+        mode = {"stale_fail": False}
+        stale_entered = asyncio.Event()
+        stale_release = asyncio.Event()
+
+        async def decider(_game, _state, query, actions, _context_tail, last_failure):
+            if mode["stale_fail"]:
+                stale_entered.set()
+                await stale_release.wait()
+                return "bogus_invalid_action", {}
+            seen_failures.append(last_failure)
+            return actions[0].name, {}
+
+        plugin.set_decider(decider)
+
+        async def go() -> None:
+            await hooks.emit_async("on_studio_start", studio, None)
+            try:
+                assert plugin.server is not None
+                url = f"ws://127.0.0.1:{plugin.bound_port}"
+                async with FakeNeuroGameClient(url, game="IsoGame") as game:
+                    await game.send_startup()
+                    await game.recv_message()
+                    await game.register_actions([{"name": "act", "description": "Do action"}])
+                    session = plugin.server.sessions.get("IsoGame")
+                    assert session is not None
+
+                    # 1) Exhaust all retries on an ephemeral force: its failure text must stay off session.last_failure.
+                    await game.force_actions("Ephemeral turn", ["act"], ephemeral_context=True)
+                    for i in range(plugin.server.max_force_attempts):
+                        a = await game.recv_action()
+                        await game.send_action_result(
+                            a["data"]["id"],
+                            success=False,
+                            message=f"EPHEMERAL_FAIL_SECRET_{i}",
+                        )
+                    self.assertTrue(await wait_until(lambda: session.pending_force is None and session.in_flight is None))
+                    self.assertIsNone(session.last_failure)
+
+                    # Subsequent non-ephemeral force must NOT see the exhausted ephemeral failure.
+                    seen_failures.clear()
+                    await game.force_actions("Normal turn", ["act"], ephemeral_context=False)
+                    a_norm = await game.recv_action()
+                    self.assertEqual(seen_failures, [None])
+                    await game.send_action_result(a_norm["data"]["id"], success=True)
+                    self.assertTrue(await wait_until(lambda: session.pending_force is None))
+
+                    # 2) Pre-reset failing proactive decision cannot write session.last_failure or retry after startup;
+                    #    fresh post-reset decision captures the new epoch and still dispatches cleanly.
+                    mode["stale_fail"] = True
+                    plugin.server.configure(proactive=True, proactive_interval_sec=0.05)
+                    await asyncio.wait_for(stale_entered.wait(), timeout=2.0)
+                    plugin.server.configure(proactive_interval_sec=60.0)
+
+                    await game.send_startup()
+                    await game.recv_message()
+                    await game.register_actions([{"name": "act", "description": "Do action v2"}])
+                    self.assertTrue(await wait_until(lambda: session.epoch == 2 and "act" in session.actions))
+
+                    retries_before = plugin.server.stats["validation_retries"]
+                    stale_release.set()
+                    self.assertTrue(await wait_until(lambda: plugin.server.stats["actions_dropped_stale_epoch"] >= 1))
+                    self.assertIsNone(session.last_failure)
+                    self.assertEqual(plugin.server.stats["validation_retries"], retries_before)
+
+                    # Fresh post-reset decision captures epoch 2 and dispatches cleanly.
+                    mode["stale_fail"] = False
+                    seen_failures.clear()
+                    await game.force_actions("Post-reset turn", ["act"])
+                    a_post = await game.recv_action()
+                    self.assertEqual(a_post["data"]["name"], "act")
+                    self.assertEqual(seen_failures, [None])
+                    await game.send_action_result(a_post["data"]["id"], success=True)
+                    self.assertTrue(await wait_until(lambda: session.pending_force is None))
             finally:
                 await hooks.emit_async("on_studio_stop", studio, None)
 
