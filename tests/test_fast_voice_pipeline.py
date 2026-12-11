@@ -594,6 +594,9 @@ async def test_end_to_end(cloud: MockCloud, tmp: Path) -> None:
         def set_interaction(self, s: str) -> None:
             self.states.append(s)
 
+        def spawn(self, coro: Any) -> Any:              # as StudioRuntime.spawn (fire-and-forget)
+            return asyncio.ensure_future(coro)
+
         def apply_ai_config(self, vals: Any) -> None:
             pass
 
