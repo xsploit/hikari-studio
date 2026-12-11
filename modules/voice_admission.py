@@ -179,13 +179,14 @@ class VoiceAdmission:
         interaction = getattr(getattr(self._rt, "rig", None), "get_interaction_state", lambda: "idle")()
         return bool(self.host_inputs.speaking() or interaction in ("thinking", "listening"))
 
-    def public_voice_busy(self) -> bool:
-        """A public lane must wait: the lanes are closed (personal mode), the host is talking, a turn owns the
-        conversation, or she is audibly speaking."""
+    def public_voice_busy(self, owner: ChatTurn | None = None) -> bool:
+        """A public lane must wait: the lanes are closed (personal mode), the host is talking, ANOTHER turn owns
+        the conversation, or she is audibly speaking. `owner`: the asking lane's own turn, which never counts as
+        blocking itself (a narration line that already holds the voice is not busy because of itself)."""
         turn = getattr(self._rt, "_chat_turn", None)
         lip = getattr(self._rt, "lipsync", None)
-        return bool(not self.public_lanes_open() or self.host_voice_busy() or (turn and turn.active)
-                    or (lip and lip.is_speaking()))
+        return bool(not self.public_lanes_open() or self.host_voice_busy()
+                    or (turn and turn.active and turn is not owner) or (lip and lip.is_speaking()))
 
     # ------------------------------------------------------------------ ownership
     def admit_private_turn(self) -> tuple[ChatTurn, ChatTurn | None, dict[str, Any] | None]:

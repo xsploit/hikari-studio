@@ -478,18 +478,47 @@ class CommentaryPreAudioTests(AppCase):
         await super().asyncSetUp()
         self.ai.public_voice_inline = True      # public speech streams: LLM -> phrase gate -> Fish PCM
 
-    async def test_time_sensitive_streamed_beat_rejects_itself(self):
-        """CURRENT BEHAVIOUR (review section 5, "narration yields too late or never starts"): the streamed
-        narrator installs its own turn as the voice owner before the first phrase check, and the time-sensitive
-        freshness check asks the public busy check, which sees that same owner. A valid time-sensitive beat is
-        therefore stopped before any audio: generated once, never voiced, not recorded, no retry."""
+    async def test_time_sensitive_streamed_beat_reaches_audio(self):
+        """Fixed race 1 (was CURRENT BEHAVIOUR): the streamed narrator installs its own turn as the voice owner
+        before the first phrase check; the time-sensitive freshness check no longer counts that turn as busy, so a
+        valid time-sensitive beat is voiced and recorded (once, no retry)."""
         self.assertTrue(self.rt.enqueue_commentary(beat(time_sensitive=True)))
-        self.assertTrue(await wait_for(lambda: [g for g in self.ai.generations if g[0] == "commentary"]))
+        self.assertTrue(await wait_for(lambda: ("commentary", "Ooh, the tank.") in self.rt.speeches()),
+                        self.rt.speeches())
         self.assertTrue(await self.idle())
-        await asyncio.sleep(0.3)
-        self.assertEqual(self.rt.speeches(), [])
-        self.assertEqual(self.rt.onair_lines, [])
+        self.assertEqual([src for src, _ in self.rt.speeches()], ["commentary", "commentary"])
+        self.assertEqual([k for k, _ in self.rt.onair_lines], ["commentary"])
         self.assertEqual(len([g for g in self.ai.generations if g[0] == "commentary"]), 1)
+
+    async def test_time_sensitive_beat_still_yields_to_a_genuinely_busy_voice(self):
+        """The host starting to talk, or ANOTHER turn owning the voice, before her first audio still stops a
+        time-sensitive beat silently (only her own turn is exempt)."""
+        voice = self.rt.voice
+        for case in ("host_mic", "other_turn"):
+            with self.subTest(case=case):
+                other = server.ChatTurn()
+
+                async def hook(stage, case=case, other=other):
+                    if stage != "before_gate_0":
+                        return
+                    if case == "host_mic":
+                        voice.studio_mic.set_active("tab", True)
+                    else:
+                        self.rt._chat_turn = other          # someone else holds the voice now
+                self.ai.stream_hooks["commentary"] = hook
+                n = len(self.ai.generations)
+                self.assertTrue(self.rt.enqueue_commentary(beat(time_sensitive=True, kind=f"goal_{case}",
+                                                                facts={"event": f"goal_{case}"})))
+                self.assertTrue(await wait_for(lambda: len(self.ai.generations) > n))
+                self.assertTrue(await wait_for(lambda: self.rt.commentary_status()["phase"] == "idle"))
+                await asyncio.sleep(0.3)
+                self.assertEqual(self.rt.speeches(), [])
+                self.assertEqual(self.rt.onair_lines, [])
+                voice.studio_mic.set_active("tab", False)
+                other.finish()
+                if self.rt._chat_turn is other:
+                    self.rt._chat_turn = None
+                self.assertTrue(await self.idle())
 
     async def test_viewer_mention_just_before_first_audio_wins(self):
         """A viewer mention lands after the narration line was generated but before its first audio: the

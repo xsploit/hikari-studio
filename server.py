@@ -2796,7 +2796,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         if not fresh:
             return False
         if event.get("time_sensitive"):
-            return pending_commentary is None and not twitch_replies.has_pending() and not twitch_busy()
+            # its own installed turn (streamed path, before first audio) never makes the voice busy for itself
+            return pending_commentary is None and not twitch_replies.has_pending() and not twitch_busy(owner)
         return True
 
     def _commentary_lane_free() -> bool:
