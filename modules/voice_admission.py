@@ -53,6 +53,9 @@ class ChatTurn:
         self.barged = False
         self.active = True
         self.settled = asyncio.Event()
+        # How this turn treats the host, captured ONCE when it is admitted (never re-read mid-turn): a Studio mode
+        # switch while the turn is in flight cannot turn a private request into an on-air one, or the reverse.
+        self.host_role = HOST_ROLE_PRIVATE
 
     def barge(self) -> None:
         self.barged = True
@@ -221,6 +224,7 @@ class VoiceAdmission:
             elif prev is not None:
                 prev.barge()
         turn = ChatTurn()
+        turn.host_role = self.host_role()          # the mode at admission rules this whole turn
         rt._chat_turn = turn
         return turn, prev, info
 

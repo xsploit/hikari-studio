@@ -3811,11 +3811,12 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         runtime._chat_inflight = getattr(runtime, "_chat_inflight", 0) + 1
         runtime._ai_busy = True
         turn_twitch_channel = twitch_session.channel if twitch else ""
-        # Stream mode: the host is her co-host ON AIR, and this turn is public end to end (decided once, here): a
-        # public-safe prompt (no private notes, recall, history or interruption notes - the on-air ledger and the
-        # live game context instead), the outbound guard, the OBS voice and the on-air ledger. Nothing of it enters
-        # her private history or memory.
-        cohost = not twitch and voice.host_role() == HOST_ROLE_COHOST
+        # Stream mode: the host is her co-host ON AIR, and this turn is public end to end: a public-safe prompt (no
+        # private notes, recall, history or interruption notes - the on-air ledger and the live game context
+        # instead), the outbound guard, the OBS voice and the on-air ledger. Nothing of it enters her private
+        # history or memory. The role is the one the turn was ADMITTED with (VoiceAdmission.admit_private_turn),
+        # never the mode now: a switch mid-turn cannot move a private request on air.
+        cohost = not twitch and owner.host_role == HOST_ROLE_COHOST
         public = twitch or cohost
         runtime.set_interaction("thinking")
         pre_voiced: Path | None = None
