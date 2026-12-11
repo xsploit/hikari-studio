@@ -66,7 +66,7 @@ from modules.fish_asr_stream import FishAsrError, FishAsrSession, MAX_SESSION_BY
 from modules.fish_duplex import FishDuplexController, clean_voice_id, compose_session_prompt
 from modules.fish_tts_stream import FISH_FREE_MODELS, FISH_TRANSPORTS, clean_for_speech, heard_prefix, heard_words
 from modules.ambient_presence import AmbientPresenceMonitor
-from modules.narrator_reactor import Attempt, NarratorReactor, preempts, should_replace, skips_cooldown
+from modules.narrator_reactor import Attempt, NarratorReactor, should_replace, skips_cooldown
 from modules.lipsync import LiveLipSyncEngine
 from modules.memory_store import (
     CATEGORIES, COMPANION_KINDS, MemoryClosedError, MemoryStore, PinLimitError, temporal_label,
@@ -2726,7 +2726,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         if kind in ("quiet_beat", "death_correction", ""):
             return ""
         facts = event.get("facts") if isinstance(event.get("facts"), dict) else {}
-        detail = {k: v for k, v in facts.items() if k not in ("state", "event", "status", "note")}
+        detail = {k: v for k, v in facts.items()       # bits / reset_bits: volatile callback metadata
+                  if k not in ("state", "event", "status", "note", "bits", "reset_bits")}
         return json.dumps([kind, str(event.get("status") or ""), detail], sort_keys=True, ensure_ascii=False,
                           default=str)
 
@@ -3190,35 +3191,20 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             return False
         now = time.monotonic()
         incoming.setdefault("captured_mono", now)       # when the event's own snapshot was taken (freshness gate)
+        # An event that is already stale, out of audience, invalid or covered never takes the slot from one that is
+        # still good (drain_commentary would only discard it).
+        if (now >= float(incoming.get("expires_at") or 0.0) or not _commentary_audience_ok(incoming)
+                or not _commentary_state_ok(incoming) or _event_covered(incoming, now)):
+            return False
         existing = pending_commentary
         if existing is not None and now < float(existing.get("expires_at") or 0.0) and _commentary_state_ok(existing):
             if not should_replace(existing, incoming):   # Narrator reactor: urgency rank first, then priority
                 return False
         pending_commentary = incoming
-        if preempts(incoming):                           # Narrator reactor: critical urgency
-            _preempt_own_narration()
         commentary_wake.set()
         if commentary_worker is None or commentary_worker.done():
             commentary_worker = asyncio.create_task(drain_commentary())
         return True
-
-    def _preempt_own_narration() -> None:
-        """Critical urgency: cut off HER OWN narration now - a line in preparation is barged, a narration line that
-        is audible is interrupted like any barge-in. A viewer reply or the host is never cut off: the critical
-        event then simply goes next."""
-        turn = commentary_turn
-        if turn is not None and turn.active and commentary_phase == "preparing":
-            turn.barge()
-        owner = runtime._chat_turn
-        player = runtime._segment_player
-        speech = runtime._active_speech or {}
-        narrating = ((player is not None and player.source == "commentary"
-                      and (player.remaining() > 0.05 or not player.task.done()))
-                     or (speech.get("source") == "commentary" and runtime.lipsync.is_speaking()))
-        if narrating and (owner is None or owner is turn):
-            info = runtime.handle_interrupt()
-            asyncio.ensure_future(runtime.broadcast_json(
-                {"type": "interrupt", "interrupted": info["interrupted"], "spoken": info["spoken"]}))
 
     def clear_commentary() -> None:
         nonlocal pending_commentary

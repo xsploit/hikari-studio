@@ -31,7 +31,7 @@ from core.config import ConfigStore, default_config, sanitize_narrator_patch  # 
 from core.game_events import make_event, speech_event  # noqa: E402
 from modules import narrator_reactor as nr  # noqa: E402
 from modules.narrator_reactor import (  # noqa: E402
-    ANGLES, Attempt, DEFAULT_NARRATOR_CFG, LineVerdict, NarratorReactor, mood_bucket, preempts, queue_rank,
+    ANGLES, Attempt, DEFAULT_NARRATOR_CFG, LineVerdict, NarratorReactor, mood_bucket, producer_cadence, queue_rank,
     should_replace, similarity, skips_cooldown,
 )
 import server  # noqa: E402
@@ -103,6 +103,28 @@ class GateTests(unittest.TestCase):
         self.assertTrue(r.gate(ev("died", urgency="critical")).prompt)
         self.assertTrue(r.gate(ev("died", facts={"cause": "x", "trigger": "repeat_cause"})).prompt)
 
+    def test_kind_cooldown_never_exceeds_the_producers_own_cadence(self):
+        r, clock = reactor(kindCooldownSec=600)
+        beat = ev("idle_beat", facts={"event": "idle_beat"}, cadence_sec=90)
+        r.note_prompted(beat)
+        clock.t += 89
+        self.assertEqual(r.gate(beat).reason, "kind_cooldown")
+        clock.t += 1                                                     # 90 s later: the producer's own pacing
+        self.assertTrue(r.gate(beat).prompt)
+        self.assertFalse(r.gate(ev("idle_beat", facts={"event": "idle_beat"})).prompt)   # no key: 600 s applies
+        r.note_prompted(beat)
+        self.assertTrue(r.gate(dict(beat, cadence_sec=0)).prompt)        # 0 opts out of the kind cooldown
+        self.assertEqual([producer_cadence({"cadence_sec": v}) for v in (90, 0, -1, True, "90", float("nan"))],
+                         [90.0, 0.0, None, None, None, None])
+
+    def test_default_kind_cooldown_does_not_throttle_a_90s_cadence(self):
+        r, clock = reactor()
+        beat = ev("idle_beat", facts={"event": "idle_beat"})
+        for _ in range(4):
+            self.assertTrue(r.gate(beat).prompt)
+            r.note_prompted(beat)
+            clock.t += 90
+
     def test_kind_cooldown_zero_disables_it(self):
         r, _ = reactor(kindCooldownSec=0)
         r.note_prompted(ev("died"))
@@ -133,12 +155,12 @@ class GateTests(unittest.TestCase):
 
 
 class UrgencyTests(unittest.TestCase):
-    def test_cooldown_skip_and_preemption_levels(self):
+    def test_cooldown_skip_levels_and_critical_is_high_plus_rank(self):
         self.assertEqual([skips_cooldown(ev(urgency=u)) for u in ("low", "medium", "high", "critical")],
                          [False, True, True, True])
         self.assertFalse(skips_cooldown({"kind": "legacy"}))             # absent urgency = low = today's cooldown
-        self.assertEqual([preempts(ev(urgency=u)) for u in ("low", "medium", "high", "critical")],
-                         [False, False, False, True])
+        self.assertFalse(hasattr(nr, "preempts"))                       # live interruption is not supported yet
+        self.assertGreater(queue_rank(ev(urgency="critical")), queue_rank(ev(urgency="high", priority=9)))
 
     def test_queue_replacement_is_urgency_first_then_priority(self):
         low6 = ev(priority=6)
@@ -249,12 +271,13 @@ class CueTests(unittest.TestCase):
         cue = r.cue(ev(facts={"killer": "[BOT]Morgan", "cause": "a rifle"})).text
         self.assertIn("Running bits you could call back to", cue)
         self.assertIn("[BOT]Morgan has beaten you 3 times", cue)
-        # her own spoken angle becomes a callback about the target
-        r._cue_angle = next(a for a in ANGLES if a.id == "vow_revenge")
-        r.record_spoken(ev(facts={"killer": "[BOT]Morgan", "victim": "Hikari"}), "Morgan, you will pay for this.")
+        # a SUGGESTED angle is never recorded as something she said: delivered lines add no callback bits
+        before = r.bits_for(ev(facts={"killer": "[BOT]Morgan"}))
+        for _ in range(len(ANGLES)):
+            r.cue(ev(facts={"killer": "[BOT]Morgan", "victim": "Hikari"}), mood=ANGRY)
+            r.record_spoken(ev(facts={"killer": "[BOT]Morgan", "victim": "Hikari"}), "Morgan, you absolute menace.")
         clock.t += 125
-        got = r.bits_for(ev(facts={"killer": "[BOT]Morgan"}))
-        self.assertIn("you vowed revenge on [BOT]Morgan 2 minutes ago", got)
+        self.assertEqual(r.bits_for(ev(facts={"killer": "[BOT]Morgan"})), before)
         # a new map / round: reset_bits forgets all of it
         r.gate(ev("map_start", speak="silent", facts={"reset_bits": True}))
         self.assertEqual(r.bits_for(ev(facts={"killer": "[BOT]Morgan"})), [])
@@ -374,7 +397,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(sanitize_narrator_patch({"reactorEnabled": "yes", "repeatSimilarity": True,
                                                   "kindCooldownSec": "abc", "bannedPhrases": "bold move"}), {})
         out = sanitize_narrator_patch({"reactorEnabled": False, "repeatSimilarity": 7, "kindCooldownSec": -4,
-                                       "bannedPhrases": ["  Bold   move ", "bold move", 5, "", "x" * 200]})
+                                       "bannedPhrases": ["  Bold   move ", "bold move", "BOLD, move!", "?!", "...",
+                                                         5, "", "x" * 200]})
         self.assertEqual(out, {"reactorEnabled": False, "repeatSimilarity": 0.95, "kindCooldownSec": 0,
                                "bannedPhrases": ["Bold move", "x" * 80]})
         self.assertEqual(sanitize_narrator_patch({"repeatSimilarity": float("nan"), "kindCooldownSec": 1e9}),
@@ -427,6 +451,7 @@ class ServerLaneTests(unittest.IsolatedAsyncioTestCase):
         self.playing = asyncio.Event()
         self.interrupts = 0
         self.speaking = False
+        self.host_state = "idle"
 
         async def local_complete(messages: list[dict[str, str]], lane: str) -> str:
             self.prompts.append(messages)
@@ -474,7 +499,8 @@ class ServerLaneTests(unittest.IsolatedAsyncioTestCase):
             detach_viewer=lambda _: None, ws_clients=set(), onair_block=lambda *a, **k: "",
             onair_record=AsyncMock(return_value=True),
             lipsync=SimpleNamespace(is_speaking=lambda: self.speaking, playback_generation=lambda: 0),
-            rig=SimpleNamespace(get_interaction_state=lambda: "idle", trigger_temp_action=lambda *a, **k: None),
+            rig=SimpleNamespace(get_interaction_state=lambda: self.host_state,
+                                trigger_temp_action=lambda *a, **k: None),
         )
         cfg = self.runtime.config
         cfg.patch = lambda sec, vals: cfg.data.setdefault(sec, {}).update(vals)
@@ -606,22 +632,60 @@ class ServerLaneReactorOnTests(ServerLaneTests):
         self.assertTrue(await wait_for(lambda: self.spoken))
         self.assertEqual(self.spoken, ["high one"])
 
-    async def test_critical_barges_her_own_preparation(self):
+    async def test_critical_never_cancels_her_own_preparation_and_goes_next(self):
         self.replies["SLOW1"] = ["the slow line"]
         self.assertTrue(self.enqueue(legacy_event("a", "SLOW1")))
         self.assertTrue(await wait_for(lambda: len(self.prompts) == 1))
-        await self.speak_one("b", "CRIT1", "Critical news first.", urgency="critical")
-        self.slow.set()
-        await asyncio.sleep(0.2)
-        self.assertEqual(self.spoken, ["Critical news first."])
+        self.replies["CRIT1"] = ["Critical news next."]
+        self.assertTrue(self.enqueue(legacy_event("b", "CRIT1", urgency="critical")))
+        await asyncio.sleep(0.3)
+        self.assertEqual((self.spoken, self.interrupts), ([], 0))
+        self.slow.set()                                                  # the line in preparation finishes ...
+        self.assertTrue(await wait_for(lambda: self.spoken == ["the slow line", "Critical news next."]))
+        self.assertEqual(self.interrupts, 0)                             # ... then critical goes, cooldown skipped
 
-    async def test_critical_interrupts_her_own_playing_narration(self):
+    async def test_critical_never_interrupts_her_playing_narration(self):
         self.replies["L1"] = ["A LONG rambling line about bridges."]
         self.assertTrue(self.enqueue(legacy_event("a", "L1")))
         self.assertTrue(await asyncio.wait_for(self.playing.wait(), 4.0))
-        await self.speak_one("b", "CRIT2", "Stop everything.", urgency="critical")
-        self.assertEqual(self.interrupts, 1)
-        self.assertEqual(self.spoken, ["A LONG rambling line about bridges.", "Stop everything."])
+        self.replies["CRIT2"] = ["After you finish."]
+        self.assertTrue(self.enqueue(legacy_event("b", "CRIT2", urgency="critical")))
+        await asyncio.sleep(0.4)
+        self.assertEqual((self.interrupts, self.spoken), (0, ["A LONG rambling line about bridges."]))
+        self.speaking = False                                            # her line ends on its own
+        self.runtime._active_speech = None
+        self.assertTrue(await wait_for(lambda: self.spoken[-1:] == ["After you finish."]))
+        self.assertEqual(self.interrupts, 0)
+
+    async def test_critical_never_interrupts_the_host(self):
+        self.host_state = "listening"                                    # host mic / duplex in use
+        self.replies["CRIT5"] = ["Host first."]
+        self.assertTrue(self.enqueue(legacy_event("b", "CRIT5", urgency="critical")))
+        await asyncio.sleep(0.4)
+        self.assertEqual((self.interrupts, self.spoken, self.prompts), (0, [], []))
+        self.host_state = "idle"
+        self.assertTrue(await wait_for(lambda: self.spoken == ["Host first."]))
+
+    async def test_critical_failing_its_state_check_never_displaces_the_queued_event(self):
+        viewer = server.ChatTurn()
+        self.runtime._chat_turn = viewer
+        self.replies.update({"G1": ["the good one"], "BAD1": ["never said"]})
+        self.assertTrue(self.enqueue(legacy_event("a", "G1", priority=3)))
+        for bad in (legacy_event("b", "BAD1", urgency="critical", state_check=lambda: False),
+                    legacy_event("c", "BAD1", urgency="critical", audience_check=lambda: False),
+                    legacy_event("d", "BAD1", urgency="critical", expires_at=time.monotonic() - 1)):
+            self.assertFalse(self.enqueue(bad))
+        viewer.finish()
+        self.runtime._chat_turn = None
+        self.assertTrue(await wait_for(lambda: self.spoken == ["the good one"]))
+
+    async def test_bits_changes_do_not_make_a_covered_event_new(self):
+        facts = {"event": "died", "cause": "a crate", "detail": "SIG1", "bits": {"deaths": 1}}
+        await self.speak_one("died", "SIG1", "Crate one, me zero.", facts=facts)
+        again = dict(facts, bits={"deaths": 2}, reset_bits=True)
+        self.assertFalse(self.enqueue(legacy_event("died", "SIG1", urgency="high", facts=again)))
+        await asyncio.sleep(0.3)
+        self.assertEqual(len(self.prompts), 1)
 
     async def test_critical_never_cuts_a_viewer_reply(self):
         viewer = server.ChatTurn()
@@ -633,8 +697,9 @@ class ServerLaneReactorOnTests(ServerLaneTests):
         self.assertEqual((self.interrupts, self.spoken), (0, []))
         viewer.finish()
         self.runtime._chat_turn = None
-        # the viewer reply's audio still playing after its turn ended is not cut off either
-        self.runtime._active_speech = {"text": "viewer answer", "source": "twitch"}
+        # the viewer reply's turn released the voice while her voice is still audible and the last registered
+        # speech is an old commentary WAV (the reviewer's repro): still never cut off
+        self.runtime._active_speech = {"text": "old narration", "source": "commentary"}
         self.speaking = True
         self.replies["CRIT4"] = ["Still waiting."]
         self.assertTrue(self.enqueue(legacy_event("c", "CRIT4", urgency="critical")))
