@@ -322,10 +322,103 @@ class CombatFactsPluginTests(unittest.TestCase):
                          ("[BOT]A", "flamethrower", "notable_cause"))
 
     def test_team_switch_is_not_a_combat_death(self):
-        _, _, kw = self.feed(_obit(1000, 59, killer="Hikari", killer_team="Allies"), alive=False)
-        self.assertEqual(kw["detail"]["cause"], "team switch")
+        self.assertIsNone(self.feed(_obit(1000, 59, killer="Hikari", killer_team="Allies"), alive=False))
+        self.assertEqual(self.plugin._tracker().bits()["deaths"], 0)
+        self.assertEqual(self.decisions.nudges, [])
+
+    def test_friendly_fire_kill_emits_no_elimination_or_excited_mood(self):
+        named_tk = _obit(1000, 4, died=False, victim="[BOT]Pal")
+        named_tk["victim_team"] = "Allies"
+        unnamed_tk = {**named_tk, "match_time_ms": 2000, "victim": None}
+        self.assertIsNone(self.feed(named_tk))
+        self.assertIsNone(self.feed(unnamed_tk))
+        self.assertEqual(self.plugin._tracker().bits()["kills"], 0)
+        self.assertEqual(self.decisions.nudges, [])
+
+    def test_same_frame_kills_with_identical_or_missing_names_both_count(self):
+        # Distinct round-scoped seq separates events even when timestamp, slot, and name collide
+        k1 = {**_obit(5000, 4, died=False, victim="Clone"), "seq": 10, "victim_slot": 7, "killer_slot": 3}
+        k2 = {**_obit(5000, 4, died=False, victim="Clone"), "seq": 11, "victim_slot": 7, "killer_slot": 3}
+        kind, _, kw = self.feed(k1, k2)
+        self.assertEqual((kind, kw["detail"]["trigger"], kw["detail"]["bits"]["kills"]), ("elimination", "multi_kill", 2))
+        # Legacy fallback without seq still separates kills by victim_slot even with missing names
+        self.plugin._reset_tactical_state()
+        l1 = {"match_time_ms": 6000, "event": "eliminated an opponent", "cause_code": 4, "victim_slot": 9, "killer_slot": 3}
+        l2 = {"match_time_ms": 6000, "event": "eliminated an opponent", "cause_code": 4, "victim_slot": 10, "killer_slot": 3}
+        kind, _, kw = self.feed(l1, l2)
+        self.assertEqual((kind, kw["detail"]["trigger"], kw["detail"]["bits"]["kills"]), ("elimination", "multi_kill", 2))
+
+    def test_class_change_does_not_defer_flamethrower_death_and_multi_kill_beats_ordinary_death(self):
+        self.prev = {**_BASE, "class": "Engineer"}
+        snap = {**_BASE, "class": "Medic", "alive": False, "match_time_ms": 2000,
+                "recent_combat": [_obit(2000, 17)]}
+        with patch.object(self.plugin, "_build_tactical_context", return_value={}):
+            self.plugin._detect_match_events(self.prev, snap)
+        kinds = [k for k, _, _ in self.plugin.events]
+        self.assertEqual(kinds, ["class_changed", "died"])
+        self.assertEqual(self.plugin.events[-1][2]["urgency"], "high")
+
+        # Two grenade kills (multi_kill, high) followed by an ordinary death (low) keeps the multi_kill cue
+        self.plugin.events.clear()
+        self.plugin._reset_tactical_state()
+        self.prev = dict(_BASE)
+        k1 = {**_obit(5000, 4, died=False, victim="[BOT]A"), "seq": 1}
+        k2 = {**_obit(5000, 4, died=False, victim="[BOT]B"), "seq": 2}
+        d1 = {**_obit(5200, 8, died=True, killer="[BOT]C"), "seq": 3}
+        kind, _, kw = self.feed(k1, k2, d1, alive=False)
+        self.assertEqual((kind, kw["detail"]["trigger"], kw["urgency"]), ("elimination", "multi_kill", "high"))
+
+        # 7 kills in one frame via combat_events are all tallied
+        self.plugin.events.clear()
+        self.plugin._reset_tactical_state()
+        seven = [{**_obit(9000, 4, died=False, victim=f"[BOT]{i}"), "seq": 10 + i, "victim_slot": 10 + i} for i in range(7)]
+        snap7 = {**_BASE, "match_time_ms": 9000, "recent_combat": seven[-6:], "combat_events": seven}
+        with patch.object(self.plugin, "_build_tactical_context", return_value={}):
+            self.plugin._detect_match_events(self.prev, snap7)
+        self.assertEqual(self.plugin.events[-1][2]["detail"]["bits"]["kills"], 7)
+
+    def test_round_seed_and_map_resets_sync_tally_dedupe_and_pending_role(self):
+        self.plugin._note_role_request("Medic", viewer=True, controller="decider")
+        self.prev = {**_BASE, "round_seed": 111, "round_seconds_left": 200}
+        self.feed({**_obit(1000, 8), "seq": 1}, round_seed=111, round_seconds_left=195, alive=False)
+        self.assertEqual(self.plugin._tracker().bits()["deaths"], 1)
+        # Same-map seed change (no countdown jump) resets tally, dedupe (seq=1 works again!), and _role_note
+        prev_r1 = {**_BASE, "round_seed": 111, "round_seconds_left": 195}
+        curr_r2 = {**_BASE, "round_seed": 222, "round_seconds_left": 190, "alive": False, "match_time_ms": 1000,
+                   "recent_combat": [{**_obit(1000, 8), "seq": 1}]}
+        with patch.object(self.plugin, "_build_tactical_context", return_value={}):
+            self.plugin._detect_match_events(prev_r1, curr_r2)
+        self.assertEqual(self.plugin._tracker().bits()["deaths"], 1)
+        self.assertIsNone(self.plugin._role_reason("Medic"))
+
+        # Map change also clears pending viewer role request and marks reset_bits
+        self.plugin._note_role_request("Medic", viewer=True, controller="decider")
+        self.plugin._detect_match_events(curr_r2, {**_BASE, "map_id": "oasis", "map": "Siwa Oasis", "round_seed": 333})
+        self.assertIsNone(self.plugin._role_reason("Medic"))
+        self.assertTrue(self.plugin.events[-1][2]["detail"].get("reset_bits"))
+
+    def test_mod_shove_with_named_enemy_killer_is_not_world_death(self):
+        _, _, kw = self.feed(_obit(1000, 60, killer="[BOT]Otto", killer_team="Axis"), alive=False)
+        self.assertEqual(kw["detail"]["cause"], "shoved off a ledge")
         self.assertNotIn("trigger", kw["detail"])
-        self.assertEqual(kw["detail"]["bits"]["deaths"], 0)
+        self.assertEqual(kw["detail"]["bits"]["killed_by"], {"[BOT]Otto": 1})
+
+    def test_quiet_beat_sets_cadence_sec_to_configured_interval(self):
+        queued = []
+        plugin = _plugin()
+        plugin.studio.enqueue_commentary = lambda evt: queued.append(evt) or True
+        plugin.studio.commentary_status = lambda: {"phase": "idle", "pending": False, "lastAt": 0.0}
+        plugin.enabled = True
+        plugin.live = True
+        plugin._operator_narrator = "on"
+        plugin.settings.update(entertainEnabled=True, entertainQuietBeatSec=95, entertainMinIntervalSec=38)
+        plugin.match = dict(_BASE)
+        plugin.updated = 500.0
+        plugin._last_entertain_emit = 0.0
+        plugin._quiet_anchor = 0.0
+        self.assertTrue(plugin._maybe_quiet_beat(now=500.0))
+        self.assertEqual(queued[0]["kind"], "quiet_beat")
+        self.assertEqual(queued[0]["cadence_sec"], 95)
 
     def test_legacy_entries_without_names_still_narrate_plainly(self):
         kind, _, kw = self.feed({"match_time_ms": 1000, "event": "died", "cause_code": 8}, alive=False)

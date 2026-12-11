@@ -280,8 +280,6 @@ def _precise_objective_match(announce_text: str, objective: str | None) -> bool:
     msg_ords = _ordinals(msg_low)
     if obj_ords and obj_ords != msg_ords:
         return False
-    if msg_ords and obj_ords and not (obj_ords <= msg_ords):
-        return False
 
     # Side/variant qualifiers (e.g. north vs south gun, main vs side entrance, foot vs tank bridge).
     obj_quals = {q for q in _QUALIFIERS if q in obj_words}
@@ -430,6 +428,7 @@ class VoiceGate:
                 return False
             self._voice_reply_times.append(now)
             self._last_voice_reply_at = now
+            self._speaker_at[norm_speaker] = now
         else:
             # Context-only chatter has per-speaker cooldown + its own sliding window cap.
             prev_speaker = self._speaker_at.get(norm_speaker)

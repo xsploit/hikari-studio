@@ -26,19 +26,21 @@ def _state(*lines: str) -> dict:
 class CombatParsingTests(unittest.TestCase):
     def test_new_line_keeps_killer_victim_and_teams(self):
         st = _state((1000, POSITION.format(t=1000)),
-                    (1500, "combat slot=3 victim=3 killer=7 means=17 victim_team=2 killer_team=1 "
-                           "victim_name=Hikari killer_name=[BOT]^1Mor^7gan"),
-                    (1800, "combat slot=3 victim=9 killer=3 means=26 victim_team=1 killer_team=2 "
+                    (1500, "combat slot=3 victim=3 killer=7 means=17 seq=1 victim_team=2 killer_team=1 "
+                           "victim_name=Hikari killer_name=[BOT]Morgan"),
+                    (1800, "combat slot=3 victim=9 killer=3 means=26 seq=2 victim_team=1 killer_team=2 "
                            "victim_name=Big%20Boss%3D1 killer_name=Hikari"))
         died, elim = st["recent_combat"]
         self.assertEqual(died["event"], "died")
         self.assertEqual((died["killer"], died["victim"]), ("[BOT]Morgan", "Hikari"))
         self.assertEqual((died["killer_team"], died["victim_team"]), ("Axis", "Allies"))
         self.assertEqual((died["self_inflicted"], died["by_world"]), (False, False))
+        self.assertEqual((died["seq"], died["victim_slot"], died["killer_slot"]), (1, 3, 7))
         self.assertEqual(died["cause_code"], 17)
         self.assertEqual(elim["event"], "eliminated an opponent")
         self.assertEqual((elim["killer"], elim["victim"], elim["victim_team"]), ("Hikari", "Big Boss=1", "Axis"))
         self.assertEqual(st["health"], 0)                   # the death is newer than the last sample
+        self.assertEqual(st["health_time_ms"], 1000)        # real position sample timestamp, not combat time
 
     def test_world_and_self_kills(self):
         st = _state((1000, POSITION.format(t=1000)),
@@ -69,12 +71,35 @@ class CombatParsingTests(unittest.TestCase):
         (item,) = st["recent_combat"]
         self.assertEqual((item["victim"], item["cause_code"], item["event"]), ("1337", 8, "eliminated an opponent"))
 
+    def test_unterminated_trailing_line_is_ignored_until_newline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "etconsole.log"
+            base = f"1000 HIKARI_EVENT {POSITION.format(t=1000)}\n"
+            partial = "1500 HIKARI_EVENT combat slot=3 victim=3 killer=7 means=17 seq=1 victim_team=2 killer_team=1 victim_name=Hikari killer_name=Mor"
+            log.write_text(base + partial, encoding="ascii")
+            st1 = match_state(log, map_name="goldrush")
+            self.assertEqual(st1["recent_combat"], [])
+            log.write_text(base + partial + "gan\n", encoding="ascii")
+            st2 = match_state(log, map_name="goldrush")
+            self.assertEqual(len(st2["recent_combat"]), 1)
+            self.assertEqual(st2["recent_combat"][0]["killer"], "Morgan")
+
+    def test_more_than_six_kills_in_one_frame_keeps_all_in_combat_events(self):
+        lines = [(1000, POSITION.format(t=1000))]
+        for i in range(7):
+            lines.append((1200, f"combat slot=3 victim={10 + i} killer=3 means=4 seq={i + 1} "
+                                f"victim_team=1 killer_team=2 victim_name=Bot victim_name=Bot killer_name=Hikari"))
+        st = _state(*lines)
+        self.assertEqual(len(st["recent_combat"]), 6)
+        self.assertEqual(len(st["combat_events"]), 7)
+        self.assertEqual([e["seq"] for e in st["combat_events"]], [1, 2, 3, 4, 5, 6, 7])
+
 
 class NameCleaningTests(unittest.TestCase):
-    def test_color_codes_and_encoding(self):
-        self.assertEqual(clean_player_name("^1Red^7Baron"), "RedBaron")
-        self.assertEqual(clean_player_name("a^^1b"), "a^b")           # "^^" is not a color code; "^1" is
-        self.assertEqual(clean_player_name("x^ y"), "x^ y")            # "^" + space is literal text
+    def test_decoding_bounds_and_no_double_color_strip(self):
+        # Lua strips ET color codes once ("^^1Ace" -> "^Ace"); Python decodes and preserves "^Ace".
+        self.assertEqual(clean_player_name("^Ace"), "^Ace")
+        self.assertEqual(clean_player_name("x^ y"), "x^ y")
         self.assertEqual(clean_player_name("Big%20Boss%25"), "Big Boss%")
         self.assertEqual(clean_player_name("tab%09bell%07"), "tabbell")
         self.assertEqual(clean_player_name("  "), "")

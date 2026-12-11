@@ -98,12 +98,16 @@ class TriggerTests(unittest.TestCase):
     def test_her_teamkill_counts_nothing(self):
         r = self.tr.record(killed(victim="Buddy", victim_team=MINE, cause="fire hose", category="fire"))
         self.assertEqual((r.triggers, r.bits["kills"]), ((), 0))
+        unnamed = self.tr.record(killed(victim=None, victim_team=MINE, cause="grenade", category="explosive"))
+        self.assertEqual((unnamed.triggers, unnamed.bits["kills"]), ((), 0))
 
-    def test_environment_death_even_with_a_blamed_player(self):
+    def test_environment_death_follows_world_attribution_not_blamed_player(self):
         self.assertEqual(self.tr.record(died(killer=None, cause="falling", category="environment",
-                                             killer_team=None)).trigger, "environment_death")
-        self.assertIn("environment_death", self.tr.record(died(killer="Pusher", cause="shoved",
-                                                               category="environment")).triggers)
+                                             killer_team=None, by_world=True)).trigger, "environment_death")
+        shoved = self.tr.record(died(killer="Pusher", cause="shoved off a ledge", category="environment",
+                                     by_world=False))
+        self.assertNotIn("environment_death", shoved.triggers)
+        self.assertEqual(shoved.bits["killed_by"]["Pusher"], 1)
 
     def test_kill_and_death_streaks_fire_at_multiples_and_reset(self):
         fired = [self.tr.record(killed(victim=f"v{i}")).triggers for i in range(7)]
@@ -157,6 +161,17 @@ class ClutchTests(unittest.TestCase):
         self.tr.record(killed(t=11.0))
         self.assertEqual(self.tr.sample_health(9, 11.5).triggers, ())                 # too soon to call it
         self.assertEqual(self.tr.sample_health(12, 11.0 + ct.CLUTCH_CONFIRM_SEC).trigger, "clutch_survival")
+
+    def test_stale_low_health_after_partial_heal_before_kill_is_no_clutch(self):
+        self.tr.sample_health(12, 10.0)
+        self.tr.sample_health(45, 12.0)                                               # no longer critically low
+        self.tr.record(killed(t=14.0))
+        self.assertEqual(self.tr.sample_health(45, 18.0).triggers, ())
+        # Reusing the pre-kill sample timestamp cannot confirm a kill-while-low either
+        tr = CombatTracker()
+        tr.sample_health(12, 10.0)
+        tr.record(killed(t=11.0))
+        self.assertEqual(tr.sample_health(12, 10.0).triggers, ())
 
     def test_death_between_samples_is_no_clutch(self):
         self.tr.sample_health(9, 10.0)

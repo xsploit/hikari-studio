@@ -37,6 +37,7 @@ from plugins import etlegacy_game as plugin_mod  # noqa: E402
 
 LUA = ROOT / "scripts" / "streaming" / "match_telemetry.lua"
 GM = ROOT / "scripts" / "streaming" / "omnibot" / "adapters" / "et" / "scripts" / "hikari_game_plugin.gm"
+DETOUR_GM = ROOT / "scripts" / "streaming" / "omnibot" / "adapters" / "et" / "scripts" / "goals" / "goal_hikari_detour.gm"
 POSITION = (
     "player_position time={t} slot=3 x=1.0 y=2.0 z=3.0 health=45 class=2 latch=2 "
     "round_left=300 team=2 map=fueldump weapon=8 reserve=12 clip=15"
@@ -86,31 +87,28 @@ class VoiceAndAnnounceParsingTests(unittest.TestCase):
     def test_parses_voice_and_announce_with_hostile_names_and_encoding(self):
         st = _state(
             (1000, POSITION.format(t=1000)),
-            (1200, "voice slot=5 team=2 self=0 scope=team macro=Medic "
-                   "speaker=%5EBOT%5D%20Bad%3D1%25^1X text=help%20at%20tank%3D1%07"),
-            (1300, "voice slot=6 team=1 self=0 scope=global macro=GreatShot "
-                   "speaker=^1Red^7Baron text="),
-            (1400, "announce kind=objective text=Axis%20have%20stolen%20the%20^3gold%3D1%25!"),
-            (1500, "announce kind=exit text=Timelimit%20hit."),
+            (1200, "voice seq=1 slot=5 team=2 self=0 scope=team macro=Medic "
+                   "speaker=%5EAce%20Bad%3D1%25 text=help%20at%20tank%3D1%07"),
+            (1300, "voice seq=2 slot=6 team=1 self=0 scope=global macro=GreatShot "
+                   "speaker=RedBaron text="),
+            (1400, "announce seq=3 kind=objective text=Axis%20have%20stolen%20the%20gold%3D1%25!"),
+            (1500, "announce seq=4 kind=exit text=Timelimit%20hit."),
         )
         self.assertEqual(len(st["recent_voice"]), 2)
         v1, v2 = st["recent_voice"]
-        self.assertEqual(v1["scope"], "team")
-        self.assertEqual(v1["macro"], "Medic")
-        self.assertEqual(v1["team"], "Allies")
+        self.assertEqual((v1["seq"], v1["slot"], v1["scope"], v1["macro"], v1["team"]),
+                         (1, 5, "team", "Medic", "Allies"))
         self.assertFalse(v1["self"])
-        # "^B" is stripped as an ET color code after decoding %5EBOT -> ^BOT -> OT, spaces/=/% decoded cleanly.
-        self.assertNotIn("%20", v1["speaker"])
-        self.assertNotIn("^1", v1["speaker"])
-        self.assertIn("Bad=1%X", v1["speaker"])
+        # Single-pass cleaning: Lua already stripped colors so "^Ace" survives intact without double-stripping.
+        self.assertEqual(v1["speaker"], "^Ace Bad=1%")
         self.assertEqual(v1["text"], "help at tank=1")
-        self.assertEqual((v2["speaker"], v2["team"], v2["scope"]), ("RedBaron", "Axis", "global"))
+        self.assertEqual((v2["seq"], v2["speaker"], v2["team"], v2["scope"]), (2, "RedBaron", "Axis", "global"))
         self.assertNotIn("text", v2)
 
         self.assertEqual(len(st["recent_announces"]), 2)
         a1, a2 = st["recent_announces"]
-        self.assertEqual(a1, {"kind": "objective", "text": "Axis have stolen the gold=1%!", "match_time_ms": 1400})
-        self.assertEqual(a2, {"kind": "exit", "text": "Timelimit hit.", "match_time_ms": 1500})
+        self.assertEqual(a1, {"kind": "objective", "text": "Axis have stolen the gold=1%!", "seq": 3, "match_time_ms": 1400})
+        self.assertEqual(a2, {"kind": "exit", "text": "Timelimit hit.", "seq": 4, "match_time_ms": 1500})
 
     def test_malformed_lines_are_ignored_and_legacy_logs_stay_unchanged(self):
         legacy = _state((1000, POSITION.format(t=1000)))
@@ -164,17 +162,28 @@ class SpeechMappingTests(unittest.TestCase):
         )
         self.assertEqual((named.reply, named.urgency), ("always", "high"))
 
-        # Compound objective guard: 'clear first tank barrier' should NOT falsely match generic tank news
+        # Compound objective & ordinal guard: Barrier #2 must NOT trigger always/high when objective is Barrier #1
         not_barrier = classify_announce(
             {"kind": "objective", "text": "The Tank has been damaged!"},
             current_objective="clear the first tank barrier",
         )
         self.assertEqual(not_barrier.reply, "maybe")
+        wrong_barrier = classify_announce(
+            {"kind": "objective", "text": "Tank Barrier #2 has been destroyed!"},
+            current_objective="clear the first tank barrier",
+        )
+        self.assertEqual((wrong_barrier.reply, wrong_barrier.urgency), ("maybe", "medium"))
         is_barrier = classify_announce(
             {"kind": "objective", "text": "Tank Barrier #1 has been destroyed!"},
             current_objective="clear the first tank barrier",
         )
-        self.assertEqual(is_barrier.reply, "always")
+        self.assertEqual((is_barrier.reply, is_barrier.urgency), ("always", "high"))
+        # Foot bridge vs tank bridge qualifier precision
+        foot_vs_tank = classify_announce(
+            {"kind": "objective", "text": "The bridge has been constructed!"},
+            current_objective="build foot bridge",
+        )
+        self.assertEqual(foot_vs_tank.reply, "maybe")
 
         # Map exit announcement -> maybe, allowed in Intermission
         ended = classify_announce({"kind": "exit", "text": "Timelimit hit."})
@@ -226,6 +235,15 @@ class SpeechMappingTests(unittest.TestCase):
             player_team="Allies", player_class="Engineer",
         )
         self.assertIsNone(own)
+
+        # Unverified-recipient buddy voice stays out of the reply lane ("never")
+        for macro in ("FTCoverMe", "FTAttack", "FTHealMe"):
+            buddy = classify_voice(
+                {"scope": "buddy", "macro": macro, "speaker": "[BOT]Pat", "team": "Allies", "self": False},
+                player_team="Allies", player_class="Medic",
+            )
+            self.assertIsNotNone(buddy, macro)
+            self.assertEqual(buddy.reply, "never", macro)
 
     def test_plugin_emits_contract_speech_events_with_expires_at(self):
         plugin, queued = _plugin_with_queue()
@@ -287,33 +305,75 @@ class VoiceGateRateLimitTests(unittest.TestCase):
                              player_team="Allies", player_class="Medic")
         self.assertFalse(gate.allow(hi1, 104.0))
 
-        # Different speakers filling the global voice window
+        # Different speakers filling the chatter window (max 3)
         hi2 = classify_voice({"scope": "global", "macro": "Hi", "speaker": "Bot2", "team": "Allies", "self": False},
                              player_team="Allies", player_class="Medic")
         thx = classify_voice({"scope": "global", "macro": "Thanks", "speaker": "Bot3", "team": "Allies", "self": False},
                              player_team="Allies", player_class="Medic")
+        ok_msg = classify_voice({"scope": "global", "macro": "Affirmative", "speaker": "Bot6", "team": "Allies", "self": False},
+                                player_team="Allies", player_class="Medic")
         bye = classify_voice({"scope": "global", "macro": "Bye", "speaker": "Bot4", "team": "Allies", "self": False},
                              player_team="Allies", player_class="Medic")
         self.assertTrue(gate.allow(hi2, 106.0))
         self.assertTrue(gate.allow(thx, 107.0))
-        self.assertFalse(gate.allow(bye, 108.0))  # global window of 3 is full
+        self.assertTrue(gate.allow(ok_msg, 107.5))
+        self.assertFalse(gate.allow(bye, 108.0))  # chatter window of 3 is full
+
+        # Actionable teammate request MUST NOT be starved by a chatter burst
+        gate2 = VoiceGate(voice_max_per_window=4, voice_window_sec=30.0)
+        for i, macro in enumerate(("Hi", "Thanks", "Affirmative", "Welcome")):
+            c = classify_voice({"scope": "team", "macro": macro, "speaker": f"Chatter{i}", "team": "Allies", "self": False},
+                               player_team="Allies", player_class="Medic")
+            self.assertTrue(gate2.allow(c, 50.0 + i))
+        med_req = classify_voice({"scope": "team", "macro": "Medic", "speaker": "WoundedBot", "team": "Allies", "self": False},
+                                 player_team="Allies", player_class="Medic")
+        self.assertEqual(med_req.reply, "maybe")
+        self.assertTrue(gate2.allow(med_req, 55.0))
 
         # Announcer objective line MUST still get through during a voice spam storm
         ann = classify_announce({"kind": "objective", "text": "Axis have stolen the gold!"})
         self.assertTrue(gate.allow(ann, 108.5))
         self.assertFalse(gate.allow(ann, 110.0))  # duplicate announce still deduped
 
-        # After window expires, voice flows again
-        self.assertTrue(gate.allow(bye, 131.0))
+        # After chatter window expires, chatter flows again
+        self.assertTrue(gate.allow(bye, 137.0))
 
         # Reply-eligible voice cooldown blocks rapid consecutive teammate needs, then allows after cooldown
         need_eng = classify_voice({"scope": "team", "macro": "NeedEngineer", "speaker": "Bot5", "team": "Allies", "self": False},
                                   player_team="Allies", player_class="Engineer")
-        self.assertFalse(gate.allow(need_eng, 110.0))  # window full + reply cooldown
         gate.reset()
         self.assertTrue(gate.allow(m1, 200.0))
         self.assertFalse(gate.allow(need_eng, 210.0))  # within 15s voice_reply_cooldown_sec
         self.assertTrue(gate.allow(need_eng, 216.0))   # past cooldown
+
+    def test_mid_round_timer_increase_does_not_replay_speech_while_seed_change_resets(self):
+        plugin, queued = _plugin_with_queue()
+        ann = {"seq": 7, "kind": "objective", "text": "Axis have stolen the gold!", "match_time_ms": 5000}
+        prev = {**_BASE, "round_seed": 100, "round_seconds_left": 200, "match_time_ms": 4000}
+        curr1 = {**_BASE, "round_seed": 100, "round_seconds_left": 195, "match_time_ms": 5000, "recent_announces": [ann]}
+        plugin._detect_match_events({}, prev)
+        plugin._record_tactical_telemetry(prev, curr1, 100.0)
+        plugin._detect_match_events(prev, curr1)
+        self.assertEqual(len(queued), 1)
+
+        # Mid-round timer jump (+60s, same round_seed or even legacy without seed) must NOT replay old speech
+        curr2 = {**_BASE, "round_seed": 100, "round_seconds_left": 260, "match_time_ms": 6000, "recent_announces": [ann]}
+        plugin._record_tactical_telemetry(curr1, curr2, 105.0)
+        plugin._detect_match_events(curr1, curr2)
+        self.assertEqual(len(queued), 1)
+
+        curr_legacy_prev = {**_BASE, "round_seconds_left": 100, "match_time_ms": 7000, "recent_announces": [ann]}
+        curr_legacy_jump = {**_BASE, "round_seconds_left": 220, "match_time_ms": 8000, "recent_announces": [ann]}
+        plugin._record_tactical_telemetry(curr_legacy_prev, curr_legacy_jump, 110.0)
+        plugin._detect_match_events(curr_legacy_prev, curr_legacy_jump)
+        self.assertEqual(len(queued), 1)
+
+        # Confirmed round_seed change resets speech identity so seq=7 in the new round IS heard
+        curr3 = {**_BASE, "round_seed": 200, "round_seconds_left": 300, "match_time_ms": 1000,
+                 "recent_announces": [{**ann, "match_time_ms": 1000}]}
+        plugin._record_tactical_telemetry(curr2, curr3, 120.0)
+        plugin._detect_match_events(curr2, curr3)
+        self.assertEqual(len(queued), 2)
 
 
 class CalloutEligibilityAndChannelTests(unittest.TestCase):
@@ -372,13 +432,21 @@ class CalloutEligibilityAndChannelTests(unittest.TestCase):
         snap = {
             **_BASE, "health": 35, "ammo_reserve": 90,
             "allied_medics": 2, "nearby_medic": False, "allied_fieldops": 1,
+            "options": {**_BASE["options"], CALLOUT_MEDIC: "call for medic"},
         }
         plugin, queued = _plugin_with_queue()
         transport = _AdapterTransport(snap)
         plugin.game = transport
         plugin.selected = "BUILD_Bridge"
 
-        # 1) Decision eligibility offers CALLOUT_Medic alongside objectives
+        # 0) Unadvertised callout id is NEVER offered or dispatched even if health/ammo are low
+        unadvertised = {**snap, "ammo_reserve": 5, "options": dict(_BASE["options"])}
+        ok0, _k0, cand0, _t0 = plugin._should_evaluate_decision(unadvertised, unadvertised["options"], "decider", None, 900.0)
+        self.assertTrue(ok0)
+        self.assertNotIn(CALLOUT_MEDIC, cand0)
+        self.assertNotIn(CALLOUT_AMMO, cand0)
+
+        # 1) Decision eligibility offers CALLOUT_Medic when advertised by the adapter
         ok, key, candidates, _tac = plugin._should_evaluate_decision(snap, snap["options"], "decider", None, 1000.0)
         self.assertTrue(ok)
         self.assertIn(CALLOUT_MEDIC, candidates)
@@ -411,6 +479,34 @@ class CalloutEligibilityAndChannelTests(unittest.TestCase):
             snap, snap["options"], "decider", None, time.monotonic() + 1.0,
         )
         self.assertNotIn(CALLOUT_MEDIC, next_candidates)
+
+        # 5) Dispatch validation refuses to send CALLOUT_Medic if adapter stopped advertising it
+        transport.sent.clear()
+        transport.snap_data = {**snap, "options": dict(_BASE["options"])}
+        plugin._callouts_map().clear()
+        with patch.object(plugin, "choose", pick_medic):
+            asyncio.run(plugin._run_decision(snap, candidates, "decider", key, None))
+        self.assertEqual(transport.sent, [])
+
+    def test_self_callout_voice_telemetry_syncs_python_cooldown(self):
+        plugin, queued = _plugin_with_queue()
+        snap = {
+            **_BASE, "health": 30, "allied_medics": 1, "nearby_medic": False,
+            "options": {**_BASE["options"], CALLOUT_MEDIC: "call for medic"},
+        }
+        plugin._detect_match_events({}, snap)
+        # Stock goal_askforhealth emits self=1 Medic voice line -> syncs Python cooldown without speech event
+        curr = {
+            **snap,
+            "recent_voice": [
+                {"seq": 9, "scope": "team", "macro": "Medic", "speaker": "Hikari", "team": "Allies",
+                 "self": True, "match_time_ms": 3000},
+            ],
+        }
+        plugin._detect_match_events(snap, curr)
+        self.assertEqual(queued, [])
+        _, _, candidates, _ = plugin._should_evaluate_decision(curr, curr["options"], "decider", None, time.monotonic() + 1.0)
+        self.assertNotIn(CALLOUT_MEDIC, candidates)
 
     def test_callout_makes_shortlist_and_choose_instruction_mentions_it(self):
         many_opts = {
@@ -469,11 +565,32 @@ class RefusalFactsTests(unittest.TestCase):
                          "the first tank barrier is already destroyed")
         self.assertIn("Engineer", refusal_reason("needs_engineer", objective="repair the tank"))
         self.assertIn("Medic", refusal_reason("medic_nearby", objective="call for medic"))
+        self.assertIn("round", refusal_reason("not_playing"))
+        self.assertIn("callout", refusal_reason("unknown_callout"))
         # Unknown / hostile internal code must never be echoed verbatim
         weird = refusal_reason("err_internal_xyz_99", objective="BUILD_Bridge")
         self.assertNotIn("err_internal_xyz_99", weird)
         self.assertNotIn("BUILD_Bridge", weird)
         self.assertNotIn("_", weird)
+
+    def test_every_adapter_refusal_code_has_explicit_translation(self):
+        from modules.et_voice import _STATIC_REFUSALS
+
+        gm_text = GM.read_text(encoding="utf-8")
+        # Extract literal refusal codes printed directly or returned by HikariCalloutReason / HikariGameUnavailableReason.
+        codes = set(re.findall(r'print\("HIKARI_GAME_REFUSED",\s*nonce,\s*name,\s*"([a-z0-9_]+)"\)', gm_text))
+        for fn in ("HikariCalloutReason", "HikariGameUnavailableReason"):
+            body = re.search(rf"global {fn} = function\(.*?\n\}};", gm_text, re.S)
+            self.assertIsNotNone(body, fn)
+            codes.update(c for c in re.findall(r'return "([a-z0-9_]+)"', body.group(0)) if c != "ok")
+        self.assertTrue(codes)
+        explicit = set(_STATIC_REFUSALS) | {"already_built", "already_destroyed", "objective_inactive", "goal_unavailable"}
+        missing = codes - explicit
+        self.assertEqual(missing, set(), f"untranslated adapter refusal codes: {missing}")
+        for code in codes:
+            plain = refusal_reason(code, objective="build tank bridge")
+            self.assertNotIn(code, plain, code)
+            self.assertNotIn("_", plain, code)
 
     def test_decision_refusal_and_goal_events_carry_plain_refusal_facts(self):
         class _RefusingGame:
@@ -541,10 +658,10 @@ class RefusalFactsTests(unittest.TestCase):
 
 
 class ProductionCommentaryQueueTests(unittest.TestCase):
-    """Drive a plugin speech event through the REAL server.build_app enqueue_commentary & drain_commentary."""
+    """Drive ET plugin events through the REAL server.build_app enqueue_commentary, drain_commentary, and reactor."""
 
-    def test_speech_event_is_not_dropped_by_production_commentary_drain(self):
-        async def _run():
+    def _run_with_app(self, scenario):
+        async def _inner():
             with tempfile.TemporaryDirectory() as tmp_str:
                 tmp = Path(tmp_str)
                 (tmp / "cfg").mkdir(exist_ok=True)
@@ -606,10 +723,15 @@ class ProductionCommentaryQueueTests(unittest.TestCase):
                 rt.speak_text = _speak_text
 
                 seen_prompts: list[list[dict]] = []
+                replies = iter([
+                    "Whoa, the bridge is finally up!",
+                    "Seriously, that flamethrower got me again?!",
+                    "Look at that flank route holding up.",
+                ])
 
                 async def _fake_complete(_endpoint, _headers, payload, **_k):
                     seen_prompts.append(payload.get("messages") or [])
-                    return "Whoa, the bridge is finally up!"
+                    return next(replies, "Another lively moment in this match.")
 
                 class _DummyTwitch:
                     def __init__(self, *_a, **_k):
@@ -632,31 +754,108 @@ class ProductionCommentaryQueueTests(unittest.TestCase):
                         plugin.enabled = True
                         plugin.live = True
                         plugin.updated = time.monotonic()
-                        plugin.settings.update(entertainEnabled=True, commentaryFishModel="s1")
+                        plugin.settings.update(entertainEnabled=True, commentaryFishModel="s1",
+                                               entertainMinIntervalSec=60)
                         plugin._operator_narrator = "on"
+                        await scenario(rt, plugin, delivered_lines, seen_prompts)
 
-                        prev = {**_BASE, "current_goal": "BUILD_Bridge"}
-                        curr = {
-                            **prev,
-                            "recent_announces": [
-                                {"kind": "objective", "text": "The bridge has been constructed!", "match_time_ms": 5000},
-                            ],
-                        }
-                        plugin.match = curr
-                        plugin._detect_match_events({}, prev)
-                        plugin._detect_match_events(prev, curr)
+        asyncio.run(_inner())
 
-                        deadline = time.monotonic() + 5.0
-                        while time.monotonic() < deadline and not delivered_lines:
-                            await asyncio.sleep(0.05)
+    def test_speech_event_is_not_dropped_by_production_commentary_drain(self):
+        async def _scenario(_rt, plugin, delivered_lines, seen_prompts):
+            prev = {**_BASE, "current_goal": "BUILD_Bridge"}
+            curr = {
+                **prev,
+                "recent_announces": [
+                    {"seq": 1, "kind": "objective", "text": "The bridge has been constructed!", "match_time_ms": 5000},
+                ],
+            }
+            plugin.match = curr
+            plugin._detect_match_events({}, prev)
+            plugin._detect_match_events(prev, curr)
 
-                        self.assertTrue(delivered_lines, "production drain_commentary dropped the speech event")
-                        self.assertEqual(delivered_lines[0], ("commentary", "Whoa, the bridge is finally up!"))
-                        prompt_blob = json.dumps(seen_prompts[0])
-                        self.assertIn("The bridge has been constructed!", prompt_blob)
-                        self.assertIn("Announcer", prompt_blob)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not delivered_lines:
+                await asyncio.sleep(0.05)
 
-        asyncio.run(_run())
+            self.assertTrue(delivered_lines, "production drain_commentary dropped the speech event")
+            self.assertEqual(delivered_lines[0], ("commentary", "Whoa, the bridge is finally up!"))
+            prompt_blob = json.dumps(seen_prompts[0])
+            self.assertIn("The bridge has been constructed!", prompt_blob)
+            self.assertIn("Announcer", prompt_blob)
+
+        self._run_with_app(_scenario)
+
+    def test_reply_never_speech_makes_zero_completion_calls(self):
+        async def _scenario(_rt, plugin, delivered_lines, seen_prompts):
+            prev = dict(_BASE)
+            curr = {
+                **prev,
+                "recent_voice": [
+                    {"seq": 1, "scope": "team", "macro": "Thanks", "speaker": "[BOT]Al",
+                     "team": "Allies", "self": False, "match_time_ms": 5000},
+                ],
+            }
+            plugin.match = curr
+            plugin._detect_match_events({}, prev)
+            plugin._detect_match_events(prev, curr)
+            await asyncio.sleep(0.35)
+            self.assertEqual(seen_prompts, [])
+            self.assertEqual(delivered_lines, [])
+
+        self._run_with_app(_scenario)
+
+    def test_silent_class_change_makes_zero_completion_calls(self):
+        async def _scenario(_rt, plugin, delivered_lines, seen_prompts):
+            prev = {**_BASE, "class": "Engineer"}
+            curr = {**_BASE, "class": "Medic"}
+            plugin.match = curr
+            plugin._detect_match_events({}, prev)
+            plugin._detect_match_events(prev, curr)
+            await asyncio.sleep(0.35)
+            self.assertEqual(seen_prompts, [])
+            self.assertEqual(delivered_lines, [])
+
+        self._run_with_app(_scenario)
+
+    def test_high_urgency_death_right_after_line_skips_cooldown_and_delivers(self):
+        async def _scenario(_rt, plugin, delivered_lines, seen_prompts):
+            # 1) Deliver an initial announcer line so the 60s commentary cooldown is now active.
+            prev = {**_BASE, "current_goal": "BUILD_Bridge"}
+            curr1 = {
+                **prev,
+                "recent_announces": [
+                    {"seq": 1, "kind": "objective", "text": "The bridge has been constructed!", "match_time_ms": 5000},
+                ],
+            }
+            plugin.match = curr1
+            plugin._detect_match_events({}, prev)
+            plugin._detect_match_events(prev, curr1)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and len(delivered_lines) < 1:
+                await asyncio.sleep(0.05)
+            self.assertEqual(len(delivered_lines), 1)
+
+            # 2) Immediately queue a high-urgency flamethrower death; it must skip the 60s cooldown and deliver.
+            curr2 = {
+                **curr1,
+                "alive": False, "health": 0, "match_time_ms": 6000, "health_time_ms": 6000,
+                "recent_combat": [{
+                    "seq": 2, "match_time_ms": 6000, "event": "died", "cause_code": 17,
+                    "killer": "[BOT]Morgan", "victim": "Hikari", "killer_team": "Axis", "victim_team": "Allies",
+                    "self_inflicted": False, "by_world": False, "victim_slot": 3, "killer_slot": 7,
+                }],
+            }
+            plugin.match = curr2
+            plugin._detect_match_events(curr1, curr2)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and len(delivered_lines) < 2:
+                await asyncio.sleep(0.05)
+            self.assertEqual(len(delivered_lines), 2, "high-urgency death did not skip commentary cooldown")
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertIn("flamethrower", json.dumps(seen_prompts[1]).lower())
+
+        self._run_with_app(_scenario)
 
 
 class StaticScriptContractTests(unittest.TestCase):
@@ -668,6 +867,9 @@ class StaticScriptContractTests(unittest.TestCase):
         for cmd in ('"vsay"', '"vsay_team"', '"vsay_buddy"'):
             self.assertIn(cmd, text)
         self.assertIn("return 0", text)
+        self.assertIn("et.trap_Argc()", text)
+        self.assertIn('rawOffset:match("^%d+$")', text)
+        self.assertIn("seq=%d", text)
         self.assertIn('fact("voice"', text)
         self.assertIn("function et_Print(text)", text)
         self.assertIn('text:find("HIKARI_EVENT ", 1, true)', text)
@@ -680,9 +882,21 @@ class StaticScriptContractTests(unittest.TestCase):
         self.assertIn("VOICE.NEED_AMMO", text)
         self.assertIn("bot.SayVoice(", text)
         self.assertIn('print("HIKARI_GAME_SUPPORT"', text)
-        for reason in ("already_built", "already_destroyed", "needs_engineer", "vehicle_disabled", "seat_taken",
-                       "callout_cooldown", "medic_nearby"):
+        for reason in ("needs_engineer", "vehicle_disabled", "seat_taken",
+                       "callout_cooldown", "medic_nearby", "not_playing", "unknown_callout"):
             self.assertIn(f'"{reason}"', text)
+        # Ambiguous non-positive constructable/destroyable state must NOT claim completion without confirmation.
+        unavail = re.search(r"global HikariGameUnavailableReason = function\(.*?\n\};", text, re.S)
+        self.assertIsNotNone(unavail)
+        self.assertNotIn('"already_built"', unavail.group(0))
+        self.assertNotIn('"already_destroyed"', unavail.group(0))
+
+        # Stock callout cooldown sharing in Hikari's detour goal
+        detour_text = DETOUR_GM.read_text(encoding="utf-8")
+        self.assertEqual(detour_text.count("{"), detour_text.count("}"))
+        self.assertIn("this.Events[EVENT.TEAM_VOICE]", detour_text)
+        self.assertIn("HikariCalloutMedicUntil", detour_text)
+        self.assertIn("HikariCalloutAmmoUntil", detour_text)
 
 
 if __name__ == "__main__":
