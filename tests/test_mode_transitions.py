@@ -375,6 +375,38 @@ class ReviewedSeamTests(ModeCase):
         self.assertEqual(gates, [True, True])
         self.assertEqual(rt.onair_lines, [("commentary", "First phrase. Second phrase.")])
 
+    async def test_a_delayed_twitch_ledger_write_lands_in_the_channel_its_turn_started_in(self):
+        """An aired viewer reply's ledger write task starts late; meanwhile a moderator removes the viewer's message
+        and the Studio moves to another channel. The row goes into the turn's own channel and is purged there again -
+        nothing is left in either channel."""
+        from modules.twitch_chat import TwitchClearEvent
+        from test_voice_admission import CH
+        rt = self.rt
+        ledger = real_ledger(self)
+        await self.set_mode("auto")
+        entered, gate = asyncio.Event(), asyncio.Event()
+        session = self.intake.on_clear.__self__
+        ledger_write = session.ledger_write
+
+        def held(turn_channel, trigger, write):
+            run = ledger_write(turn_channel, trigger, write)     # registered now, as record_reply said yes
+
+            async def late():
+                entered.set()
+                await gate.wait()
+                await run
+            return late()
+        session.ledger_write = held
+        await self.callback(mention("hello?", 35))
+        self.assertTrue(await wait_for(entered.is_set))                  # aired; its write is held
+        await self.intake.on_clear(TwitchClearEvent(channel=CH, msg_id="m35"))
+        resp = await self.client.post("/api/config", json={"ai": {"twitchChannel": "otherchannel"}, "save": False})
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(await wait_for(lambda: rt.onair_channel() == "otherchannel"))
+        gate.set()
+        await asyncio.sleep(0.3)
+        self.assertEqual(ledger_rows(ledger), [])
+
     async def test_a_mode_switch_that_stops_public_speech_is_not_a_barge_in(self):
         """The Studio stopping a reply (mode switch) is not someone talking: no yield reaction and no "listening",
         which would hold every public lane until the rig's silence timeout."""
