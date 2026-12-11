@@ -181,6 +181,19 @@ class DeckTests(unittest.TestCase):
         for a, b in zip(draws, draws[1:]):
             self.assertIsNot(a, b)
 
+    def test_reshuffle_excludes_the_angle_that_ended_the_previous_deck(self):
+        class Scripted(random.Random):
+            def __init__(self, values):
+                super().__init__(0)
+                self.values = list(values)
+
+            def random(self) -> float:
+                return self.values.pop(0)
+        a, b = ANGLES[0], ANGLES[1]
+        # draw a, then b (deck empty); the fresh deck would pick b again (0.99) if b were not excluded
+        r = NarratorReactor(rng=Scripted([0.0, 0.0, 0.99]), clock=Clock(), angles=(a, b))
+        self.assertEqual([r.draw_angle(CALM) for _ in range(3)], [a, b, a])
+
     def test_mood_weighting_favours_matching_angles(self):
         def share(mood: dict[str, Any], bucket: str) -> float:
             hits = total = 0

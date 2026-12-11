@@ -22,6 +22,15 @@ game code belongs, so each new game reuses the same pieces instead of bolting on
 5. **Every new key is optional.** Events without the new keys behave exactly as before (`speak` defaults to `maybe`, `urgency` defaults to `low`).
 6. **No new heavy dependencies.** Use what `requirements.txt` already has. Any optional extra must fall back cleanly when it isn't installed.
 
+## Narrator reactor
+
+`modules/narrator_reactor.py` decides whether an event prompts Hikari, how urgently, and from which comedic angle.
+It reads only contract keys: the `speak` lane, `urgency` (rank first, then legacy `priority`, for the single queue
+slot; `medium`+ skips the cooldown; `critical` cuts off her own narration but never a viewer reply), triggers,
+`bits` and `reset_bits`. Its Studio settings live in the `narrator` config section (`reactorEnabled`,
+`bannedPhrases`, `repeatSimilarity`, `kindCooldownSec`) and show in the AI panel. With `reactorEnabled` off the
+narrator prompts and checks lines as before; the contract lanes (`silent`, `urgency`) are still honoured.
+
 ## Event contract
 
 See the docstring in `core/game_events.py`. Build events with `make_event(...)` or `speech_event(...)`
