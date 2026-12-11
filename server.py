@@ -3851,6 +3851,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 vcfg_w = runtime.config.data.get("vision") or {}
                 max_age = max(45.0, float(vcfg_w.get("intervalSec", 10)) * 3.5)
                 if (vcfg_w.get("enabled", True) is True and obs.get("text")
+                        and (not cohost or obs.get("onAir") is True)     # on air: only a view captured on air
                         and (time.monotonic() - float(obs.get("at", 0.0))) <= max_age):
                     gen_kw["screen_observation"] = str(obs["text"])
                     vision = {"visionMode": "watch", "visionModel": str(obs.get("model") or "")}
@@ -3887,6 +3888,13 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             if (runtime.config.data.get("vision") or {}).get("enabled", True) is not True:
                 image_data_url, vision = None, {}
                 gen_kw = {"screen_observation": ""} if look_error else {}
+            if cohost and voice.host_role() != HOST_ROLE_COHOST and (
+                    image_data_url or vision or "screen_observation" in gen_kw):
+                # The Studio left stream mode while she was looking: what she saw was not captured on air, so none
+                # of it (pixels or description) may reach this on-air prompt. She says she could not see it.
+                image_data_url, vision = None, {}
+                gen_kw = {k: v for k, v in gen_kw.items() if k not in ("model_override", "provider_order_override")}
+                gen_kw["screen_observation"] = ""
             if owner.turn_id is not None:
                 gen_kw["turn"] = owner.turn_id     # the turn is already open (begin_turn below, under the lock)
 
@@ -4547,6 +4555,9 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                                       "skipped": True, "stale": True, "epoch": _gen_now()})
 
         gen0 = _gen_now()                                    # sampled BEFORE the (possibly large, slow) body is read
+        # On air only when the Studio was in stream mode when the frame was sent AND still is when the view is
+        # cached: a view captured (or described) while the host was private is never offered to an on-air prompt.
+        on_air_at_start = voice.host_role() == HOST_ROLE_COHOST
         epoch_q = req.query.get("epoch")
         if epoch_q is not None and (epoch_q != str(gen0) or not getattr(runtime, "_vision_watch_active", False)):
             return _stale_response()
@@ -4624,6 +4635,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 return _stale_response()
             prev = getattr(runtime, "_live_screen_obs", None) or {}
             if (not force and prev.get("text") and prev.get("source") == src and fhash
+                    and (prev.get("onAir") is True or not on_air_at_start)   # an on-air tick never reuses a private view
                     and dhash_distance(fhash, str(prev.get("hash") or "")) <= 4):
                 prev["at"] = time.monotonic()
                 return web.json_response({
@@ -4651,6 +4663,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             runtime._live_screen_obs = {
                 "text": desc, "model": used_vmodel, "at": time.monotonic(),
                 "source": src, "sourceLabel": src_label, "hash": fhash,
+                "onAir": on_air_at_start and voice.host_role() == HOST_ROLE_COHOST,
             }
             return web.json_response({
                 "ok": True, "active": True, "changed": changed, "skipped": False,

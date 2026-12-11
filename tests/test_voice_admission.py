@@ -1007,7 +1007,8 @@ PRIVATE_NOTE = "PRIVATE-NOTE: the host's sister is visiting on Friday."
 PRIVATE_HISTORY = "PRIVATE-HISTORY: my bank pin is 4321"
 PRIVATE_RECALL = "PRIVATE-RECALL: the host had surgery last week."
 PRIVATE_SPOKEN = "PRIVATE-SPOKEN: about the surgery"
-PRIVATE_MARKERS = ("PRIVATE-NOTE", "PRIVATE-HISTORY", "PRIVATE-RECALL", "PRIVATE-SPOKEN")
+PRIVATE_SCREEN = "PRIVATE-SCREEN: the host's messages are open"
+PRIVATE_MARKERS = ("PRIVATE-NOTE", "PRIVATE-HISTORY", "PRIVATE-RECALL", "PRIVATE-SPOKEN", "PRIVATE-SCREEN")
 ON_AIR_LEDGER = "ON-AIR-LEDGER: you already told the stream the tank is rolling."
 
 
@@ -1024,7 +1025,16 @@ class MemoryRuleTests(AppCase):
         real.notes = SimpleNamespace(block=lambda: PRIVATE_NOTE, adopt=lambda: None, after_turn=lambda *_: None,
                                      clear=lambda: None)
         real._interrupted_ctx = {"spoken": PRIVATE_SPOKEN, "unspoken": "rest", "at": time.monotonic()}
+        # a Screen Watch view captured while the host was private (no on-air tag)
+        self.rt._vision_watch_active = True
+        self.rt._live_screen_obs = {"text": PRIVATE_SCREEN, "model": "vision-model", "at": time.monotonic(),
+                                    "source": "desktop", "sourceLabel": "Primary Monitor", "hash": ""}
         self.real = real
+
+        async def begin_turn(text):                  # a private turn opens in history first, as the real one does
+            real.history.append({"role": "user", "content": text})
+            return len(real.history)
+        self.ai.begin_turn = begin_turn
         self.ai.persona = real.persona
         self.ai._messages = real._messages          # the real renderer, private state included
         self.rendered: list[tuple[str, str]] = []
@@ -1034,7 +1044,7 @@ class MemoryRuleTests(AppCase):
         async def generate(text, context, **kw):
             lane = ("cohost" if FakeAI.is_cohost(context)
                     else "twitch" if kw.get("reply_guard") is not None else "chat")
-            self.rendered.append((lane, json.dumps(real._messages(context))))
+            self.rendered.append((lane, json.dumps(real._messages(context, kw.get("screen_observation")))))
             return await orig_generate(text, context, **kw)
         self.ai.generate_reply = generate
 
@@ -1047,7 +1057,8 @@ class MemoryRuleTests(AppCase):
         async def streamed(text, ctx, **kw):
             msgs = kw.get("messages")
             lane = "cohost" if FakeAI.is_cohost(ctx) else kw.get("lane", "chat")
-            self.rendered.append((lane, json.dumps(msgs if msgs is not None else real._messages(ctx))))
+            self.rendered.append((lane, json.dumps(msgs if msgs is not None
+                                                   else real._messages(ctx, kw.get("screen_observation")))))
             return await orig_stream(text, ctx, **kw)
         self.ai.generate_reply_with_voice = streamed
 
@@ -1101,8 +1112,8 @@ class MemoryRuleTests(AppCase):
         resp = await self.client.post("/api/chat", json={"message": "remember my news?"})
         self.assertTrue((await resp.json())["ok"])
         private = [blob for lane, blob in self.rendered if lane == "chat"]
-        self.assertTrue(private and all(m in private[0] for m in ("PRIVATE-NOTE", "PRIVATE-HISTORY", "PRIVATE-RECALL")),
-                        private)
+        self.assertTrue(private and all(m in private[0] for m in ("PRIVATE-NOTE", "PRIVATE-HISTORY", "PRIVATE-RECALL",
+                                                                  "PRIVATE-SCREEN")), private)
 
     async def test_public_prompts_never_carry_private_memory_in_auto_mode(self):
         await self.run_lanes()
