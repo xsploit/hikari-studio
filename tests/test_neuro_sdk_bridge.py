@@ -39,8 +39,11 @@ from modules.lipsync import LiveLipSyncEngine  # noqa: E402
 from modules.neuro_sdk import (  # noqa: E402
     ActionSpec,
     GameSession,
+    MAX_PATTERN_INPUT_LENGTH,
+    MAX_PATTERN_LENGTH,
     NeuroSdkServer,
     parse_client_message,
+    prepare_action_schema,
     validate_action_data,
     validate_action_schema,
 )
@@ -322,16 +325,112 @@ class NeuroProtocolUnitTests(unittest.TestCase):
         self.assertTrue(validate_action_data(None, {})[0])
         self.assertFalse(validate_action_data(None, {"extra": 1})[0])
 
-        # Unsupported keywords (including regex `pattern`, `$ref`, `oneOf`, `multipleOf`) are rejected at registration.
+        # Truly unsafe / impossible keywords are rejected at registration.
         for bad_schema in (
             {"type": "array"},
             {"type": "object", "$ref": "#/defs/x"},
+            {"type": "object", "$dynamicRef": "#meta"},
+            {"type": "object", "$defs": {"a": {"type": "string"}}},
+        ):
+            self.assertFalse(validate_action_schema(bad_schema)[0], f"Expected rejection for {bad_schema}")
+
+        # Poorly-supported non-ref keywords are accepted-and-skipped with a warning (never drop action).
+        for warn_schema in (
             {"type": "object", "oneOf": [{"type": "object"}]},
-            {"type": "object", "properties": {"s": {"type": "string", "pattern": "^(a+)+$"}}},
             {"type": "object", "properties": {"n": {"type": "integer", "multipleOf": 2}}},
             {"type": "object", "additionalProperties": {"type": "string"}},
         ):
-            self.assertFalse(validate_action_schema(bad_schema)[0], f"Expected rejection for {bad_schema}")
+            ok_w, err_w, _pats, warns = prepare_action_schema(warn_schema)
+            self.assertTrue(ok_w, err_w)
+            self.assertTrue(warns, f"Expected schema warning for {warn_schema}")
+
+    def test_unity_format_pattern_and_inscryption_godot_schemas(self) -> None:
+        # 1) Official Unity SDK schema using `pattern` + `format`.
+        unity_schema = {
+            "type": "object",
+            "properties": {
+                "player_tag": {"type": "string", "pattern": "^[a-z0-9_]+$", "format": "uuid", "minLength": 3},
+                "timestamp": {"type": "string", "format": "date-time"},
+            },
+            "required": ["player_tag"],
+        }
+        ok_u, err_u, compiled_u, warns_u = prepare_action_schema(unity_schema)
+        self.assertTrue(ok_u, err_u)
+        self.assertEqual(warns_u, [])
+        # `format` is treated as annotation (not enforced), while `pattern` is strictly enforced.
+        self.assertTrue(validate_action_data(unity_schema, {"player_tag": "abc_123", "timestamp": "not-iso"}, compiled_patterns=compiled_u)[0])
+        self.assertFalse(validate_action_data(unity_schema, {"player_tag": "BAD TAG!"}, compiled_patterns=compiled_u)[0])
+        # Strings exceeding MAX_PATTERN_INPUT_LENGTH fail pattern check cleanly in bounded time.
+        self.assertFalse(validate_action_data(
+            unity_schema, {"player_tag": "a" * (MAX_PATTERN_INPUT_LENGTH + 1)}, compiled_patterns=compiled_u,
+        )[0])
+
+        # 2) Invalid or oversized regex pattern: action is STILL accepted, constraint skipped with warning.
+        bad_pat_schema = {"type": "object", "properties": {"s": {"type": "string", "pattern": "[unclosed"}}}
+        ok_bp, _err_bp, comp_bp, warns_bp = prepare_action_schema(bad_pat_schema)
+        self.assertTrue(ok_bp)
+        self.assertEqual(comp_bp, {})
+        self.assertTrue(warns_bp)
+        self.assertTrue(validate_action_data(bad_pat_schema, {"s": "anything"}, compiled_patterns=comp_bp)[0])
+
+        long_pat_schema = {"type": "object", "properties": {"s": {"type": "string", "pattern": "a" * (MAX_PATTERN_LENGTH + 1)}}}
+        ok_lp, _err_lp, comp_lp, warns_lp = prepare_action_schema(long_pat_schema)
+        self.assertTrue(ok_lp)
+        self.assertEqual(comp_lp, {})
+        self.assertTrue(warns_lp)
+
+        # 3) Sampled Inscryption (ChooseAction / ChooseMultipleAction) & Godot (JsonUtils.wrap_schema) schemas.
+        inscryption_choose = {
+            "type": "object",
+            "properties": {"choice": {"enum": ["Stoat", "Wolf", "Bullfrog"]}},
+            "required": ["choice"],
+        }
+        inscryption_multi = {
+            "type": "object",
+            "properties": {
+                "choices": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "uniqueItems": True,
+                    "items": {"enum": ["slot_0", "slot_1", "slot_2"]},
+                }
+            },
+            "required": ["choices"],
+        }
+        godot_buckshot = {
+            "type": "object",
+            "properties": {"target": {"type": "string", "enum": ["dealer", "self"]}},
+            "required": ["target"],
+        }
+        for sample, valid_payload in (
+            (inscryption_choose, {"choice": "Stoat"}),
+            (inscryption_multi, {"choices": ["slot_0", "slot_2"]}),
+            (godot_buckshot, {"target": "dealer"}),
+        ):
+            self.assertEqual(validate_action_schema(sample), (True, None))
+            self.assertEqual(validate_action_data(sample, valid_payload), (True, None))
+
+    def test_exact_integer_comparisons_above_float_precision(self) -> None:
+        big = 2**53
+        big_plus_one = big + 1
+        big_minus_one = big - 1
+
+        max_schema = {"type": "object", "properties": {"n": {"type": "integer", "maximum": big}}, "required": ["n"]}
+        self.assertTrue(validate_action_data(max_schema, {"n": big})[0])
+        self.assertFalse(validate_action_data(max_schema, {"n": big_plus_one})[0])
+
+        min_schema = {"type": "object", "properties": {"n": {"type": "integer", "minimum": big}}, "required": ["n"]}
+        self.assertTrue(validate_action_data(min_schema, {"n": big})[0])
+        self.assertFalse(validate_action_data(min_schema, {"n": big_minus_one})[0])
+
+        const_schema = {"type": "object", "properties": {"n": {"const": big}}, "required": ["n"]}
+        self.assertTrue(validate_action_data(const_schema, {"n": big})[0])
+        self.assertFalse(validate_action_data(const_schema, {"n": big_plus_one})[0])
+
+        enum_schema = {"type": "object", "properties": {"n": {"enum": [big]}}, "required": ["n"]}
+        self.assertTrue(validate_action_data(enum_schema, {"n": big})[0])
+        self.assertFalse(validate_action_data(enum_schema, {"n": big_plus_one})[0])
 
     def test_ephemeral_vs_persistent_force_context_and_session_caps(self) -> None:
         session = GameSession("DeckGame", max_actions=2, max_speech_lines=2)
@@ -490,7 +589,7 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                     ack = await game.recv_message()
                     self.assertEqual(ack["command"], "startup")
 
-                # Switching to an occupied port surfaces the bind error cleanly.
+                # Switching to an occupied port surfaces the bind error in status() and list_metadata().
                 blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 try:
                     blocker.bind(("127.0.0.1", 0))
@@ -500,10 +599,75 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                     self.assertTrue(await wait_until(lambda: bool(plugin.last_lifecycle_error), timeout=3.0))
                     self.assertIn("OSError", plugin.last_lifecycle_error)
                     self.assertFalse(plugin.is_listening)
+                    self.assertIn("OSError", plugin.status()["lastError"])
+                    meta = next(m for m in pm.list_metadata() if m["id"] == "neuro_sdk_bridge")
+                    self.assertIn("OSError", meta.get("lastError", ""))
+                    self.assertIn("OSError", meta["status"]["lastError"])
+
+                    # Fixing the port while still enabled recovers and brings the bridge online.
+                    recovery_port = _reserve_ephemeral_port()
+                    while recovery_port in (old_port, new_port, busy_port):
+                        recovery_port = _reserve_ephemeral_port()
+                    pm.update_plugin_settings("neuro_sdk_bridge", {"port": recovery_port})
+                    self.assertTrue(await wait_until(
+                        lambda: plugin.is_listening and plugin.bound_port == recovery_port and not plugin.last_lifecycle_error,
+                        timeout=3.0,
+                    ))
+                    async with FakeNeuroGameClient(f"ws://127.0.0.1:{recovery_port}", game="Recovered") as game:
+                        await game.send_startup()
+                        self.assertEqual((await game.recv_message())["command"], "startup")
                 finally:
                     blocker.close()
             finally:
                 await hooks.emit_async("on_studio_stop", studio, None)
+
+        run(go())
+
+    def test_port_edit_during_initial_bind_reconciles_to_newest_port_and_disable_before_stop_cleans_up(self) -> None:
+        studio = FakeStudio()
+        hooks, pm, plugin = _load_bridge(studio)
+        port_a = _reserve_ephemeral_port()
+        port_b = _reserve_ephemeral_port()
+        while port_b == port_a:
+            port_b = _reserve_ephemeral_port()
+        pm.update_plugin_settings("neuro_sdk_bridge", {"port": port_a})
+        pm.set_enabled("neuro_sdk_bridge", True)
+
+        async def go() -> None:
+            bind_started = asyncio.Event()
+            release_bind = asyncio.Event()
+            assert plugin.server is not None
+            real_start = plugin.server.start
+            calls = {"n": 0}
+
+            async def gated_start(host: str = "127.0.0.1", port: int = 8000) -> None:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    bind_started.set()
+                    await release_bind.wait()
+                await real_start(host=host, port=port)
+
+            plugin.server.start = gated_start  # type: ignore[method-assign]
+            start_task = asyncio.create_task(hooks.emit_async("on_studio_start", studio, None))
+            await asyncio.wait_for(bind_started.wait(), timeout=2.0)
+
+            # Edit port while initial bind is in flight.
+            pm.update_plugin_settings("neuro_sdk_bridge", {"port": port_b})
+            release_bind.set()
+            await start_task
+
+            self.assertTrue(await wait_until(lambda: plugin.is_listening and plugin.bound_port == port_b, timeout=3.0))
+            with self.assertRaises(OSError):
+                async with ws_connect(f"ws://127.0.0.1:{port_a}", open_timeout=1):
+                    pass
+
+            # Disabling the plugin immediately before on_studio_stop must await cleanup before stop returns.
+            pm.set_enabled("neuro_sdk_bridge", False)
+            await hooks.emit_async("on_studio_stop", studio, None)
+            self.assertFalse(plugin.is_listening)
+            with self.assertRaises(OSError):
+                async with ws_connect(f"ws://127.0.0.1:{port_b}", open_timeout=1):
+                    pass
 
         run(go())
 
@@ -737,6 +901,55 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                     # Decider finishes, but send-time re-check drops the removed action.
                     self.assertTrue(await wait_until(lambda: plugin.server.stats["actions_dropped_unregistered"] == 1))
                     self.assertIsNone(session.in_flight)
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await game.recv_action(timeout=0.15)
+            finally:
+                await hooks.emit_async("on_studio_stop", studio, None)
+
+        run(go())
+
+    def test_proactive_decision_held_across_startup_reset_is_dropped_by_epoch(self) -> None:
+        studio = FakeStudio()
+        hooks, pm, plugin = _load_bridge(studio)
+        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0, "proactive": True})
+        pm.set_enabled("neuro_sdk_bridge", True)
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_proactive(_game, _state, _query, actions, _context_tail, _last_failure):
+            entered.set()
+            await release.wait()
+            return actions[0].name, {}
+
+        plugin.set_decider(slow_proactive)
+
+        async def go() -> None:
+            await hooks.emit_async("on_studio_start", studio, None)
+            try:
+                assert plugin.server is not None
+                plugin.server.configure(proactive_interval_sec=0.05)
+                url = f"ws://127.0.0.1:{plugin.bound_port}"
+                async with FakeNeuroGameClient(url, game="ResetGame") as game:
+                    await game.send_startup()
+                    await game.recv_message()
+                    await game.register_actions([{"name": "ping", "description": "Ping"}])
+                    await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+                    # Slow down future proactive ticks without cancelling the in-flight proactive task,
+                    # reset with same-connection startup, and re-register "ping".
+                    plugin.server.configure(proactive_interval_sec=60.0)
+                    await game.send_startup()
+                    ack2 = await game.recv_message()
+                    self.assertEqual(ack2["command"], "startup")
+                    await game.register_actions([{"name": "ping", "description": "Ping v2"}])
+                    session = plugin.server.sessions.get("ResetGame")
+                    assert session is not None
+                    self.assertTrue(await wait_until(lambda: "ping" in session.actions and session.epoch == 2))
+
+                    # Release pre-reset proactive decision -> MUST NOT dispatch into epoch 2!
+                    release.set()
+                    self.assertTrue(await wait_until(lambda: plugin.server.stats["actions_dropped_stale_epoch"] >= 1))
                     with self.assertRaises(asyncio.TimeoutError):
                         await game.recv_action(timeout=0.15)
             finally:
@@ -1015,7 +1228,11 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                         priority="high",
                     )
                     act = await game.recv_action()
-                    await game.send_action_result(act["data"]["id"], success=True)
+                    await game.send_action_result(
+                        act["data"]["id"],
+                        success=True,
+                        message="EPHEMERAL_RESULT_SECRET",
+                    )
                     assert plugin.server is not None
                     session = plugin.server.sessions.get("StealthGame")
                     assert session is not None
@@ -1036,6 +1253,8 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
         self.assertFalse(any("stamina 42" in json.dumps(e) for e in studio.enqueued))
         self.assertFalse(any("EPHEMERAL_SECRET" in json.dumps(e) for e in studio.enqueued))
         self.assertFalse(any("EPHEMERAL_SECRET" in json.dumps(e) for e in hook_events))
+        self.assertFalse(any("EPHEMERAL_RESULT_SECRET" in json.dumps(e) for e in studio.enqueued))
+        self.assertFalse(any("EPHEMERAL_RESULT_SECRET" in json.dumps(e) for e in hook_events))
 
         silent_hook = [e for e in hook_events if e["kind"] == "game_context" and effective_speak(e) == "silent"]
         self.assertEqual(len(silent_hook), 1)
