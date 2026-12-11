@@ -2277,11 +2277,12 @@ class StudioRuntime:
                 track(late)                      # a barge-in cancels the late emotion together with her voice
         return evt, decision
 
-    def handle_interrupt(self) -> dict[str, Any]:
+    def handle_interrupt(self, barge: bool = True) -> dict[str, Any]:
         """Graceful barge-in: stop speech cleanly, trigger physical yield reaction, and record exact
         cutoff point (for chat replies only) so Hikari knows what she actually finished vs. left unsaid.
         A reply that is still being generated / synthesized is cancelled too (LLM stream + Fish requests stop, the
-        chat lock is released for the next turn), with its pending / late emotion and wave decisions."""
+        chat lock is released for the next turn), with its pending / late emotion and wave decisions.
+        barge=False: stopped by the Studio (a mode switch), not by someone talking - no yield, no "listening"."""
         spoken, unspoken = "", ""
         from_chat = False
         owner = getattr(self, "_chat_turn", None)
@@ -2311,9 +2312,10 @@ class StudioRuntime:
         if callable(cancel_wave):
             cancel_wave()                            # an after_beat / on_reply wave of the turn that was cut off
         fn = getattr(self.rig, "trigger_barge_in", None)
-        if callable(fn):
+        if barge and callable(fn):
             fn()
-        self._interaction_state = "listening"
+        if barge:
+            self._interaction_state = "listening"
         # A reply cut off while it was still being generated is an interruption even when nothing was heard yet
         # (pre-first-phrase): history / SQLite get "[interrupted before speaking]", not the full unspoken text.
         interrupted = bool(unspoken) or generating

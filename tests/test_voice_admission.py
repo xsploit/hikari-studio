@@ -633,7 +633,7 @@ def bare_runtime(**over: Any) -> SimpleNamespace:
     lip = SimpleNamespace(is_speaking=lambda: False)
     rt = SimpleNamespace(_chat_turn=None, _segment_player=None, _active_speech=None, lipsync=lip,
                          rig=SimpleNamespace(get_interaction_state=lambda: "idle"), fish_duplex=None,
-                         handle_interrupt=lambda: {"interrupted": True, "spoken": ""}, broadcast_json=AsyncMock())
+                         handle_interrupt=lambda barge=True: {"interrupted": True, "spoken": ""}, broadcast_json=AsyncMock())
     for key, value in over.items():
         setattr(rt, key, value)
     return rt
@@ -715,7 +715,7 @@ class VoiceAdmissionOwnerTests(unittest.IsolatedAsyncioTestCase):
         prep = server.ChatTurn()
         voice.reserve_public(prep, lane="commentary")
         calls = []
-        rt.handle_interrupt = lambda: calls.append(1) or {"interrupted": True, "spoken": ""}
+        rt.handle_interrupt = lambda barge=True: calls.append(1) or {"interrupted": True, "spoken": ""}
         await voice.stop_public_voice()
         self.assertTrue(prep.barged)
         self.assertEqual(calls, [])
@@ -726,7 +726,7 @@ class VoiceAdmissionOwnerTests(unittest.IsolatedAsyncioTestCase):
         public = server.ChatTurn()
         voice.try_claim_public(public, lane="twitch")
         calls = []
-        rt.handle_interrupt = lambda: calls.append(1) or {"interrupted": True, "spoken": "hi"}
+        rt.handle_interrupt = lambda barge=True: calls.append(1) or {"interrupted": True, "spoken": "hi"}
         await voice.stop_public_voice()
         self.assertEqual(calls, [1])
         rt.broadcast_json.assert_awaited_once_with({"type": "interrupt", "interrupted": True, "spoken": "hi"})

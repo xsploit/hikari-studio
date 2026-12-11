@@ -301,7 +301,7 @@ class VoiceAdmission:
                         and (player.remaining() > 0.05 or not player.task.done()))
         speech_stale = stale(speech.get("prov")) and rt.lipsync.is_speaking()
         if owner_stale or ((current is None or not current.active) and (player_stale or speech_stale)):
-            info = rt.handle_interrupt()
+            info = rt.handle_interrupt(barge=False)
             await rt.broadcast_json({"type": "interrupt", "interrupted": info["interrupted"], "spoken": info["spoken"]})
 
     def status(self) -> dict[str, Any]:

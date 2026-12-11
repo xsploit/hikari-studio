@@ -375,6 +375,31 @@ class ReviewedSeamTests(ModeCase):
         self.assertEqual(gates, [True, True])
         self.assertEqual(rt.onair_lines, [("commentary", "First phrase. Second phrase.")])
 
+    async def test_a_mode_switch_that_stops_public_speech_is_not_a_barge_in(self):
+        """The Studio stopping a reply (mode switch) is not someone talking: no yield reaction and no "listening",
+        which would hold every public lane until the rig's silence timeout."""
+        from test_voice_admission import write_wav
+        rt = self.rt
+        rt.rig.get_interaction_state = lambda: rt._interaction_state    # as the real rig reports it
+        yields: list[int] = []
+        rt.rig.trigger_barge_in = lambda: yields.append(1)
+        await self.set_mode("auto")
+
+        async def long_synth(text, emotion=None, **_kw):
+            return write_wav(self.ai.tmp / f"long_{len(self.ai.synth)}.wav", seconds=2.0)
+        self.ai.synthesize_tts = long_synth
+        await self.callback(mention("hello?", 33))
+        self.assertTrue(await wait_for(rt.lipsync.is_speaking))          # the viewer reply is playing on air
+        await self.set_mode("personal")
+        self.assertFalse(rt.lipsync.is_speaking())                       # stopped
+        await self.set_mode("auto")
+        self.assertEqual(yields, [])
+        self.assertNotEqual(rt._interaction_state, "listening")
+        self.assertFalse(rt.voice.public_voice_busy())
+        self.ai.synthesize_tts = self.ai.__class__.synthesize_tts.__get__(self.ai)
+        await self.callback(mention("still there?", 34))                 # the next mention goes straight on air
+        self.assertTrue(await wait_for(lambda: len([s for s in rt.speeches() if s[0] == "twitch"]) >= 2, 2.0))
+
 
 class FishCallStaysPrivateTests(ModeCase):
     """Decision for now: a Fish call (Live 3 / Drama 3) is private in every mode. Started in Stream mode, it still
@@ -597,28 +622,35 @@ class ScreenVisionModeTests(ModeCase):
 
 # --- every await point x every mode switch ------------------------------------------------------------------------
 
-# The await points a turn passes, in order. A point that a row's turn does not pass (a private host turn has no
-# outbound review; a classic turn has no phrases) is simply not in that row's list - every listed point must be hit.
-CLASSIC_HOST = ("ensure_memory", "context", "generation", "outbound_review", "synthesis", "playback", "delivered")
-CLASSIC_PRIVATE = ("ensure_memory", "context", "generation", "synthesis", "playback", "delivered")
-CLASSIC_VIEWER = ("incoming_review", "ensure_memory", "context", "generation", "outbound_review", "synthesis",
-                  "playback", "delivered")
-STREAMED = ("generation", "first_phrase", "outbound_review", "second_phrase")
+# The await points a turn passes, in order - its pre-admission hook and the speech broadcast included. A point that
+# a row's turn does not pass (a private host turn has no outbound review; a classic turn has no phrases) is simply
+# not in that row's list - every listed point must be hit.
+HOST_ON_AIR = ("user_hook", "ensure_memory", "context", "generation", "outbound_review", "synthesis", "playback",
+               "broadcast", "delivered")
+HOST_PRIVATE = ("user_hook", "ensure_memory", "context", "generation", "synthesis", "playback", "broadcast",
+                "delivered")
+VIEWER = ("incoming_review", "approved_hook", "ensure_memory", "context", "twitch_context", "generation",
+          "outbound_review", "synthesis", "playback", "broadcast", "delivered")
+STREAMED = ("generation", "first_phrase", "outbound_review", "broadcast", "second_phrase")
+# admitted mode first, then every switch made while the turn is held (single switches and bounces)
+HOST_SEQUENCES = (("personal", "stream"), ("personal", "auto"), ("auto", "stream"), ("auto", "personal"),
+                  ("personal", "stream", "personal"), ("auto", "stream", "auto"),
+                  ("stream", "personal"), ("stream", "auto"), ("stream", "personal", "stream"),
+                  ("stream", "auto", "stream"))
+VIEWER_SEQUENCES = (("auto", "personal"), ("stream", "personal"), ("auto", "stream"), ("stream", "auto"),
+                    ("auto", "personal", "auto"), ("stream", "personal", "stream"), ("auto", "stream", "auto"))
 
 
-def _matrix() -> list[tuple[str, str, str, str, bool]]:
-    """(turn, admitted mode, switched-to mode, await point, streamed public voice) - one row per switch."""
+def _matrix() -> list[tuple[str, tuple[str, ...], str, bool]]:
+    """(turn, mode sequence, await point, streamed public voice) - one row per held switch sequence."""
     rows = []
-    for admitted, target in (("personal", "stream"), ("personal", "auto"), ("auto", "stream"), ("auto", "personal"),
-                             ("stream", "personal"), ("stream", "auto")):
-        if admitted == "stream":
-            rows += [("host", admitted, target, p, False) for p in CLASSIC_HOST]
-            rows += [("host", admitted, target, p, True) for p in STREAMED]
+    for seq in HOST_SEQUENCES:
+        if seq[0] == "stream":
+            rows += [("host", seq, p, False) for p in HOST_ON_AIR] + [("host", seq, p, True) for p in STREAMED]
         else:
-            rows += [("host", admitted, target, p, False) for p in CLASSIC_PRIVATE]
-    for admitted, target in (("auto", "personal"), ("stream", "personal"), ("auto", "stream"), ("stream", "auto")):
-        rows += [("viewer", admitted, target, p, False) for p in CLASSIC_VIEWER]
-        rows += [("viewer", admitted, target, p, True) for p in STREAMED]
+            rows += [("host", seq, p, False) for p in HOST_PRIVATE]
+    for seq in VIEWER_SEQUENCES:
+        rows += [("viewer", seq, p, False) for p in VIEWER] + [("viewer", seq, p, True) for p in STREAMED]
     return rows
 
 
@@ -648,14 +680,17 @@ class Seam:
 
 
 class ModeSwitchMatrixTests(ModeCase):
-    """One table: a host turn and a viewer turn, each held at every await point it passes while the Studio switches
-    mode. Private state is seeded (recall, history, notes, interruption note, a private Watch view) and every prompt
-    is rendered by the real AICompanion._messages. Whatever the row:
-      - no private content reaches a public prompt, the OBS voice or the on-air ledger;
+    """One table: a host turn and a viewer turn, each held at every await point it passes - pre-admission hooks,
+    Twitch-context assembly and the speech broadcast included - while the Studio switches mode once or bounces
+    (P->S->P, S->P->S, ...). Private state is seeded (recall, history, notes, interruption note, a private Watch
+    view), every prompt is rendered by the real AICompanion._messages and the on-air ledger is the real one (temp
+    SQLite). Whatever the row:
+      - no private content reaches a public prompt, the OBS voice or the ledger;
       - a turn admitted private finishes private (Studio voice only), whatever the mode becomes;
-      - after a switch to Personal (or out of Stream, for an on-air host turn) no public audio starts, nothing
-        unheard enters the ledger, and a viewer mention is not re-queued;
-      - a viewer reply whose public lane stays open still goes on air."""
+      - once its lane closed (Personal; out of Stream for an on-air host turn) no public audio starts, nothing
+        unheard enters the ledger, and a viewer mention is not re-queued - even if the lane reopened since;
+      - a viewer reply whose lane never closed still goes on air;
+      - "thinking" is never left behind, and the public lanes are free again afterwards."""
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -671,7 +706,9 @@ class ModeSwitchMatrixTests(ModeCase):
         self.rt._live_screen_obs = {"text": PRIVATE_SCREEN, "model": "vision-model", "at": time.monotonic(),
                                     "source": "desktop", "sourceLabel": "Primary Monitor", "hash": ""}
         self.real = real
+        self.ledger = real_ledger(self)
         self.rt.config.data["ai"]["twitchOutputReview"] = True   # the outbound review is a model call (an await)
+        self.rt.rig.get_interaction_state = lambda: self.rt._interaction_state   # as the real rig reports it
 
         async def begin_turn(text):
             real.history.append({"role": "user", "content": text})
@@ -681,9 +718,18 @@ class ModeSwitchMatrixTests(ModeCase):
         self.rendered: list[tuple[str, str]] = []
         self.seam = Seam("")
         self.generating = False
-        self.delivered = False
+        self.approved = False
         self.held_wav = ""
         rt, ai, seam = self.rt, self.ai, lambda name: self.seam(name)
+
+        async def user_hook(_rt, _payload):
+            await seam("user_hook")
+        rt.hooks.register("held_user", "on_user_message", user_hook)
+
+        async def approved_hook(_rt, _payload):
+            self.approved = True
+            await seam("approved_hook")
+        rt.hooks.register("held_approved", "on_twitch_message_approved", approved_hook)
 
         async def ensure_memory():
             await seam("ensure_memory")
@@ -723,7 +769,8 @@ class ModeSwitchMatrixTests(ModeCase):
         orig_complete = ai._complete
 
         async def complete(messages, **kw):
-            await seam("outbound_review" if self.generating else "incoming_review")
+            await seam("outbound_review" if self.generating else "twitch_context" if self.approved
+                       else "incoming_review")
             return await orig_complete(messages, **kw)
         ai.gateway.complete = AsyncMock(side_effect=complete)
 
@@ -735,11 +782,17 @@ class ModeSwitchMatrixTests(ModeCase):
                 rt.lipsync.hold[wav.name] = threading.Event()
             return wav
         ai.synthesize_tts = synth
+        orig_broadcast = rt.broadcast_json
+
+        async def broadcast(payload, exclude=None, **kw):
+            if payload.get("type") == "pcm_start" or (payload.get("type") == "speech" and payload.get("audioUrl")):
+                await seam("broadcast")                 # her first audible event, before anyone gets it
+            return await orig_broadcast(payload, exclude, **kw)
+        rt.broadcast_json = broadcast
         orig_deliver = rt.deliver_reply
 
         async def deliver(*a, **k):
             result = await orig_deliver(*a, **k)
-            self.delivered = True
             self.seam.hit("delivered")                  # held next at the turn's decision settle (below)
             return result
         rt.deliver_reply = deliver
@@ -755,16 +808,17 @@ class ModeSwitchMatrixTests(ModeCase):
                 if ((m.get("type") == "speech" and m.get("audioUrl")) or m.get("type") == "pcm_start")
                 and m.get("source") in PUBLIC_SOURCES]
 
-    async def run_row(self, turn: str, admitted: str, target: str, point: str, streamed: bool, n: int) -> None:
-        from test_voice_admission import PRIVATE_MARKERS
+    async def run_row(self, turn: str, seq: tuple[str, ...], point: str, streamed: bool, n: int) -> None:
+        from test_voice_admission import PRIVATE_MARKERS, chatter
         rt = self.rt
-        await self.set_mode(admitted)
+        await self.set_mode(seq[0])
         self.ai.public_voice_inline = streamed
         self.seam = Seam(point)
         pending = None
         if turn == "host":
             pending = asyncio.ensure_future(self.client.post("/api/chat", json={"message": f"a request {n}"}))
         else:
+            await self.callback(chatter("gg, nice one", n + 5000))     # chat for the context assembly to screen
             await self.callback(mention("are you there?", n))
         if point == "playback":
             reached = await wait_for(lambda: self.held_wav and self.held_wav in rt.lipsync.loading, 4.0)
@@ -774,30 +828,32 @@ class ModeSwitchMatrixTests(ModeCase):
         if point == "delivered":
             for _ in range(5):
                 await asyncio.sleep(0)                   # (the turn moves on to its decision settle)
-        marks = (len(rt.studio.got), len(rt.obs.got), len(rt.onair_lines))
+        marks = (len(rt.studio.got), len(rt.obs.got), len(ledger_rows(self.ledger)))
         heard_before = {text for _src, text in self.public_starts(rt.studio) + self.public_starts(rt.obs)}
-        await self.set_mode(target)
+        for mode in seq[1:]:
+            await self.set_mode(mode)
         self.seam.release.set()
         if self.held_wav:
             rt.lipsync.hold[self.held_wav].set()
         data = await (await pending).json() if pending is not None else None
         self.assertTrue(await wait_for(lambda: rt._chat_turn is None and rt._segment_player is None))
-        public_open = turn == "viewer" and target != "personal"
+        public_open = turn == "viewer" and "personal" not in seq[1:]
         if public_open:
-            self.assertTrue(await wait_for(lambda: rt.onair_lines and rt.onair_lines[-1][0] == "reply"),
+            self.assertTrue(await wait_for(lambda: any(k == "reply" for _c, k, _t in ledger_rows(self.ledger))),
                             "the viewer reply never went on air")
         await asyncio.sleep(0.3)                         # a late start or a re-queue would show by now
+        rows = ledger_rows(self.ledger)
 
         # 1. no private content in a public prompt, the OBS voice or the ledger
         for lane, blob in self.rendered:
             if lane in ("cohost", "twitch", "commentary"):
                 for marker in PRIVATE_MARKERS:
                     self.assertNotIn(marker, blob, lane)
-        on_air = repr(rt.obs.got) + repr(rt.onair_lines)
+        on_air = repr(rt.obs.got) + repr(rows)
         for marker in (*PRIVATE_MARKERS, "Host reply here."):
             self.assertNotIn(marker, on_air)
 
-        if turn == "host" and admitted != "stream":
+        if turn == "host" and seq[0] != "stream":
             # 2. admitted private: finishes private whatever the mode became
             self.assertTrue(data["ok"], data)
             self.assertEqual(data["reply"], "Host reply here.")
@@ -805,27 +861,32 @@ class ModeSwitchMatrixTests(ModeCase):
             self.assertIn("PRIVATE-RECALL", self.rendered[0][1])     # (the seeded state really is in a prompt)
             self.assertIn(("", "Host reply here."), rt.speeches())
             self.assertEqual(self.public_starts(rt.studio) + self.public_starts(rt.obs), [])
-            self.assertEqual(rt.onair_lines, [])
+            self.assertEqual(rows, [])
         elif public_open:
-            # 4. the public lane stayed open: the viewer reply still went on air
+            # 4. the lane never closed: the viewer reply still went on air
             self.assertTrue(self.public_starts(rt.obs))
         else:
-            # 3. its public lane closed at the switch: nothing public starts after it, nothing unheard is recorded
+            # 3. its lane closed while it was held: nothing public starts after it, nothing unheard is recorded
             self.assertEqual(self.public_starts(rt.studio, marks[0]) + self.public_starts(rt.obs, marks[1]), [])
-            for _kind, text in rt.onair_lines[marks[2]:]:
+            for _channel, _kind, text in rows[marks[2]:]:
                 self.assertIn(text, heard_before)
             if turn == "viewer":
                 self.assertFalse(rt.twitch_replies.has_pending())
             elif data is not None and not heard_before:
                 self.assertTrue(data.get("interrupted"), data)
+        # 5. nothing is left blocked
+        self.assertNotEqual(rt._interaction_state, "thinking")
+        if rt.voice.public_lanes_open():
+            self.assertTrue(await wait_for(lambda: not rt.voice.public_voice_busy()), "a public lane stayed blocked")
 
     async def test_a_mode_switch_at_every_await_point_of_a_host_and_a_viewer_turn(self):
         for n, row in enumerate(MODE_SWITCH_MATRIX, start=100):
-            with self.subTest(turn=row[0], admitted=row[1], target=row[2], point=row[3], streamed=row[4]):
+            with self.subTest(turn=row[0], modes="->".join(row[1]), point=row[2], streamed=row[3]):
                 if n > 100:                              # a fresh Studio for every row
                     await self.asyncTearDown()
                     await self.asyncSetUp()
                 await self.run_row(*row, n=n)
+
 
 
 if __name__ == "__main__":

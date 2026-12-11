@@ -472,7 +472,7 @@ class ServerLaneTests(unittest.IsolatedAsyncioTestCase):
                 self.playing.set()
             return {"audioUrl": None}
 
-        def handle_interrupt() -> dict[str, Any]:
+        def handle_interrupt(barge: bool = True) -> dict[str, Any]:
             self.interrupts += 1
             self.speaking = False
             self.runtime._active_speech = None
