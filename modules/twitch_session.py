@@ -195,6 +195,14 @@ class TwitchSession:
                                     viewer_line, reply))
         return True
 
+    async def confirm_ledger_write(self, turn_channel: str, trigger: TwitchMessage | None) -> None:
+        """The on-air ledger row of a recorded reply has landed. A moderator clear that removed its message while
+        the row was being written may have purged before the insert did (both run on worker threads): purge it
+        again so the removed message's answer never survives in the ledger."""
+        if trigger is not None and turn_channel and id(trigger) in self._inflight_purged_ids:
+            await self._purge_ledger(turn_channel, msg_id=trigger.id or "",
+                                     login="" if trigger.id else (trigger.login or ""), full_clear=False)
+
     def add_public_turn(self, login: str, viewer_text: str, reply_text: str, *, msg_id: str = "") -> None:
         lg = str(login or "").strip().lower()
         vt = str(viewer_text or "").strip()
@@ -425,6 +433,14 @@ class TwitchSession:
         self._game.purge_viewer_votes(msg_id=event.msg_id, login=event.login, full_clear=event.full_clear)
         self.replies.purge(msg_id=event.msg_id, login=event.login, full_clear=event.full_clear)
         self.context.purge(event.channel, msg_id=event.msg_id, login=event.login, full_clear=event.full_clear)
+        # An in-flight reply to a removed message is marked removed (and barged) BEFORE the ledger purge awaits its
+        # worker thread: a reply reaching delivery inside that window must not be recorded after the purge ran.
+        matched = [m for m in self._inflight_msgs if self._matches_clear(m, event)]
+        if matched:
+            self._inflight_purged_ids.update(id(m) for m in matched)
+            twitch_turn = self._voice.lane_turn("twitch")
+            if twitch_turn is not None and twitch_turn.active:
+                twitch_turn.barge()
         # her answers to a removed message / viewer go too
         await self._purge_ledger(event.channel, msg_id=event.msg_id or "", login=event.login or "",
                                  full_clear=bool(event.full_clear))
@@ -438,12 +454,6 @@ class TwitchSession:
             ]
             self.public_history.clear()
             self.public_history.extend(kept)
-        matched = [m for m in self._inflight_msgs if self._matches_clear(m, event)]
-        if matched:
-            self._inflight_purged_ids.update(id(m) for m in matched)
-            twitch_turn = self._voice.lane_turn("twitch")
-            if twitch_turn is not None and twitch_turn.active:
-                twitch_turn.barge()
         self._cancel_narration_prep()
 
     # ------------------------------------------------------------------ lifecycle

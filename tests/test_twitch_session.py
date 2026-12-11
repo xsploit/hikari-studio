@@ -94,12 +94,10 @@ class ModerationClearTests(SuspendedTurnCase):
         self.assertEqual(self.twitch_generations(), 1)                          # no retry
         self.assertFalse(self.rt.twitch_context.has_entries(CH))
 
-    async def test_reply_voiced_while_the_ledger_purge_is_running(self):
-        """CURRENT BEHAVIOUR (review section 5: "the ledger purge await precedes in-flight invalidation"): the
-        clear awaits the on-air ledger purge (worker thread) BEFORE it marks the in-flight reply as purged. A
-        reply to the removed message that reaches audio inside that window is spoken and recorded to the ledger
-        after the purge already ran, so the removed message's answer survives in the ledger. (The in-memory public
-        history is filtered after the purge, so it does drop the pair.)"""
+    async def test_reply_ready_while_the_ledger_purge_is_running_is_dropped(self):
+        """Review section 5 (race 3): the clear marks the in-flight reply removed - and barges it - BEFORE it
+        awaits the on-air ledger purge (worker thread). A reply to the removed message that becomes ready inside
+        that window is never voiced and never recorded after the purge ran."""
         purge_gate = threading.Event()
         purged: list[dict] = []
 
@@ -112,15 +110,46 @@ class ModerationClearTests(SuspendedTurnCase):
         self.assertTrue(await wait_for(lambda: self.twitch_generations() == 1))
         clear = asyncio.ensure_future(self.clear(TwitchClearEvent(channel=CH, msg_id="m4")))
         await asyncio.sleep(0.05)
-        self.synth_gate.set()                                   # the reply reaches audio inside the purge window
-        self.assertTrue(await wait_for(lambda: ("twitch", "Viewer reply here.") in self.rt.speeches()))
-        self.assertTrue(await wait_for(lambda: bool(self.rt.onair_lines)))
+        self.synth_gate.set()                                   # the reply's voice is ready inside the purge window
+        self.assertTrue(await self.idle())
+        await asyncio.sleep(0.3)
+        self.assertNotIn(("twitch", "Viewer reply here."), self.rt.speeches())
+        self.assertEqual(self.rt.onair_lines, [])
         purge_gate.set()
         await clear
         self.assertEqual(purged, [{"channel": CH, "msg_id": "m4"}])
-        self.assertEqual(self.rt.onair_lines, [("reply", "Viewer reply here.")])   # recorded after the purge
+        self.assertEqual(self.rt.onair_lines, [])
         self.assertEqual(list(self.rt.twitch_public_history), [])
         self.assertFalse(self.rt.twitch_replies.has_pending())
+
+    async def test_clear_while_the_ledger_row_is_being_written(self):
+        """The reply was voiced and its ledger insert is still on its worker thread when the clear arrives; the
+        purge runs first and finds nothing. When the insert lands, the row is purged again."""
+        rows: list[dict] = []
+        write_gate = asyncio.Event()
+        writing = asyncio.Event()
+
+        def purge(channel, *, msg_id="", login="", full_clear=False):
+            rows[:] = [r for r in rows if not (full_clear or (msg_id and r["msg_id"] == msg_id)
+                                               or (login and r["login"].lower() == login.lower()))]
+
+        async def onair_record(lane, text, *, msg_id="", login=""):
+            writing.set()
+            await write_gate.wait()                              # the insert is still in flight
+            rows.append({"lane": lane, "text": text, "msg_id": msg_id, "login": login})
+            return True
+        self.rt.onair = SimpleNamespace(purge=purge)
+        self.rt.onair_record = onair_record
+        await self.callback(mention("say this", 5, login="mallory"))
+        self.assertTrue(await wait_for(writing.is_set))
+        self.assertIn(("twitch", "Viewer reply here."), self.rt.speeches())
+        await self.clear(TwitchClearEvent(channel=CH, msg_id="m5"))
+        self.assertEqual(rows, [])                               # the purge ran before the insert
+        write_gate.set()
+        self.assertTrue(await self.idle())
+        await asyncio.sleep(0.2)
+        self.assertEqual(rows, [])
+        self.assertEqual(list(self.rt.twitch_public_history), [])
 
 
     async def test_clear_by_login_drops_that_viewers_queued_mentions(self):

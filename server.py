@@ -4011,6 +4011,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 and not turn.get("incomplete") and twitch_session.record_reply(turn_twitch_channel, twitch_trigger, msg, clean)):
             await runtime.onair_record("twitch", clean, msg_id=twitch_trigger.id if twitch_trigger else "",
                                        login=twitch_trigger.login if twitch_trigger else "")
+            await twitch_session.confirm_ledger_write(turn_twitch_channel, twitch_trigger)
         # The LLM stream died after part of the reply was already voiced: that part was delivered (and is what is
         # returned), but the turn is reported as INCOMPLETE - never as an ordinary finished reply.
         incomplete: dict[str, Any] = {}
