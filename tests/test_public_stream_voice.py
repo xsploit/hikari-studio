@@ -348,6 +348,20 @@ async def rehearsal(tmp: Path) -> None:
                   rt.review_default is False, repr(rt.review_default))
             await (await client.get("/api/twitch/status")).json()
 
+            # The focused state view works without a full Studio snapshot, even on a server that exposes
+            # OpenAI generation but none of the optional Basalt diagnostics endpoints.
+            ai.update_config({"localTextBaseUrl": cloud.url("/v1")})
+            hosted = (await (await client.get("/api/state?view=spoken-brain")).json())["brain"]["textRoute"]
+            check("setup. hosted spoken route skips Basalt diagnostics",
+                  hosted["selected"] == "hosted" and "basalt" not in hosted)
+            ai.update_config({"spokenTextRoute": "local", "localTextLanes": ["twitch"]})
+            local = (await (await client.get("/api/state?view=spoken-brain")).json())["brain"]["textRoute"]
+            check("setup. spoken brain state exposes the Basalt probe and Twitch lane",
+                  local["basalt"]["reachable"] is True and local["laneStatus"]["twitch"]["route"] == "local"
+                  and local["laneStatus"]["twitch"]["session"] == "hikari-twitch"
+                  and local["laneStatus"]["chat"]["route"] == "hosted")
+            ai.update_config({"spokenTextRoute": "hosted", "localTextLanes": ["chat", "twitch", "commentary"]})
+
             # earlier chat: a human line long ago, a bot ad, a spam link
             await callback(make_message("the soundtrack on this map slaps", 1, login="bob", mention=False))
             await callback(make_message("Get cheap viewers at streamboo dot com", 2, login="adbot_", mention=False))
