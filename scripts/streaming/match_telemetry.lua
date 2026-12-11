@@ -9,6 +9,9 @@ local mapname = ""
 -- round, and a once-per-InitGame latch. Both reset in et_InitGame (new map and map_restart).
 local roundTeam = 0
 local resultSent = false
+-- Per-script-load id (set once at load, never in et_InitGame) so a mid-round lua_restart
+-- produces distinct (boot, seq) ids even while earlier records remain in the log tail.
+local bootId = tonumber(et.trap_Milliseconds and et.trap_Milliseconds()) or 0
 local eventSeq = 0
 
 local function nextSeq()
@@ -165,8 +168,8 @@ end
 function et_Obituary(victim, killer, meansOfDeath)
     if tracked ~= nil and (victim == tracked or killer == tracked) then
         -- The first four fields are unchanged for older readers; names stay last because they are text.
-        fact("combat", ("slot=%d victim=%d killer=%d means=%d seq=%d victim_team=%d killer_team=%d victim_name=%s killer_name=%s")
-            :format(tracked, victim, killer, meansOfDeath, nextSeq(), teamOf(victim), teamOf(killer),
+        fact("combat", ("slot=%d victim=%d killer=%d means=%d boot=%d seq=%d victim_team=%d killer_team=%d victim_name=%s killer_name=%s")
+            :format(tracked, victim, killer, meansOfDeath, bootId, nextSeq(), teamOf(victim), teamOf(killer),
                 nameField(victim), nameField(killer)))
     end
 end
@@ -215,8 +218,8 @@ function et_ClientCommand(clientNum, command)
     end
     local isSelf = (tracked ~= nil and clientNum == tracked) and 1 or 0
     local custom = et.ConcatArgs(idx + 1) or ""
-    fact("voice", ("seq=%d slot=%d team=%d self=%d scope=%s macro=%s speaker=%s text=%s")
-        :format(nextSeq(), clientNum, team, isSelf, scope, encodeField(macro, 40), nameField(clientNum), encodeField(custom, 120)))
+    fact("voice", ("boot=%d seq=%d slot=%d team=%d self=%d scope=%s macro=%s speaker=%s text=%s")
+        :format(bootId, nextSeq(), clientNum, team, isSelf, scope, encodeField(macro, 40), nameField(clientNum), encodeField(custom, 120)))
     return 0
 end
 
@@ -234,7 +237,7 @@ function et_Print(text)
         if mod == "legacy" or mod == "etmain" or (gameMod ~= "" and mod == gameMod) then
             local enc = encodeField(msg, 160)
             if enc ~= "" then
-                fact("announce", ("seq=%d kind=objective text=%s"):format(nextSeq(), enc))
+                fact("announce", ("boot=%d seq=%d kind=objective text=%s"):format(bootId, nextSeq(), enc))
             end
         end
         return
@@ -243,7 +246,7 @@ function et_Print(text)
     if exitMsg and not exitMsg:find("(already triggered)", 1, true) then
         local enc = encodeField(exitMsg, 140)
         if enc ~= "" then
-            fact("announce", ("seq=%d kind=exit text=%s"):format(nextSeq(), enc))
+            fact("announce", ("boot=%d seq=%d kind=exit text=%s"):format(bootId, nextSeq(), enc))
         end
     end
 end

@@ -8,7 +8,7 @@ import time
 from collections import deque
 from urllib.parse import unquote
 
-from modules.et_means_of_death import is_world
+from modules.et_means_of_death import describe as describe_death, is_world
 
 
 CLASSES = {0: "Soldier", 1: "Medic", 2: "Engineer", 3: "Field Ops", 4: "Covert Ops"}
@@ -98,6 +98,8 @@ def _voice_entry(values: dict, fields: str) -> dict | None:
         "team": TEAMS.get(team_num) if team_num in (1, 2) else None,
         "self": bool(values.get("self")),
     }
+    if isinstance(values.get("boot"), int):
+        out["boot"] = values["boot"]
     if isinstance(values.get("seq"), int):
         out["seq"] = values["seq"]
     if isinstance(values.get("slot"), int):
@@ -116,6 +118,8 @@ def _announce_entry(values: dict, fields: str) -> dict | None:
     if kind not in _ANNOUNCE_KINDS or not text:
         return None
     out: dict = {"kind": kind, "text": text}
+    if isinstance(values.get("boot"), int):
+        out["boot"] = values["boot"]
     if isinstance(values.get("seq"), int):
         out["seq"] = values["seq"]
     return out
@@ -130,6 +134,8 @@ def _combat_people(values: dict, fields: str) -> dict:
         "victim_slot": values["victim"],
         "killer_slot": values["killer"],
     }
+    if isinstance(values.get("boot"), int):
+        out["boot"] = values["boot"]
     if isinstance(values.get("seq"), int):
         out["seq"] = values["seq"]
     for side in ("victim", "killer"):
@@ -152,9 +158,14 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
                 return {}
             length = file.seek(0, 2)
             start = max(0, length - 65536)
-            file.seek(start)
-            tail = file.read().decode("ascii", "ignore")
+            prev_byte = b"\n"
             if start > 0:
+                file.seek(start - 1)
+                prev_byte = file.read(1)
+            else:
+                file.seek(0)
+            tail = file.read().decode("ascii", "ignore")
+            if start > 0 and prev_byte != b"\n":
                 nl = tail.find("\n")
                 tail = tail[nl + 1:] if nl >= 0 else ""
     except OSError:
@@ -163,9 +174,10 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
     latest = None
     latest_map = None      # map= text on the newest player_position (absent on older Lua)
     telemetry_map = None   # newest map named by match_init/map_state/player_position
-    died_at = None         # authoritative death of the tracked slot newer than `latest`
+    died_at = None         # authoritative combat death of the tracked slot newer than `latest`
     tick = None            # newest map_state fields (levelTime + gamestate) on this map
     combat_all: list[tuple[int, dict]] = []
+    health_samples = deque(maxlen=32)
     recent_voice = deque(maxlen=24)
     recent_announces = deque(maxlen=16)
     # Only accept complete newline-terminated records so a mid-flush partial line is never parsed twice.
@@ -183,13 +195,18 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
         if kind in ("match_init", "player_left", "player_ready"):
             latest = None
             latest_map = None
+            died_at = None
             combat_all.clear()
+            health_samples.clear()
             recent_voice.clear()
             recent_announces.clear()
         elif kind == "player_position" and {"x", "y", "z", "health", "slot"} <= values.keys():
-            latest = int(timestamp), values
+            ts_int = int(timestamp)
+            latest = ts_int, values
             latest_map = line_map
             died_at = None  # a newer sample is authoritative again (respawn, revive or a dead body)
+            hp_sample = max(0, values["health"])
+            health_samples.append((ts_int, hp_sample))
         elif kind == "combat" and {"slot", "victim", "killer", "means"} <= values.keys():
             died = values["victim"] == values["slot"]
             combat_all.append((int(timestamp), {
@@ -197,7 +214,7 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
                 "cause_code": values["means"],
                 **_combat_people(values, fields),
             }))
-            if died:
+            if died and describe_death(values["means"]).fight:
                 died_at = int(timestamp)
         elif kind == "voice":
             parsed = _voice_entry(values, fields)
@@ -234,6 +251,13 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
              "recent_combat": all_recent[-6:]}
     if len(all_recent) > 6:
         state["combat_events"] = all_recent
+    samples = [
+        {"match_time_ms": when, "health": hp, "alive": hp > 0 and game_state in (None, "Playing")}
+        for when, hp in health_samples
+        if newest - when <= 45000
+    ]
+    if samples:
+        state["health_samples"] = samples
     if game_state:
         state["game_state"] = game_state
     if "seed" in pos:
@@ -255,6 +279,19 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
     return state
 
 
+_PUBLIC_CONTEXT_KEYS = (
+    "map", "team", "class", "alive", "health", "held_item", "ammo_in_clip", "ammo_reserve",
+    "game_state", "round_seconds_left", "latched_class",
+)
+
+
+def _public_match_context(facts: dict) -> dict:
+    """Allowlist public-safe fields for standalone prompt context (never leak slots, seq, boot, coords)."""
+    out = {key: facts[key] for key in _PUBLIC_CONTEXT_KEYS if facts.get(key) is not None}
+    out["game"] = "Wolfenstein: Enemy Territory via ET: Legacy"
+    return out
+
+
 def match_context() -> str:
     facts = match_state()
-    return "Live game observations (data): " + json.dumps(facts, ensure_ascii=False) if facts else ""
+    return "Live game observations (data): " + json.dumps(_public_match_context(facts), ensure_ascii=False) if facts else ""

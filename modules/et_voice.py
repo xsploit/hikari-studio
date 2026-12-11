@@ -227,74 +227,64 @@ def classify_voice(
     )
 
 
-_ORDINAL_1 = re.compile(r"(?:\bfirst\b|#\s*1\b|\b1\b)", re.I)
-_ORDINAL_2 = re.compile(r"(?:\bsecond\b|#\s*2\b|\b2\b)", re.I)
-_QUALIFIERS = ("north", "south", "east", "west", "main", "side", "foot", "oasis")
-_CONFLICT_PAIRS = (("north", "south"), ("east", "west"), ("main", "side"))
-_PRECISE_OBJECTIVES: tuple[tuple[frozenset[str], frozenset[str], frozenset[str]], ...] = (
-    # (objective_markers, required_announce_words, forbidden_announce_words)
-    (frozenset({"tank", "barrier"}), frozenset({"tank", "barrier"}), frozenset()),
-    (frozenset({"truck", "barrier"}), frozenset({"truck", "barrier"}), frozenset()),
-    (frozenset({"command", "post"}), frozenset({"command", "post"}), frozenset()),
-    (frozenset({"fuel", "dump"}), frozenset({"fuel", "dump"}), frozenset()),
-    (frozenset({"water", "pump"}), frozenset({"pump"}), frozenset()),
-    (frozenset({"gun", "controls"}), frozenset({"gun", "controls"}), frozenset()),
-    (frozenset({"railgun", "controls"}), frozenset({"railgun"}), frozenset()),
-    (frozenset({"anti", "tank", "gun"}), frozenset({"gun"}), frozenset({"controls"})),
-    (frozenset({"foot", "bridge"}), frozenset({"foot", "bridge"}), frozenset()),
-    (frozenset({"bridge"}), frozenset({"bridge"}), frozenset({"foot"})),
-    (frozenset({"radar"}), frozenset({"radar"}), frozenset()),
-    (frozenset({"gold"}), frozenset({"gold"}), frozenset()),
-    (frozenset({"generator"}), frozenset({"generator"}), frozenset()),
-    (frozenset({"wall"}), frozenset({"wall"}), frozenset()),
-    (frozenset({"ramp"}), frozenset({"ramp"}), frozenset()),
-    (frozenset({"bunker"}), frozenset({"bunker"}), frozenset()),
-    (frozenset({"tug"}), frozenset({"tug"}), frozenset()),
-    (frozenset({"truck"}), frozenset({"truck"}), frozenset({"barrier"})),
-    (frozenset({"tank"}), frozenset({"tank"}), frozenset({"barrier", "bridge", "anti", "gun"})),
-)
+_CLAUSE_SPLIT = re.compile(r"(?:\s+and\s+|[.;!?]+)", re.I)
+_ORDINAL_1_SUB = re.compile(r"(?:\bfirst\b|#\s*1\b)", re.I)
+_ORDINAL_2_SUB = re.compile(r"(?:\bsecond\b|#\s*2\b)", re.I)
+_SINGULAR = {
+    "barriers": "barrier",
+    "bridges": "bridge",
+    "bunkers": "bunker",
+    "controls": "control",
+    "crates": "crate",
+    "doors": "door",
+    "entrances": "entrance",
+    "fortifications": "fortification",
+    "guns": "gun",
+    "mines": "mine",
+    "parts": "part",
+    "pumps": "pump",
+}
+_MATCH_STOPWORDS = frozenset({
+    "the", "a", "an", "to", "for", "of", "on", "in", "at", "with", "and", "or",
+    "our", "your", "into", "onto", "from", "is", "are", "was", "were", "has",
+    "have", "had", "been", "being", "both",
+    "build", "built", "construct", "constructed", "rebuilt", "repair", "repaired",
+    "fix", "reinforced", "clear", "destroy", "destroyed", "blow", "plant", "planted",
+    "breach", "breached", "escort", "steal", "stolen", "secure", "secured", "man",
+    "capture", "captured", "captures", "reclaim", "reclaimed", "flip", "push",
+    "back", "ride", "damaged", "escaped", "escaping", "loaded", "fired", "lowered",
+    "raised", "transported", "transferred", "call", "airstrike", "smoke", "mortar",
+    "flank", "next", "spawn", "follow", "use", "native", "default", "objective",
+    "flag", "allied", "allies", "axis", "team",
+})
 
 
-def _ordinals(text: str) -> set[int]:
-    found: set[int] = set()
-    if _ORDINAL_1.search(text):
-        found.add(1)
-    if _ORDINAL_2.search(text):
-        found.add(2)
-    return found
+def _significant_tokens(text: str | None) -> set[str]:
+    """Extract normalized significant target tokens, ignoring verbs, stopwords, and team words."""
+    if not text:
+        return set()
+    norm = str(text).lower().replace("railgun", "rail gun")
+    norm = _ORDINAL_1_SUB.sub(" 1 ", norm)
+    norm = _ORDINAL_2_SUB.sub(" 2 ", norm)
+    tokens: set[str] = set()
+    for raw in re.findall(r"[a-z0-9]+", norm):
+        tok = _SINGULAR.get(raw, raw)
+        if tok not in _MATCH_STOPWORDS:
+            tokens.add(tok)
+    return tokens
 
 
 def _precise_objective_match(announce_text: str, objective: str | None) -> bool:
-    """True only when an announcement precisely identifies Hikari's objective (including ordinals/sides)."""
-    if not objective or not announce_text:
+    """True only when every significant token of an announced target clause matches her objective."""
+    obj_tokens = _significant_tokens(objective)
+    if not obj_tokens or not announce_text:
         return False
-    obj_low = str(objective).lower()
-    msg_low = str(announce_text).lower()
-    obj_words = _words(obj_low)
-    msg_words = _words(msg_low)
-    if not obj_words or not msg_words:
-        return False
-
-    # Ordinals (e.g. Barrier #1 vs Barrier #2): if objective names one, announcement must match it exactly.
-    obj_ords = _ordinals(obj_low)
-    msg_ords = _ordinals(msg_low)
-    if obj_ords and obj_ords != msg_ords:
-        return False
-
-    # Side/variant qualifiers (e.g. north vs south gun, main vs side entrance, foot vs tank bridge).
-    obj_quals = {q for q in _QUALIFIERS if q in obj_words}
-    msg_quals = {q for q in _QUALIFIERS if q in msg_words}
-    if obj_quals and not (obj_quals <= msg_quals):
-        return False
-    if "old" in obj_words and "city" in obj_words and not ({"old", "city"} <= msg_words):
-        return False
-    for a, b in _CONFLICT_PAIRS:
-        if (a in obj_words and b in msg_words) or (b in obj_words and a in msg_words):
-            return False
-
-    for markers, required, forbidden in _PRECISE_OBJECTIVES:
-        if markers <= obj_words:
-            return (required <= msg_words) and not (forbidden & msg_words)
+    for clause in _CLAUSE_SPLIT.split(str(announce_text)):
+        ann_tokens = _significant_tokens(clause)
+        if not ann_tokens:
+            continue
+        if ann_tokens == obj_tokens:
+            return True
     return False
 
 
@@ -399,8 +389,11 @@ class VoiceGate:
     def allow(self, intent: SpeechIntent, now: float) -> bool:
         norm_text = " ".join(intent.text.lower().split())
         norm_speaker = intent.speaker.lower()
-        exact_key = (intent.channel, norm_speaker, norm_text)
-        text_key = (intent.channel, norm_text)
+        budget = "announce" if intent.channel == "announce" else (
+            "voice_reply" if intent.reply != "never" else "voice_chatter"
+        )
+        exact_key = (budget, norm_speaker, norm_text)
+        text_key = (budget, norm_text)
 
         # 1) Exact duplicate from same speaker within dedupe window.
         prev_exact = self._seen_exact.get(exact_key)

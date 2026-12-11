@@ -51,3 +51,9 @@ narrator prompts and checks lines as before; the contract lanes (`silent`, `urge
 
 See the docstring in `core/game_events.py`. Build events with `make_event(...)` or `speech_event(...)`
 and pass them to `studio.enqueue_commentary(event)`.
+
+## ET: Legacy callout cooldown note
+
+Omni-Bot discards self-originated voice events before script dispatch, and the stock `goal_askforhealth.gm` /
+`goal_askforammo.gm` goals keep their voice counters private. The stock→adapter 25 s callout cooldown is therefore
+enforced in `plugins/etlegacy_game.py` from Hikari's `self=True` voice telemetry on the next poll.

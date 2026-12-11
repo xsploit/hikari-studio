@@ -264,11 +264,20 @@ def _sanitized_public_facts(match: dict, live: bool | None, channel: str) -> dic
     return out
 
 
-def _combat_key(item: dict) -> tuple:
-    """Lossless dedup key for one combat record: round-scoped Lua seq id, or slot-based fallback."""
+def _seq_id(item: dict) -> tuple[str, int | None, int] | None:
     seq = item.get("seq")
     if isinstance(seq, int) and not isinstance(seq, bool):
-        return ("seq", seq)
+        boot = item.get("boot")
+        boot_id = boot if isinstance(boot, int) and not isinstance(boot, bool) else None
+        return ("seq", boot_id, seq)
+    return None
+
+
+def _combat_key(item: dict) -> tuple:
+    """Lossless dedup key for one combat record: (boot, seq) id, or slot-based fallback."""
+    sid = _seq_id(item)
+    if sid is not None:
+        return sid
     return (
         "slot",
         int(item.get("match_time_ms") or 0),
@@ -282,9 +291,9 @@ def _combat_key(item: dict) -> tuple:
 
 
 def _voice_key(item: dict) -> tuple:
-    seq = item.get("seq")
-    if isinstance(seq, int) and not isinstance(seq, bool):
-        return ("seq", seq)
+    sid = _seq_id(item)
+    if sid is not None:
+        return sid
     return (
         "fallback",
         int(item.get("match_time_ms") or 0),
@@ -296,9 +305,9 @@ def _voice_key(item: dict) -> tuple:
 
 
 def _announce_key(item: dict) -> tuple:
-    seq = item.get("seq")
-    if isinstance(seq, int) and not isinstance(seq, bool):
-        return ("seq", seq)
+    sid = _seq_id(item)
+    if sid is not None:
+        return sid
     return (
         "fallback",
         int(item.get("match_time_ms") or 0),
@@ -308,10 +317,11 @@ def _announce_key(item: dict) -> tuple:
 
 
 def _seen_sort_key(key: tuple) -> tuple:
-    if key and key[0] == "seq" and len(key) >= 2 and isinstance(key[1], int):
-        return (1, key[1], "")
+    if key and key[0] == "seq" and len(key) >= 3 and isinstance(key[2], int):
+        boot = key[1] if isinstance(key[1], int) else 0
+        return (1, boot, key[2], "")
     ts = key[1] if len(key) >= 2 and isinstance(key[1], int) else 0
-    return (0, ts, repr(key))
+    return (0, 0, ts, repr(key))
 
 
 def _trim_seen(seen: set[tuple], *, max_size: int = 128, keep: int = 64) -> set[tuple]:
@@ -382,6 +392,7 @@ class EtLegacyGamePlugin(StudioPlugin):
     _last_action_ack: dict | None = None
     _last_round_seed: int | None = None
     _last_match_time_ms: int | None = None
+    _last_health_sample_ms: int | None = None
     _last_reset_snap_id: int | None = None
     default_settings = {
         "controller": "observe",
@@ -428,6 +439,7 @@ class EtLegacyGamePlugin(StudioPlugin):
         self._callout_at = {}
         self._last_refusal_emit = None
         self._last_round_seed = None
+        self._last_health_sample_ms = None
         self._last_reset_snap_id = None
         self._combat = CombatTracker()
         self._role_note = None
@@ -602,6 +614,7 @@ class EtLegacyGamePlugin(StudioPlugin):
         self._tracked_sector = None
         self._sector_since = 0.0
         self._last_match_time_ms = None
+        self._last_health_sample_ms = None
         self._last_decision_meta = None
         self.last_state = None
         if hasattr(self, "_detour_outcomes"):
@@ -1115,6 +1128,11 @@ class EtLegacyGamePlugin(StudioPlugin):
                 self._seen_voice_set().add(_voice_key(item))
             if isinstance(curr.get("round_seed"), int):
                 self._last_round_seed = curr["round_seed"]
+            samples = curr.get("health_samples") or ()
+            if samples:
+                self._last_health_sample_ms = max(int(s.get("match_time_ms") or 0) for s in samples)
+            elif isinstance(curr.get("health_time_ms"), int):
+                self._last_health_sample_ms = curr["health_time_ms"]
             return
         # 0) Map rotation and same-map round boundary reset (synchronized tally + dedupe + pending role)
         map_changed, confirmed_reset, fallback_timer = self._round_boundary(prev, curr)
@@ -1157,8 +1175,9 @@ class EtLegacyGamePlugin(StudioPlugin):
             )
             role_emitted = True
         # 3) Significant combat: consume every new combat record (independent of role changes and the
-        #    6-item display buffer), filter non-combat bookkeeping and friendly-fire kills, and rank
-        #    eligible cues across the whole batch. Never raw MOD codes.
+        #    6-item display buffer), filter non-combat bookkeeping and friendly-fire kills, interleave
+        #    ordered health samples and combat events by timestamp, nudge mood per combat event in order,
+        #    and rank eligible cues across the whole batch. Never raw MOD codes.
         fresh = []
         for item in (curr.get("combat_events") or curr.get("recent_combat") or ()):
             key = _combat_key(item)
@@ -1166,20 +1185,63 @@ class EtLegacyGamePlugin(StudioPlugin):
                 self._seen_combat.add(key)
                 fresh.append(item)
         self._seen_combat = _trim_seen(self._seen_combat)
-        scored: list[tuple[dict, CombatResult]] = []
-        for item in fresh:
-            if not describe_death(item.get("cause_code")).fight:
-                continue
-            if _is_friendly_fire_kill(item):
-                continue
-            scored.append((item, self._record_obituary(item)))
-        health_ms = curr.get("health_time_ms") if curr.get("health_time_ms") is not None else curr.get("match_time_ms")
-        clutch = self._tracker().sample_health(
-            curr.get("health"),
-            health_ms / 1000 if isinstance(health_ms, (int, float)) else None,
-            alive=curr.get("alive"),
-        )
+        eligible_combat = [
+            item for item in fresh
+            if describe_death(item.get("cause_code")).fight and not _is_friendly_fire_kill(item)
+        ]
+
+        raw_samples = curr.get("health_samples")
+        pending_samples: list[dict] = []
+        if isinstance(raw_samples, list) and raw_samples:
+            for sample in raw_samples:
+                if not isinstance(sample, dict):
+                    continue
+                s_ms = sample.get("match_time_ms")
+                if not isinstance(s_ms, (int, float)):
+                    continue
+                if self._last_health_sample_ms is None or int(s_ms) > self._last_health_sample_ms:
+                    pending_samples.append(sample)
+        else:
+            health_ms = curr.get("health_time_ms") if curr.get("health_time_ms") is not None else curr.get("match_time_ms")
+            if isinstance(health_ms, (int, float)):
+                pending_samples.append({
+                    "match_time_ms": health_ms,
+                    "health": curr.get("health"),
+                    "alive": curr.get("alive"),
+                })
+
+        timeline: list[tuple[float, int, int, str, dict]] = []
+        for idx, sample in enumerate(pending_samples):
+            timeline.append((float(sample["match_time_ms"]), 0, idx, "health", sample))
+        for idx, item in enumerate(eligible_combat):
+            c_ms = item.get("match_time_ms")
+            ts_val = float(c_ms) if isinstance(c_ms, (int, float)) else float("inf")
+            timeline.append((ts_val, 1, idx, "combat", item))
+        timeline.sort(key=lambda row: (row[0], row[1], row[2]))
+
+        scored_by_idx: dict[int, tuple[dict, CombatResult]] = {}
+        clutch = CombatResult((), self._tracker().bits())
+        for _ts, _kind_ord, idx, entry_type, payload in timeline:
+            if entry_type == "health":
+                s_ms = payload["match_time_ms"]
+                res = self._tracker().sample_health(
+                    payload.get("health"),
+                    s_ms / 1000 if isinstance(s_ms, (int, float)) else None,
+                    alive=payload.get("alive"),
+                )
+                if isinstance(s_ms, int) and (self._last_health_sample_ms is None or s_ms > self._last_health_sample_ms):
+                    self._last_health_sample_ms = s_ms
+                if res.triggers:
+                    clutch = res
+            else:
+                scored_by_idx[idx] = (payload, self._record_obituary(payload))
+
+        scored = [scored_by_idx[i] for i in range(len(eligible_combat)) if i in scored_by_idx]
         if scored:
+            for entry, res in scored:
+                entry_kind = "died" if entry.get("event") == "died" else "elimination"
+                self._nudge_combat_mood(entry_kind, res.triggers, entry, curr)
+
             def _batch_rank(idx_pair: tuple[int, tuple[dict, CombatResult]]) -> tuple[int, int, int]:
                 idx, (entry, res) = idx_pair
                 entry_kind = "died" if entry.get("event") == "died" else "elimination"
@@ -1190,8 +1252,7 @@ class EtLegacyGamePlugin(StudioPlugin):
             _best_idx, (item, result) = max(enumerate(scored), key=_batch_rank)
             kind = "died" if item.get("event") == "died" else "elimination"
             triggers = result.triggers or (clutch.triggers if kind == "elimination" else ())
-            detail = {"combat": str(item.get("event") or ""), **_combat_facts(item, triggers, scored[-1][1].bits)}
-            self._nudge_combat_mood(kind, triggers, item, curr)
+            detail = {"combat": str(item.get("event") or ""), **_combat_facts(item, triggers, self._tracker().bits())}
             self._emit_entertain_event(kind, "confirmed", curr, detail=detail, ambiguous=(kind == "died"),
                                        urgency=_combat_urgency(triggers))
             return
