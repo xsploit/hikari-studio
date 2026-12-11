@@ -811,7 +811,10 @@ class MemoryStore:
         finally:
             self._exec.shutdown(wait=False)
 
-    def _spawn(self, coro: Any) -> asyncio.Task:
+    def _spawn(self, coro: Any) -> asyncio.Task | None:
+        if self._closed:                      # a write that finished during close() starts no new work
+            coro.close()
+            return None
         task = asyncio.ensure_future(coro)
         self._bg.add(task)
 
@@ -1037,9 +1040,14 @@ class MemoryStore:
         """Current facts that share content words with `text`, most shared first (pinned ones always included),
         as {id, category, text}: what a consolidation pass must know so it updates instead of duplicating."""
         words = set(query_terms(text))
-        scored = [(len(words & f["_tok"]), f) for f in self._current()]
-        keep = [f for n, f in sorted(scored, key=lambda p: (-p[0], -p[1]["updatedAt"])) if n > 0 or f["pinned"]]
-        return [{"id": f["id"], "category": f["category"], "text": f["text"]} for f in keep[: max(0, int(limit))]]
+        scored = sorted(((len(words & f["_tok"]), f) for f in self._current()),
+                        key=lambda p: (-p[0], -p[1]["updatedAt"]))
+        keep = [f for n, f in scored if n > 0 or f["pinned"]]
+        # A few of the newest facts too, so a change with no shared words ("moved to Calgary" vs "lives in
+        # Vancouver") can still supersede the old record.
+        recent = sorted((f for _n, f in scored if f not in keep), key=lambda f: -f["updatedAt"])[:8]
+        keep = (keep[: max(0, int(limit) - len(recent))] + recent)[: max(0, int(limit))]
+        return [{"id": f["id"], "category": f["category"], "text": f["text"]} for f in keep]
 
     async def turn_id_at_offset(self, offset: int) -> int:
         """Id of the row `offset` places before the newest one (0 when the transcript is shorter)."""

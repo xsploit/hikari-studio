@@ -27,7 +27,7 @@ from typing import Any, Awaitable, Callable
 from modules.memory_store import CATEGORIES, MAX_EVIDENCE, MAX_TEXT, clean_text, normalized, strip_tags
 
 WINDOW_CHARS = 6000             # transcript characters per model call
-LINE_CLIP = 500                 # one line inside the prompt
+LINE_CLIP = 500                 # one of HIKARI's lines inside the prompt (context only; viewer lines are whole)
 MAX_PER_WINDOW = 10             # memories accepted from one window
 MAX_ROWS_PER_RUN = 2000         # a backlog larger than this is read over several runs
 IDLE_SEC = 120.0
@@ -38,7 +38,8 @@ SYSTEM = (
     "memories and a stretch of their conversation (spoken lines are speech-to-text and may contain recognition "
     "errors). Return ONLY JSON: {\"memories\": [{\"category\": one of " + json.dumps(list(CATEGORIES)) + ", "
     "\"text\": \"<=160 chars, third person, starting 'The viewer'\", "
-    "\"evidence\": \"<an exact verbatim quote copied from ONE line marked Viewer>\", "
+    "\"turn\": <the number in brackets of that Viewer line>, "
+    "\"evidence\": \"<an exact verbatim quote copied from that ONE line marked Viewer>\", "
     "\"supersedes\": \"<id of an existing memory this corrects or updates, else empty>\"}]}. "
     "Keep what will still matter in a week: who they are, people and pets in their life, where they live, work, "
     "projects, plans and dates, likes and dislikes, habits, running jokes between them and Hikari. Skip greetings, "
@@ -75,6 +76,7 @@ class RunReport:
     rejected: int = 0
     added: list[dict[str, Any]] = field(default_factory=list)
     through_id: int = 0
+    more: bool = False          # the row limit was reached: older backlog is still unread
     error: str = ""
 
 
@@ -86,7 +88,7 @@ def windows(turns: list[Turn], max_chars: int = WINDOW_CHARS) -> list[list[Turn]
     cur: list[Turn] = []
     size = 0
     for t in turns:
-        n = min(len(t.text), LINE_CLIP) + 24
+        n = (len(t.text) if t.role == "user" else min(len(t.text), LINE_CLIP)) + 24
         if cur and size + n > max_chars:
             out.append(cur)
             cur, size = [], 0
@@ -109,16 +111,28 @@ def build_user_message(window: list[Turn], existing: list[dict[str, Any]]) -> st
         if d != day:
             lines.append(f"--- {d} ---")
             day = d
-        who = "Viewer" if t.role == "user" else "Hikari"
-        text = t.text if t.role == "user" else strip_tags(t.text)
-        lines.append(f"{who}: {text[:LINE_CLIP]}")
-    mem = [{"id": f["id"], "category": f["category"], "text": f["text"]} for f in existing]
-    return ("EXISTING MEMORIES (JSON):\n" + json.dumps(mem, ensure_ascii=False) +
-            "\n\nCONVERSATION:\n" + "\n".join(lines))
+        if t.role == "user":
+            lines.append(f"[{t.id}] Viewer: {t.text}")
+        else:
+            lines.append(f"Hikari: {strip_tags(t.text)[:LINE_CLIP]}")
+    # Plain lines, not JSON: a model shown a JSON list of memories tends to answer with that same list.
+    mem = "\n".join(f"- id {f['id']} ({f['category']}): {f['text']}" for f in existing) or "(none yet)"
+    return ("EXISTING MEMORIES:\n" + mem + "\n\nCONVERSATION:\n" + "\n".join(lines) +
+            '\n\nReply with ONLY {"memories": [...]} for NEW or CHANGED memories from this conversation.')
 
 
 def _json_object(raw: str) -> dict[str, Any]:
-    raw = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S | re.I)
+    raw = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S | re.I).strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.S)
+    body = fenced.group(1) if fenced else raw
+    try:
+        whole = json.loads(body)
+    except ValueError:
+        whole = None
+    if isinstance(whole, list):                  # a bare list of memories: same items, no wrapper
+        return {"memories": whole}
+    if isinstance(whole, dict):
+        return whole
     m = re.search(r"\{.*\}", raw, re.S)
     if not m:
         return {}
@@ -129,11 +143,17 @@ def _json_object(raw: str) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+class BadOutput(ValueError):
+    """The model's reply has no {"memories": [...]}: the window is NOT done and is read again later."""
+
+
 def parse_candidates(raw: str, window: list[Turn], offered_ids: set[str]) -> tuple[list[Candidate], int]:
-    """(accepted candidates, number rejected). Evidence must quote one viewer line of THIS window."""
+    """(accepted candidates, number rejected). Evidence must quote one viewer line of THIS window: the line the
+    model names in `turn`, else the only viewer line that contains the quote (an ambiguous quote is rejected).
+    Raises BadOutput when the reply is not the expected JSON (truncated, prose, ...)."""
     items = _json_object(raw).get("memories")
     if not isinstance(items, list):
-        return [], 0
+        raise BadOutput("model reply has no memories list")
     viewer = [(normalized(t.text), t) for t in window if t.role == "user"]
     out: list[Candidate] = []
     rejected = 0
@@ -147,7 +167,9 @@ def parse_candidates(raw: str, window: list[Turn], offered_ids: set[str]) -> tup
         text = clean_text(it.get("text"), MAX_TEXT)
         ev = clean_text(it.get("evidence"), MAX_EVIDENCE)
         nev = normalized(ev)
-        src = next((t for n, t in viewer if nev and nev in n), None) if len(nev) >= 3 else None
+        hits = [t for n, t in viewer if nev in n] if len(nev) >= 3 else []
+        named = next((t for t in hits if str(t.id) == str(it.get("turn"))), None)
+        src = named or (hits[0] if len(hits) == 1 else None)
         if not text or src is None:
             rejected += 1
             continue
@@ -175,18 +197,23 @@ class FactConsolidator:
         self._task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
         self._retry_s = 0.0
+        self._stopped = False
         self.stats: dict[str, Any] = {"runs": 0, "windows": 0, "added": 0, "rejected": 0, "failures": 0,
                                       "lastError": "", "lastRunAt": 0.0, "lastMs": 0.0}
 
     # ------------------------------------------------------------ timer
     def kick(self, delay: float | None = None) -> None:
         """(Re)start the idle timer. Safe to call from any coroutine on the store's loop."""
+        if self._stopped:
+            return
         if self._task is not None and not self._task.done():
             self._task.cancel()
         wait = self.idle_sec if delay is None else float(delay)
         self._task = asyncio.ensure_future(self._after(max(wait, self._retry_s)))
 
     def cancel(self) -> None:
+        """Stop for good (store closing / switched off): no timer, no retry, no further kick."""
+        self._stopped = True
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self._task = None
@@ -194,11 +221,15 @@ class FactConsolidator:
     async def _after(self, wait: float) -> None:
         await asyncio.sleep(wait)
         report = await self.run()
+        if self._stopped:
+            return
         if report.error:
             self._retry_s = min(RETRY_MAX_S, max(RETRY_MIN_S, self._retry_s * 2))
             self._task = asyncio.ensure_future(self._after(self._retry_s))
         else:
             self._retry_s = 0.0
+            if report.more:                       # stopped at the row limit: read the rest soon
+                self._task = asyncio.ensure_future(self._after(5.0))
 
     # ------------------------------------------------------------ one pass
     async def run(self, *, dry_run: bool = False, max_rows: int = MAX_ROWS_PER_RUN) -> RunReport:
@@ -214,6 +245,7 @@ class FactConsolidator:
                 report.through_id = after
                 rows = await self.store.private_turns(after, limit=max_rows)
                 turns = [Turn(int(i), str(r), str(t), float(ts)) for i, r, t, ts in rows]
+                report.more = len(rows) >= max_rows
                 for win in windows(turns, self.window_chars):
                     report.windows += 1
                     if any(t.role == "user" for t in win):
@@ -272,9 +304,15 @@ async def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", default=DEFAULT_LOCAL_MODEL)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--max-rows", type=int, default=MAX_ROWS_PER_RUN)
+    ap.add_argument("--legacy-public-through-id", type=int, default=None,
+                    help="the source settings' memory.legacyPublicThroughId (old public Twitch rows up to this id "
+                         "are never read); required unless that setting is 0")
     args = ap.parse_args(argv)
+    if args.legacy_public_through_id is None:
+        ap.error("--legacy-public-through-id is required (copy memory.legacyPublicThroughId; 0 when unset)")
     route = LocalTextRoute({"localTextBaseUrl": args.base_url, "localTextModel": args.model})
-    store = MemoryStore(Path(args.data_dir), {"embeddingProvider": "local"})
+    store = MemoryStore(Path(args.data_dir), {"embeddingProvider": "local",
+                                              "legacyPublicThroughId": max(0, args.legacy_public_through_id)})
 
     async def complete(system: str, user: str) -> str:
         t0 = time.perf_counter()

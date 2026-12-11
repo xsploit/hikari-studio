@@ -104,6 +104,7 @@ class LocalTextRoute:
         self.cfg = cfg
         self._slot: asyncio.Semaphore | None = None
         self._slot_loop: Any = None
+        self._background: asyncio.Task | None = None   # the background request holding (or waiting for) the slot
         self._basalt_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._basalt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self.latched = ""                  # why the route switched itself off ("" = not latched)
@@ -225,6 +226,8 @@ class LocalTextRoute:
             self.last[lane] = m
             raise RouteFailure("before_output", why)
         slot = self._slot_for_loop()
+        if self._background is not None and not self._background.done():
+            self._background.cancel()      # a spoken line always goes first: background work is retried later
         try:
             await asyncio.wait_for(slot.acquire(), max(0.01, self._sec("localSlotWaitSec")))
         except asyncio.TimeoutError:
@@ -372,19 +375,33 @@ class LocalTextRoute:
         """One whole non-streamed reply for background work (memory consolidation), never spoken. Same server,
         model and thinking-off value as the spoken lanes, and the same single slot: it waits its turn there, so
         a spoken line never shares the model with it. Spoken-lane selection, lanes, latch and breaker do not
-        apply. Raises RouteFailure. Never falls back to the hosted route."""
+        apply. A spoken line that needs the slot cancels this request (RouteFailure 'preempted'). Raises
+        RouteFailure. Never falls back to the hosted route."""
         if not server_keys.is_loopback_base(self.base_url):
             raise RouteFailure("before_output", "not_loopback")
         payload = {"model": self.model, "messages": messages, "stream": False, "temperature": float(temperature),
                    "max_tokens": int(max_tokens), "reasoning_effort": self.thinking_off}
         headers = {"Content-Type": "application/json", "x-session-id": self.session_id("memory")}
         slot = self._slot_for_loop()
-        async with slot:
-            try:
-                resp = await http_pool.client().post(f"{self.base_url}/chat/completions", headers=headers,
+
+        async def _call() -> httpx.Response:
+            async with slot:
+                return await http_pool.client().post(f"{self.base_url}/chat/completions", headers=headers,
                                                      json=payload, timeout=httpx.Timeout(timeout, connect=3.0))
-            except (httpx.HTTPError, OSError) as exc:
-                raise RouteFailure("before_output", exc.__class__.__name__) from None
+        call = asyncio.ensure_future(_call())
+        self._background = call
+        try:
+            resp = await call
+        except asyncio.CancelledError:
+            me = asyncio.current_task()
+            if me is not None and me.cancelling():      # our own caller was cancelled: not a preemption
+                raise
+            raise RouteFailure("before_output", "preempted") from None
+        except (httpx.HTTPError, OSError) as exc:
+            raise RouteFailure("before_output", exc.__class__.__name__) from None
+        finally:
+            if self._background is call:
+                self._background = None
         if resp.status_code >= 400:
             raise RouteFailure("before_output", f"http_{resp.status_code}")
         try:
