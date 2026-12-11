@@ -27,6 +27,7 @@ from modules.twitch_replies import obvious_prompt_override
 
 PhraseGate = Callable[[list[str]], Awaitable[bool]]
 Precheck = Callable[[list[str], list[str]], Awaitable[bool]]
+Recheck = Callable[[], bool]
 
 
 class PublicVoicePolicy:
@@ -53,7 +54,11 @@ class PublicVoicePolicy:
             return bool(text and text.strip()) and not self._guard(text)
         return bool(await asyncio.wait_for(self._review(text), timeout))
 
-    def phrase_gate(self, timeout: float, precheck: Precheck | None = None) -> PhraseGate:
+    def phrase_gate(self, timeout: float, precheck: Precheck | None = None,
+                    recheck: Recheck | None = None) -> PhraseGate:
+        """`precheck` runs before the review (no model call); `recheck` runs again AFTER the review returns, because
+        the world can change during that model call (an event expires, a viewer mention lands). Either False blocks
+        the batch and the rest of the reply; only a review rejection counts as an outbound block."""
         said: list[str] = []           # one accumulated prefix per utterance (one gate per reply)
 
         async def gate(phrases: list[str]) -> bool:
@@ -66,6 +71,8 @@ class PublicVoicePolicy:
                 ok = False
             if not ok:
                 self._on_blocked()
+                return False
+            if recheck is not None and not recheck():
                 return False
             said.extend(phrases)
             return True

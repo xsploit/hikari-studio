@@ -150,5 +150,37 @@ class PhraseGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.reviewed, ["A.", "A. B."])
 
 
+    async def test_recheck_runs_after_the_review_and_blocks_without_a_count(self):
+        """The world can change during the review call: `recheck` runs AFTER it returns and can still block."""
+        h = Harness(review_on=True, review_delay=0.05)
+        order: list[str] = []
+        state = {"fresh": True}
+        orig = h.review
+
+        async def review(text):
+            order.append("review")
+            result = await orig(text)
+            state["fresh"] = len(h.reviewed) < 2          # the beat goes stale during the second review
+            return result
+        h.policy = PublicVoicePolicy(ai=lambda: h.ai, ai_cfg=lambda: h.cfg, review=review, on_blocked=h.count)
+
+        def recheck():
+            order.append("recheck")
+            return state["fresh"]
+
+        gate = h.policy.phrase_gate(5, recheck=recheck)
+        self.assertTrue(await gate(["Still fresh."]))
+        self.assertFalse(await gate(["Gone stale."]))
+        self.assertEqual(order, ["review", "recheck", "review", "recheck"])
+        self.assertEqual(h.blocked, 0)                     # a stale line is not an outbound block
+        self.assertEqual(h.reviewed, ["Still fresh.", "Still fresh. Gone stale."])
+
+    async def test_recheck_is_skipped_when_the_review_blocks(self):
+        h = Harness(review_on=True, verdicts=[False])
+        calls: list[int] = []
+        gate = h.policy.phrase_gate(5, recheck=lambda: calls.append(1) or True)
+        self.assertFalse(await gate(["Bad."]))
+        self.assertEqual((calls, h.blocked), ([], 1))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

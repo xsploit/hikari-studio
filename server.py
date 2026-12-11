@@ -2925,10 +2925,16 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 health_before.update(before)
             return True
 
+        def recheck() -> bool:
+            """After the outbound review: nothing heard yet means a viewer reply / now-stale event still goes first."""
+            if owner.barged or not _commentary_audience_ok(event):
+                return False
+            return bool(player._audible or not (twitch_replies.has_pending() or not _commentary_prep_valid(owner, event)))
+
         fish_model = str(event.get("fish_model") or "").strip() or None
         gen = runtime.ai.generate_reply_with_voice(
             "", None, on_segment=player.push_pcm, on_stream=player.push_stream, ephemeral=True,
-            phrase_gate=_public_phrase_gate(10.0, precheck), messages=msgs, lane="commentary", fish_model=fish_model)
+            phrase_gate=_public_phrase_gate(10.0, precheck, recheck), messages=msgs, lane="commentary", fish_model=fish_model)
         ok, res = await _barge_guard(owner, asyncio.wait_for(gen, 90.0))
         if not ok or not isinstance(res, tuple) or not res[0] or player._cancelled:
             player.cancel()
