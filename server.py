@@ -4063,9 +4063,12 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         clean = evt.get("text", "")
         if (twitch and clean and (evt.get("audioUrl") or evt.get("voiced") or not runtime.ai.cfg.get("ttsEnabled", True))
                 and not turn.get("incomplete") and twitch_session.record_reply(turn_twitch_channel, twitch_trigger, msg, clean)):
-            await runtime.onair_record("twitch", clean, msg_id=twitch_trigger.id if twitch_trigger else "",
-                                       login=twitch_trigger.login if twitch_trigger else "")
-            await twitch_session.confirm_ledger_write(turn_twitch_channel, twitch_trigger)
+            # its own task, awaited shielded: a reply worker cancelled meanwhile (channel change, shutdown) never cuts
+            # the write off before the purge-again of a message a moderator removed during it (ledger_write)
+            await asyncio.shield(runtime.spawn(twitch_session.ledger_write(
+                turn_twitch_channel, twitch_trigger,
+                lambda: runtime.onair_record("twitch", clean, msg_id=twitch_trigger.id if twitch_trigger else "",
+                                             login=twitch_trigger.login if twitch_trigger else ""))))
         if (cohost and clean and (evt.get("audioUrl") or evt.get("voiced") or not runtime.ai.cfg.get("ttsEnabled", True))
                 and not turn.get("incomplete")):
             # an on-air reply to the host that was approved AND voiced: the co-host thread + the on-air ledger

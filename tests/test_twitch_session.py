@@ -151,6 +151,106 @@ class ModerationClearTests(SuspendedTurnCase):
         self.assertEqual(rows, [])
         self.assertEqual(list(self.rt.twitch_public_history), [])
 
+    async def test_clear_then_channel_change_while_the_ledger_row_is_being_written(self):
+        """Review high #4: the clear's purge ran while the insert was still on its worker thread; then a channel
+        change cancelled the reply worker. The insert thread still lands - and the removed reply must still go."""
+        rows: list[dict] = []
+        write_gate, writing, inserted = threading.Event(), threading.Event(), threading.Event()
+
+        def purge(channel, *, msg_id="", login="", full_clear=False):
+            rows[:] = [r for r in rows if not (full_clear or (msg_id and r["msg_id"] == msg_id)
+                                               or (login and r["login"].lower() == login.lower()))]
+
+        def insert(lane, text, msg_id, login):
+            writing.set()
+            write_gate.wait(5.0)                                 # a real ledger insert on its worker thread
+            rows.append({"lane": lane, "text": text, "msg_id": msg_id, "login": login})
+            inserted.set()
+
+        async def onair_record(lane, text, *, msg_id="", login=""):
+            await asyncio.to_thread(insert, lane, text, msg_id, login)   # cancelling the await never stops it
+            return True
+        self.rt.onair = SimpleNamespace(purge=purge)
+        self.rt.onair_record = onair_record
+        await self.callback(mention("say this", 6, login="mallory"))
+        self.assertTrue(await wait_for(writing.is_set))
+        await self.clear(TwitchClearEvent(channel=CH, msg_id="m6"))
+        self.assertEqual(rows, [])                               # the purge ran before the insert
+        await self.set_channel("otherchannel")                  # cancels the reply worker
+        write_gate.set()
+        self.assertTrue(await wait_for(inserted.is_set))          # the insert landed after the worker died
+        await asyncio.sleep(0.3)
+        self.assertEqual(rows, [])
+
+    async def test_a_clear_of_another_message_keeps_the_row_being_written(self):
+        rows: list[dict] = []
+        write_gate, writing, inserted = threading.Event(), threading.Event(), threading.Event()
+        purges: list[dict] = []
+
+        def purge(channel, *, msg_id="", login="", full_clear=False):
+            purges.append({"msg_id": msg_id, "login": login, "full_clear": full_clear})
+            rows[:] = [r for r in rows if not (full_clear or (msg_id and r["msg_id"] == msg_id)
+                                               or (login and r["login"].lower() == login.lower()))]
+
+        def insert(lane, text, msg_id, login):
+            writing.set()
+            write_gate.wait(5.0)
+            rows.append({"lane": lane, "text": text, "msg_id": msg_id, "login": login})
+            inserted.set()
+
+        async def onair_record(lane, text, *, msg_id="", login=""):
+            await asyncio.to_thread(insert, lane, text, msg_id, login)
+            return True
+        self.rt.onair = SimpleNamespace(purge=purge)
+        self.rt.onair_record = onair_record
+        await self.callback(mention("say this", 8, login="alice"))
+        self.assertTrue(await wait_for(writing.is_set))
+        await self.clear(TwitchClearEvent(channel=CH, msg_id="m99"))           # somebody else's message
+        await self.clear(TwitchClearEvent(channel=CH, login="mallory"))         # somebody else's timeout
+        write_gate.set()
+        self.assertTrue(await wait_for(inserted.is_set))
+        self.assertTrue(await self.idle())
+        await asyncio.sleep(0.2)
+        self.assertEqual([r["msg_id"] for r in rows], ["m8"])
+        self.assertEqual(len(purges), 2)                                         # no purge-again
+
+    async def test_insert_landing_while_the_clear_purge_is_still_running(self):
+        """The purge deleted (nothing yet) and is still busy on its thread when the insert lands: the write was
+        marked before that purge began, so its row is purged again."""
+        rows: list[dict] = []
+        write_gate, writing, inserted = threading.Event(), threading.Event(), threading.Event()
+        purge_busy, purge_release = threading.Event(), threading.Event()
+
+        def purge(channel, *, msg_id="", login="", full_clear=False):
+            rows[:] = [r for r in rows if not (msg_id and r["msg_id"] == msg_id)]
+            if not purge_busy.is_set():
+                purge_busy.set()
+                purge_release.wait(5.0)                          # deleted, still committing
+
+        def insert(lane, text, msg_id, login):
+            writing.set()
+            write_gate.wait(5.0)
+            rows.append({"lane": lane, "text": text, "msg_id": msg_id, "login": login})
+            inserted.set()
+
+        async def onair_record(lane, text, *, msg_id="", login=""):
+            await asyncio.to_thread(insert, lane, text, msg_id, login)
+            return True
+        self.rt.onair = SimpleNamespace(purge=purge)
+        self.rt.onair_record = onair_record
+        await self.callback(mention("say this", 7, login="mallory"))
+        self.assertTrue(await wait_for(writing.is_set))
+        clear = asyncio.ensure_future(self.clear(TwitchClearEvent(channel=CH, msg_id="m7")))
+        self.assertTrue(await wait_for(purge_busy.is_set))
+        write_gate.set()
+        self.assertTrue(await wait_for(inserted.is_set))
+        await asyncio.sleep(0.1)
+        purge_release.set()
+        await clear
+        self.assertTrue(await self.idle())
+        await asyncio.sleep(0.2)
+        self.assertEqual(rows, [])
+
 
     async def test_clear_by_login_drops_that_viewers_queued_mentions(self):
         ws = await self.client.ws_connect("/ws")

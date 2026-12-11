@@ -99,6 +99,15 @@ class PluginGameAdapter:
         return plug if plug is not None and callable(getattr(plug, "set_operator_narrator", None)) else None
 
 
+class _LedgerWrite:
+    """One recorded reply's on-air ledger row that is still being written; `removed` = a moderator clear matched it."""
+
+    __slots__ = ("channel", "trigger", "removed")
+
+    def __init__(self, channel: str, trigger: TwitchMessage | None) -> None:
+        self.channel, self.trigger, self.removed = channel, trigger, False
+
+
 class TwitchSession:
     """The one Twitch chat session of a Studio runtime. Loop-thread only."""
 
@@ -128,6 +137,7 @@ class TwitchSession:
         self._approved_hook_ids: collections.deque[str] = collections.deque(maxlen=128)
         self._inflight_msgs: list[TwitchMessage] = []
         self._inflight_purged_ids: set[int] = set()
+        self._ledger_writes: set[_LedgerWrite] = set()    # ledger rows of recorded replies still being written
         self._worker: asyncio.Task | None = None
         self._channel = ""
         self._command_help = ViewerCommandHelp()
@@ -195,13 +205,26 @@ class TwitchSession:
                                     viewer_line, reply))
         return True
 
-    async def confirm_ledger_write(self, turn_channel: str, trigger: TwitchMessage | None) -> None:
-        """The on-air ledger row of a recorded reply has landed. A moderator clear that removed its message while
-        the row was being written may have purged before the insert did (both run on worker threads): purge it
-        again so the removed message's answer never survives in the ledger."""
-        if trigger is not None and turn_channel and id(trigger) in self._inflight_purged_ids:
-            await self._purge_ledger(turn_channel, msg_id=trigger.id or "",
-                                     login="" if trigger.id else (trigger.login or ""), full_clear=False)
+    def ledger_write(self, turn_channel: str, trigger: TwitchMessage | None,
+                     write: Callable[[], Awaitable[Any]]) -> Awaitable[None]:
+        """The on-air ledger write of a recorded reply, as a coroutine for the caller to run as its OWN task.
+        The write is registered here, synchronously (right after record_reply said yes, before anything can await).
+        A moderator clear that removes its message while the row is still on its worker thread marks it, and the
+        purge it ran may have come before the insert landed: once the row has landed it is purged again. The mark
+        lives on the write itself, so neither a cancelled reply worker nor a channel change (which resets the
+        in-flight bookkeeping) can skip that second purge."""
+        pending = _LedgerWrite(turn_channel, trigger)
+        self._ledger_writes.add(pending)
+
+        async def run() -> None:
+            try:
+                await write()
+            finally:
+                self._ledger_writes.discard(pending)
+            if pending.removed and trigger is not None and turn_channel:
+                await self._purge_ledger(turn_channel, msg_id=trigger.id or "",
+                                         login="" if trigger.id else (trigger.login or ""), full_clear=False)
+        return run()
 
     def add_public_turn(self, login: str, viewer_text: str, reply_text: str, *, msg_id: str = "") -> None:
         lg = str(login or "").strip().lower()
@@ -435,6 +458,10 @@ class TwitchSession:
         self.context.purge(event.channel, msg_id=event.msg_id, login=event.login, full_clear=event.full_clear)
         # An in-flight reply to a removed message is marked removed (and barged) BEFORE the ledger purge awaits its
         # worker thread: a reply reaching delivery inside that window must not be recorded after the purge ran.
+        for pending in self._ledger_writes:
+            if (pending.trigger is not None and pending.channel == event.channel
+                    and self._matches_clear(pending.trigger, event)):
+                pending.removed = True                  # purged again once its row has landed (ledger_write)
         matched = [m for m in self._inflight_msgs if self._matches_clear(m, event)]
         if matched:
             self._inflight_purged_ids.update(id(m) for m in matched)
