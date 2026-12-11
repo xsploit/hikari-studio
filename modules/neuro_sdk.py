@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 import json
 import math
+import re
 import time
 from typing import Any, Awaitable, Callable
 import uuid
@@ -34,6 +35,8 @@ DEFAULT_DISPLAY_NAME = "Hikari"
 MAX_WS_MESSAGE_BYTES = 256 * 1024
 MAX_JSON_DEPTH = 32
 MAX_SCHEMA_DEPTH = 8
+MAX_PATTERN_LENGTH = 256
+MAX_PATTERN_INPUT_LENGTH = 2048
 MAX_ACTIONS_PER_GAME = 64
 MAX_CONTEXT_LOG = 50
 MAX_CONTEXT_MESSAGE_CHARS = 4000
@@ -57,8 +60,7 @@ PRIORITY_TO_QUEUE_PRIORITY: dict[str, int] = {
     "critical": 4,
 }
 
-# Every supported constraint keyword is validated at registration AND strictly enforced on payloads.
-# Regex `pattern` is intentionally omitted to avoid unbounded backtracking on the event loop.
+# Supported constraint keywords (covering official Unity & Godot Neuro SDKs) strictly enforced on payloads.
 SUPPORTED_SCHEMA_KEYWORDS: frozenset[str] = frozenset({
     "type",
     "properties",
@@ -72,14 +74,35 @@ SUPPORTED_SCHEMA_KEYWORDS: frozenset[str] = frozenset({
     "exclusiveMaximum",
     "minLength",
     "maxLength",
+    "pattern",
     "items",
     "minItems",
     "maxItems",
     "uniqueItems",
 })
 
-# Non-constraining metadata annotations permitted in schemas (never alter validation outcome).
-ANNOTATION_SCHEMA_KEYWORDS: frozenset[str] = frozenset({"description", "title"})
+# Non-constraining metadata annotations (JSON Schema default treats `format` as an annotation).
+ANNOTATION_SCHEMA_KEYWORDS: frozenset[str] = frozenset({
+    "description",
+    "title",
+    "format",
+    "$comment",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "$schema",
+    "$id",
+    "$anchor",
+})
+
+# Reference/vocabulary keywords that make standalone local enforcement impossible or unsafe.
+UNSAFE_SCHEMA_KEYWORDS: frozenset[str] = frozenset({
+    "$ref",
+    "$dynamicRef",
+    "$defs",
+    "$dynamicAnchor",
+    "$vocabulary",
+})
 
 _VALID_JSON_TYPES: frozenset[str] = frozenset({
     "object", "string", "integer", "number", "boolean", "array", "null",
@@ -96,6 +119,8 @@ class ActionSpec:
     name: str
     description: str
     schema: dict[str, Any] | None = None
+    compiled_patterns: dict[tuple[str, ...], re.Pattern[str]] = field(default_factory=dict, compare=False, repr=False)
+    schema_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -132,6 +157,7 @@ class InFlightAction:
     from_force: bool
     priority: str = "low"
     silent: bool = False
+    ephemeral_context: bool = False
     sent_at: float = field(default_factory=time.monotonic)
     timeout_sec: float = DEFAULT_ACTION_TIMEOUT_SEC
 
@@ -162,30 +188,35 @@ class ClientMessage:
 # ---------------------------------------------------------------------------
 
 def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def _is_non_neg_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _validate_schema_node(node: Any, depth: int = 0) -> tuple[bool, str | None]:
+def _prepare_schema_node(
+    node: Any,
+    *,
+    depth: int,
+    node_path: tuple[str, ...],
+    compiled_patterns: dict[tuple[str, ...], re.Pattern[str]],
+    warnings: list[str],
+) -> tuple[bool, str | None]:
     if depth > MAX_SCHEMA_DEPTH:
         return False, f"Action schema exceeds max depth {MAX_SCHEMA_DEPTH}"
     if not isinstance(node, dict):
         return False, "Schema node must be a JSON object"
 
     for key in node:
+        if key in UNSAFE_SCHEMA_KEYWORDS:
+            return False, f"Unsafe JSON schema keyword rejected: '{key}'"
         if key not in SUPPORTED_SCHEMA_KEYWORDS and key not in ANNOTATION_SCHEMA_KEYWORDS:
-            return False, f"Unsupported JSON schema keyword: '{key}'"
-
-    for ann in ANNOTATION_SCHEMA_KEYWORDS:
-        if ann in node and not isinstance(node[ann], str):
-            return False, f"Schema annotation '{ann}' must be a string"
+            warnings.append(f"Skipping unsupported JSON schema keyword '{key}' at {'.'.join(node_path) or '$'}")
 
     if "type" in node:
         t = node["type"]
@@ -201,8 +232,14 @@ def _validate_schema_node(node: Any, depth: int = 0) -> tuple[bool, str | None]:
         props = node["properties"]
         if not isinstance(props, dict):
             return False, "Schema 'properties' must be an object"
-        for prop_schema in props.values():
-            ok, err = _validate_schema_node(prop_schema, depth + 1)
+        for prop_name, prop_schema in props.items():
+            ok, err = _prepare_schema_node(
+                prop_schema,
+                depth=depth + 1,
+                node_path=(*node_path, "properties", str(prop_name)),
+                compiled_patterns=compiled_patterns,
+                warnings=warnings,
+            )
             if not ok:
                 return False, err
 
@@ -212,7 +249,9 @@ def _validate_schema_node(node: Any, depth: int = 0) -> tuple[bool, str | None]:
             return False, "Schema 'required' must be a list of strings"
 
     if "additionalProperties" in node and not isinstance(node["additionalProperties"], bool):
-        return False, "Schema 'additionalProperties' must be a boolean"
+        warnings.append(
+            f"Skipping non-boolean 'additionalProperties' constraint at {'.'.join(node_path) or '$'}"
+        )
 
     if "enum" in node:
         if not isinstance(node["enum"], list) or not node["enum"]:
@@ -229,27 +268,63 @@ def _validate_schema_node(node: Any, depth: int = 0) -> tuple[bool, str | None]:
     if "uniqueItems" in node and not isinstance(node["uniqueItems"], bool):
         return False, "Schema 'uniqueItems' must be a boolean"
 
+    if "pattern" in node:
+        pat = node["pattern"]
+        loc = ".".join(node_path) or "$"
+        if not isinstance(pat, str):
+            warnings.append(f"Skipping non-string 'pattern' at {loc}")
+        elif len(pat) > MAX_PATTERN_LENGTH:
+            warnings.append(f"Skipping 'pattern' exceeding {MAX_PATTERN_LENGTH} chars at {loc}")
+        else:
+            try:
+                compiled_patterns[node_path] = re.compile(pat)
+            except re.error as exc:
+                warnings.append(f"Skipping invalid regex 'pattern' at {loc}: {exc}")
+
     if "items" in node:
-        ok, err = _validate_schema_node(node["items"], depth + 1)
+        ok, err = _prepare_schema_node(
+            node["items"],
+            depth=depth + 1,
+            node_path=(*node_path, "items"),
+            compiled_patterns=compiled_patterns,
+            warnings=warnings,
+        )
         if not ok:
             return False, err
 
     return True, None
 
 
-def validate_action_schema(schema: Any) -> tuple[bool, str | None]:
-    """Validate an action's registration schema.
+def prepare_action_schema(
+    schema: Any,
+) -> tuple[bool, str | None, dict[tuple[str, ...], re.Pattern[str]], list[str]]:
+    """Validate and precompile an action schema (compiling bounded ``pattern`` regexes once).
 
-    Empty/omitted schemas are valid (parameterless actions). Non-empty schemas must be
-    ``type: "object"`` and contain only supported/enforced keywords.
+    Returns ``(ok, error, compiled_patterns, warnings)``. Unsupported non-ref keywords and
+    invalid/oversized regex patterns are skipped with warnings rather than dropping the action.
     """
+    compiled: dict[tuple[str, ...], re.Pattern[str]] = {}
+    warnings: list[str] = []
     if schema is None or schema == {}:
-        return True, None
+        return True, None, compiled, warnings
     if not isinstance(schema, dict):
-        return False, "Action schema must be a JSON object"
+        return False, "Action schema must be a JSON object", compiled, warnings
     if schema.get("type") != "object":
-        return False, "Action schema root type must be 'object'"
-    return _validate_schema_node(schema, depth=0)
+        return False, "Action schema root type must be 'object'", compiled, warnings
+    ok, err = _prepare_schema_node(
+        schema,
+        depth=0,
+        node_path=(),
+        compiled_patterns=compiled,
+        warnings=warnings,
+    )
+    return ok, err, compiled, warnings
+
+
+def validate_action_schema(schema: Any) -> tuple[bool, str | None]:
+    """Validate an action's registration schema (empty/omitted or ``type: "object"``)."""
+    ok, err, _compiled, _warnings = prepare_action_schema(schema)
+    return ok, err
 
 
 def _is_json_type(value: Any, expected: str) -> bool:
@@ -271,11 +346,11 @@ def _is_json_type(value: Any, expected: str) -> bool:
 
 
 def _json_equal(a: Any, b: Any) -> bool:
-    """Strict JSON-typed equality where ``True != 1`` and ``False != 0``."""
+    """Strict JSON-typed equality where ``True != 1`` and ints compare with exact precision."""
     if isinstance(a, bool) != isinstance(b, bool):
         return False
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return float(a) == float(b)
+        return a == b
     if type(a) is not type(b):
         return False
     if isinstance(a, list):
@@ -285,7 +360,14 @@ def _json_equal(a: Any, b: Any) -> bool:
     return a == b
 
 
-def _validate_value(schema: dict[str, Any], value: Any, path: str = "$") -> tuple[bool, str | None]:
+def _validate_value(
+    schema: dict[str, Any],
+    value: Any,
+    path: str = "$",
+    *,
+    node_path: tuple[str, ...] = (),
+    compiled_patterns: dict[tuple[str, ...], re.Pattern[str]] | None = None,
+) -> tuple[bool, str | None]:
     expected_type = schema.get("type")
     if isinstance(expected_type, str):
         if not _is_json_type(value, expected_type):
@@ -306,18 +388,23 @@ def _validate_value(schema: dict[str, Any], value: Any, path: str = "$") -> tupl
             return False, f"{path}: string shorter than minLength {schema['minLength']}"
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             return False, f"{path}: string longer than maxLength {schema['maxLength']}"
+        compiled = compiled_patterns.get(node_path) if compiled_patterns is not None else None
+        if compiled is not None:
+            if len(value) > MAX_PATTERN_INPUT_LENGTH:
+                return False, f"{path}: string exceeds max pattern validation length {MAX_PATTERN_INPUT_LENGTH}"
+            if compiled.search(value) is None:
+                return False, f"{path}: string does not match pattern {compiled.pattern!r}"
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        fval = float(value)
-        if not math.isfinite(fval):
+        if isinstance(value, float) and not math.isfinite(value):
             return False, f"{path}: number must be finite"
-        if "minimum" in schema and fval < float(schema["minimum"]):
+        if "minimum" in schema and value < schema["minimum"]:
             return False, f"{path}: {value} < minimum {schema['minimum']}"
-        if "maximum" in schema and fval > float(schema["maximum"]):
+        if "maximum" in schema and value > schema["maximum"]:
             return False, f"{path}: {value} > maximum {schema['maximum']}"
-        if "exclusiveMinimum" in schema and fval <= float(schema["exclusiveMinimum"]):
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
             return False, f"{path}: {value} <= exclusiveMinimum {schema['exclusiveMinimum']}"
-        if "exclusiveMaximum" in schema and fval >= float(schema["exclusiveMaximum"]):
+        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
             return False, f"{path}: {value} >= exclusiveMaximum {schema['exclusiveMaximum']}"
 
     if isinstance(value, list):
@@ -332,8 +419,15 @@ def _validate_value(schema: dict[str, Any], value: Any, path: str = "$") -> tupl
                         return False, f"{path}: array items must be unique"
         if "items" in schema:
             item_schema = schema["items"]
+            item_node_path = (*node_path, "items")
             for idx, item in enumerate(value):
-                ok, err = _validate_value(item_schema, item, f"{path}[{idx}]")
+                ok, err = _validate_value(
+                    item_schema,
+                    item,
+                    f"{path}[{idx}]",
+                    node_path=item_node_path,
+                    compiled_patterns=compiled_patterns,
+                )
                 if not ok:
                     return False, err
 
@@ -349,14 +443,25 @@ def _validate_value(schema: dict[str, Any], value: Any, path: str = "$") -> tupl
                 return False, f"{path}: unexpected additional property '{extra[0]}'"
         for prop_name, prop_schema in properties.items():
             if prop_name in value:
-                ok, err = _validate_value(prop_schema, value[prop_name], f"{path}.{prop_name}")
+                ok, err = _validate_value(
+                    prop_schema,
+                    value[prop_name],
+                    f"{path}.{prop_name}",
+                    node_path=(*node_path, "properties", prop_name),
+                    compiled_patterns=compiled_patterns,
+                )
                 if not ok:
                     return False, err
 
     return True, None
 
 
-def validate_action_data(schema: dict[str, Any] | None, data: Any) -> tuple[bool, str | None]:
+def validate_action_data(
+    schema: dict[str, Any] | None,
+    data: Any,
+    *,
+    compiled_patterns: dict[tuple[str, ...], re.Pattern[str]] | None = None,
+) -> tuple[bool, str | None]:
     """Validate action payload ``data`` deterministically against an accepted action schema."""
     if not isinstance(data, dict):
         return False, f"Action data must be a JSON object, got {type(data).__name__}"
@@ -364,10 +469,11 @@ def validate_action_data(schema: dict[str, Any] | None, data: Any) -> tuple[bool
         if data:
             return False, "Action takes no parameters; expected an empty object {}"
         return True, None
-    ok_schema, schema_err = validate_action_schema(schema)
-    if not ok_schema:
-        return False, schema_err
-    return _validate_value(schema, data, "$")
+    if compiled_patterns is None:
+        ok_schema, schema_err, compiled_patterns, _warnings = prepare_action_schema(schema)
+        if not ok_schema:
+            return False, schema_err
+    return _validate_value(schema, data, "$", node_path=(), compiled_patterns=compiled_patterns)
 
 
 # ---------------------------------------------------------------------------
@@ -465,14 +571,21 @@ def parse_client_message(raw: str | bytes) -> ClientMessage | None:
             raw_schema = item.get("schema")
             if raw_schema == {}:
                 raw_schema = None
-            ok_schema, _ = validate_action_schema(raw_schema)
+            ok_schema, _err, compiled_patterns, warnings = prepare_action_schema(raw_schema)
             if not ok_schema:
                 rejected_count += 1
                 continue
+            for warn in warnings:
+                print(
+                    f"[Hikari Studio] Neuro SDK schema warning ({game}/{name.strip()}): {warn}",
+                    flush=True,
+                )
             specs.append(ActionSpec(
                 name=name.strip(),
                 description=desc,
                 schema=dict(raw_schema) if isinstance(raw_schema, dict) else None,
+                compiled_patterns=compiled_patterns,
+                schema_warnings=tuple(warnings),
             ))
         return ClientMessage(command, game, data, {"actions": specs, "rejected": rejected_count})
 
@@ -617,6 +730,7 @@ class GameSession:
         self._max_actions = max(1, int(max_actions))
         self._max_speech_lines = max(1, int(max_speech_lines))
         self.started: bool = False
+        self.epoch: int = 0
         self.actions: dict[str, ActionSpec] = {}
         self.context_log: deque[ContextEntry] = deque(maxlen=max(1, int(context_limit)))
         self.pending_force: PendingForce | None = None
@@ -627,8 +741,9 @@ class GameSession:
         self.last_failure: str | None = None
 
     def handle_startup(self) -> None:
-        """Reset registered actions and active transactional state per the ``startup`` spec."""
+        """Reset registered actions, bump session epoch, and clear active state per ``startup``."""
         self.started = True
+        self.epoch += 1
         self.actions.clear()
         self.pending_force = None
         self.in_flight = None
@@ -722,6 +837,7 @@ class GameSession:
         timeout_sec: float,
         priority: str = "low",
         silent: bool = False,
+        ephemeral_context: bool = False,
     ) -> InFlightAction | None:
         """Claim the session's single outstanding-action slot; returns None if already occupied."""
         if self.in_flight is not None:
@@ -734,6 +850,7 @@ class GameSession:
             from_force=from_force,
             priority=priority,
             silent=silent,
+            ephemeral_context=ephemeral_context,
             sent_at=self._clock(),
             timeout_sec=timeout_sec,
         )
@@ -973,6 +1090,7 @@ class NeuroSdkServer:
             "actions_rejected_schema": 0,
             "actions_dropped_limit": 0,
             "actions_dropped_unregistered": 0,
+            "actions_dropped_stale_epoch": 0,
             "actions_sent": 0,
             "action_results_ok": 0,
             "action_results_failed": 0,
@@ -1312,7 +1430,11 @@ class NeuroSdkServer:
                 if spec is None:
                     err = f"Unknown or disallowed action '{chosen_name}'. Allowed: {sorted(allowed_map)}."
                 else:
-                    ok, err = validate_action_data(spec.schema, chosen_data)
+                    ok, err = validate_action_data(
+                        spec.schema,
+                        chosen_data,
+                        compiled_patterns=spec.compiled_patterns,
+                    )
                     if ok:
                         return spec, dict(chosen_data)
 
@@ -1339,6 +1461,7 @@ class NeuroSdkServer:
         session = self.sessions.get(game)
         if session is None or session.pending_force is not force or session.in_flight is not None:
             return
+        epoch = session.epoch
         force.attempts += 1
         failure_hint = force.last_failure if force.last_failure is not None else session.last_failure
         picked = await self._decide_and_validate(
@@ -1348,7 +1471,7 @@ class NeuroSdkServer:
             candidate_names=force.action_names,
             last_failure=failure_hint,
         )
-        if session.pending_force is not force:
+        if session.epoch != epoch or session.pending_force is not force:
             return
         if picked is None:
             session.finish_force(persist_context=False)
@@ -1360,8 +1483,10 @@ class NeuroSdkServer:
             spec,
             data_dict,
             from_force=True,
+            expected_epoch=epoch,
             priority=force.priority,
             silent=force.silent,
+            ephemeral_context=force.ephemeral_context,
         )
         if not sent and session.pending_force is force:
             session.finish_force(persist_context=False)
@@ -1373,12 +1498,17 @@ class NeuroSdkServer:
         data_dict: dict[str, Any],
         *,
         from_force: bool,
+        expected_epoch: int,
         priority: str = "low",
         silent: bool = False,
+        ephemeral_context: bool = False,
     ) -> bool:
-        """Send an ``action`` if the owner is live, the single slot is free, and the action is still registered."""
+        """Send an ``action`` if owner/epoch match, the single slot is free, and the action is still registered."""
         ws = self._game_owners.get(session.game)
         if ws is None or self.sessions.get(session.game) is not session or session.in_flight is not None:
+            return False
+        if session.epoch != expected_epoch:
+            self.stats["actions_dropped_stale_epoch"] += 1
             return False
 
         # Re-check at send time that the action was not unregistered or changed incompatibly during inference.
@@ -1386,7 +1516,11 @@ class NeuroSdkServer:
         if current_spec is None:
             self.stats["actions_dropped_unregistered"] += 1
             return False
-        ok_still, _ = validate_action_data(current_spec.schema, data_dict)
+        ok_still, _ = validate_action_data(
+            current_spec.schema,
+            data_dict,
+            compiled_patterns=current_spec.compiled_patterns,
+        )
         if not ok_still:
             self.stats["actions_dropped_unregistered"] += 1
             return False
@@ -1401,6 +1535,7 @@ class NeuroSdkServer:
             timeout_sec=timeout,
             priority=priority,
             silent=silent,
+            ephemeral_context=ephemeral_context,
         )
         if item is None:
             return False
@@ -1485,6 +1620,7 @@ class NeuroSdkServer:
                         or session.in_flight is not None
                     ):
                         continue
+                    epoch = session.epoch
                     picked = await self._decide_and_validate(
                         session,
                         state=None,
@@ -1492,12 +1628,21 @@ class NeuroSdkServer:
                         candidate_names=tuple(session.actions.keys()),
                         last_failure=session.last_failure,
                     )
+                    if picked is not None and session.epoch != epoch:
+                        self.stats["actions_dropped_stale_epoch"] += 1
+                        continue
                     if (
                         picked is not None
                         and session.pending_force is None
                         and session.in_flight is None
                     ):
                         spec, data_dict = picked
-                        await self._send_action(session, spec, data_dict, from_force=False)
+                        await self._send_action(
+                            session,
+                            spec,
+                            data_dict,
+                            from_force=False,
+                            expected_epoch=epoch,
+                        )
         except asyncio.CancelledError:
             return
