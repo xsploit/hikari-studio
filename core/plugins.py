@@ -61,6 +61,7 @@ class GameIntegrationPlugin(StudioPlugin):
         self.studio: Any = None
         self.hooks: HookRegistry | None = None
         self._running: bool = False
+        self._stop_needed: bool = False
         self._lifecycle_lock: asyncio.Lock | None = None
         self._lifecycle_tasks: set[asyncio.Task[Any]] = set()
         self.last_lifecycle_error: str = ""
@@ -101,24 +102,41 @@ class GameIntegrationPlugin(StudioPlugin):
         self.studio = ctx
         self.hooks = hooks
         self._running = False
+        self._stop_needed = False
         self._lifecycle_lock = None
         self._lifecycle_tasks.clear()
         self.last_lifecycle_error = ""
         hooks.register(self.id, "on_studio_start", self._on_studio_start)
-        hooks.register(self.id, "on_studio_stop", self._on_studio_stop)
+        hooks.register(self.id, "on_studio_stop", self._on_studio_stop, run_when_disabled=True)
         hooks.register(self.id, "on_prompt_context", self._on_prompt_context)
         self.on_register(hooks, ctx)
 
     def on_register(self, hooks: HookRegistry, ctx: Any) -> None:
         """Optional hook for subclasses to initialize state or bind extra hooks."""
 
+    def needs_restart(self) -> bool:
+        """Return True when live settings require restarting an already-running integration."""
+        return False
+
+    def status(self) -> dict[str, Any]:
+        """Return lightweight runtime status exposed via ``PluginManager.list_metadata()``."""
+        return {
+            "running": self._running,
+            "lastError": self.last_lifecycle_error,
+        }
+
     async def _reconcile_lifecycle(self) -> None:
-        """Reconcile running state against ``enabled`` and ``hooks.studio_started`` under one lock."""
+        """Reconcile running state against ``enabled``, ``studio_started``, and ``needs_restart``."""
         async with self._get_lifecycle_lock():
             should_run = bool(
                 self.enabled and self.hooks is not None and self.hooks.studio_started
             )
+            if should_run and self._running and self.needs_restart():
+                await self.stop()
+                self._running = False
+                self._stop_needed = False
             if should_run and not self._running:
+                self._stop_needed = True
                 try:
                     await self.start()
                 except Exception as exc:
@@ -127,9 +145,10 @@ class GameIntegrationPlugin(StudioPlugin):
                     raise
                 self._running = True
                 self.last_lifecycle_error = ""
-            elif not should_run and self._running:
-                self._running = False
+            elif not should_run and (self._running or self._stop_needed):
                 await self.stop()
+                self._running = False
+                self._stop_needed = False
 
     async def _on_studio_start(self, _ctx: Any = None, _data: Any = None) -> None:
         await self._reconcile_lifecycle()
@@ -265,8 +284,9 @@ class PluginManager:
         }
 
     def list_metadata(self) -> list[dict[str, Any]]:
-        return [
-            {
+        out: list[dict[str, Any]] = []
+        for p in self.plugins.values():
+            entry: dict[str, Any] = {
                 "id": p.id,
                 "name": p.name,
                 "version": p.version,
@@ -274,5 +294,12 @@ class PluginManager:
                 "enabled": p.enabled,
                 "settings": dict(p.settings),
             }
-            for p in self.plugins.values()
-        ]
+            status_fn = getattr(p, "status", None)
+            if callable(status_fn):
+                st = status_fn()
+                if isinstance(st, dict):
+                    entry["status"] = st
+                    if st.get("lastError"):
+                        entry["lastError"] = str(st["lastError"])
+            out.append(entry)
+        return out

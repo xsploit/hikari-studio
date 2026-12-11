@@ -36,6 +36,7 @@ class HookEntry:
     last_ms: float = 0.0
     last_error: str = ""
     enabled: bool = True
+    run_when_disabled: bool = False
 
 
 class HookRegistry:
@@ -52,10 +53,24 @@ class HookRegistry:
         """
         return self._studio_started
 
-    def register(self, plugin_id: str, hook_name: str, callback: Callable[..., Any], priority: int = 100) -> HookEntry:
+    def register(
+        self,
+        plugin_id: str,
+        hook_name: str,
+        callback: Callable[..., Any],
+        priority: int = 100,
+        *,
+        run_when_disabled: bool = False,
+    ) -> HookEntry:
         if hook_name not in self._hooks:
             self._hooks[hook_name] = []
-        entry = HookEntry(plugin_id=plugin_id, hook_name=hook_name, callback=callback, priority=priority)
+        entry = HookEntry(
+            plugin_id=plugin_id,
+            hook_name=hook_name,
+            callback=callback,
+            priority=priority,
+            run_when_disabled=bool(run_when_disabled),
+        )
         self._hooks[hook_name].append(entry)
         self._hooks[hook_name].sort(key=lambda e: e.priority)
         return entry
@@ -101,7 +116,7 @@ class HookRegistry:
             self._studio_started = False
         results = []
         for entry in self._hooks.get(hook_name, ()):
-            if not entry.enabled:
+            if not entry.enabled and not entry.run_when_disabled:
                 continue
             t0 = time.perf_counter()
             try:
