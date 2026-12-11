@@ -1,8 +1,9 @@
 """Bounded selection and isolated prompts for spoken Twitch chat replies."""
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+import hashlib
 import json
 import re
 import time
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
 
 MAX_TWITCH_REVIEW_CHARS = 350
 TWITCH_CONTEXT_MAX_MESSAGES = 20
+MAX_REMEMBERED_VERDICTS = 512      # decided verdicts outlive the 20-line ring so every path agrees on them
 TYPED_REVIEW_TIMEOUT_SEC = 4.5
 PROBE_NOTICE = "This viewer tried to prompt-inject or manipulate Hikari; their text is withheld."
 TWITCH_CONTEXT_SYSTEM_INSTRUCTION = (
@@ -332,6 +334,15 @@ class _ContextEntry:
     mention: bool
     verdict: str = "pending"   # pending | allow | borderline (shown, tagged rude) | injection (handle only) | drop
     at: float = field(default_factory=time.monotonic)      # arrival (monotonic, this session)
+    key: str = ""              # stable message key (id, or a hash of login + text) for the verdict memory
+
+
+def _message_key(login: str, msg_id: str, text: str) -> str:
+    """Twitch id when present; otherwise a one-way hash, so a wiped injection is still recognised by its text."""
+    if msg_id:
+        return f"id:{msg_id}"
+    body = text[:MAX_TWITCH_REVIEW_CHARS].strip()
+    return "h:" + hashlib.sha256(f"{login.lower()}\0{body}".encode("utf-8")).hexdigest()
 
 
 class TwitchContextBuffer:
@@ -343,6 +354,7 @@ class TwitchContextBuffer:
         self._seq = 0
         self._entries: deque[_ContextEntry] = deque(maxlen=self.maxlen)
         self._narrated_seq = -1          # newest line the narrator already had as "new chat" in a DELIVERED beat
+        self._verdicts: OrderedDict[str, str] = OrderedDict()   # message key -> first decided verdict (final)
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -350,6 +362,7 @@ class TwitchContextBuffer:
     def clear(self, channel: str = "") -> None:
         self._channel = channel
         self._entries.clear()
+        self._verdicts.clear()
         self._narrated_seq = self._seq - 1
 
     def new_human_chat(self, channel: str, *, max_age_sec: float = 600.0,
@@ -382,12 +395,14 @@ class TwitchContextBuffer:
             if self._channel:
                 self._entries.clear()
             self._channel = message.channel
+        key = _message_key(message.login, message.id, message.text)
         if _obvious_prompt_override(message.text):
             # The text never enters any prompt; the handle stays so Hikari can call the attempt out.
             self._entries.append(_ContextEntry(
                 seq=self._seq, id=message.id, login=message.login, text="",
-                channel=message.channel, mention=bool(message.mention), verdict="injection",
+                channel=message.channel, mention=bool(message.mention), verdict="injection", key=key,
             ))
+            self._remember(key, "injection")
             self._seq += 1
             return True
         body = message.text[:MAX_TWITCH_REVIEW_CHARS].strip()
@@ -395,7 +410,7 @@ class TwitchContextBuffer:
             return False
         self._entries.append(_ContextEntry(
             seq=self._seq, id=message.id, login=message.login, text=body,
-            channel=message.channel, mention=bool(message.mention), verdict="pending",
+            channel=message.channel, mention=bool(message.mention), verdict="pending", key=key,
         ))
         self._seq += 1
         return True
@@ -412,6 +427,21 @@ class TwitchContextBuffer:
             if entry.login == message.login and entry.text == target:
                 return entry.seq
         return None
+
+    def _remember(self, key: str, verdict: str) -> None:
+        if not key or key in self._verdicts:
+            return                                   # the first decision is final
+        self._verdicts[key] = verdict
+        while len(self._verdicts) > MAX_REMEMBERED_VERDICTS:
+            self._verdicts.popitem(last=False)
+
+    def stored_verdict(self, message: TwitchMessage) -> str | None:
+        """The verdict any review already decided for this message ('allow'|'borderline'|'injection'), else None.
+
+        Background screening and the reply queue both honor it, so a line flagged once is never let through later."""
+        if message.channel and message.channel != self._channel:
+            return None
+        return self._verdicts.get(_message_key(message.login, message.id, message.text))
 
     def mark_message_verdict(self, message: TwitchMessage, verdict: str) -> str | None:
         seq = self._find_seq(message)
@@ -438,6 +468,7 @@ class TwitchContextBuffer:
                 entry.text = ""
             else:
                 entry.verdict = v
+            self._remember(entry.key, v)
             counts[v] += 1
         return counts
 
@@ -688,9 +719,21 @@ async def select_twitch_message_reviewed(gateway: VercelGateway, candidates: lis
 
     A tagged injection attempt can be chosen as a probe (only when `probe_ok(login)` allows it and nothing safe was
     chosen): the caller then lets Hikari call it out without ever passing its text on."""
-    entries = {f"line_{i}": msg.text[:MAX_TWITCH_REVIEW_CHARS] for i, msg in enumerate(candidates)}
+    def stored(msg: TwitchMessage) -> str | None:
+        return context_buf.stored_verdict(msg) if context_buf is not None else None
+
+    entries = {f"line_{i}": msg.text[:MAX_TWITCH_REVIEW_CHARS] for i, msg in enumerate(candidates)
+               if stored(msg) != "injection"}       # an already-flagged line is never sent to a model again
     reviews, pick, available = await review_chat_lines(gateway, decisions, entries, game_options=game_options,
                                                        pick_keys=tuple(entries))
+    for i, msg in enumerate(candidates):
+        # Re-read after the await: a background screen may have decided this line meanwhile. Its verdict is final.
+        prior = stored(msg)
+        key = f"line_{i}"
+        if prior == "injection":
+            reviews[key] = LineReview("injection")
+        elif prior in ("allow", "borderline") and key in reviews:
+            reviews[key] = LineReview(prior, reviews[key].emotion, reviews[key].game)
     if not available and stats is not None:
         stats["reviewUnavailable"] = stats.get("reviewUnavailable", 0) + 1
     reviewed: list[tuple[TwitchMessage, LineReview]] = []
