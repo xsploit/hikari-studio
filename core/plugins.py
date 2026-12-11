@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import math
 from pathlib import Path
-from typing import Any
+import time
+from typing import Any, Awaitable
 
 from .events import HookRegistry
 from .game_events import effective_speak
@@ -52,6 +54,7 @@ class GameIntegrationPlugin(StudioPlugin):
 
     is_abstract: bool = True
     default_enabled: bool = False
+    DEFAULT_COMMENTARY_TTL_SEC: float = 45.0
 
     def __init__(self) -> None:
         super().__init__()
@@ -60,11 +63,38 @@ class GameIntegrationPlugin(StudioPlugin):
         self._running: bool = False
         self._lifecycle_lock: asyncio.Lock | None = None
         self._lifecycle_tasks: set[asyncio.Task[Any]] = set()
+        self.last_lifecycle_error: str = ""
 
     def _get_lifecycle_lock(self) -> asyncio.Lock:
         if self._lifecycle_lock is None:
             self._lifecycle_lock = asyncio.Lock()
         return self._lifecycle_lock
+
+    def _observe_lifecycle_task(self, task: asyncio.Task[Any]) -> None:
+        """Detach completed lifecycle tasks and surface any unexpected failures."""
+        self._lifecycle_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self.last_lifecycle_error = f"{exc.__class__.__name__}: {exc}"
+            print(
+                f"[Hikari Studio] Game integration '{self.id}' lifecycle error: {self.last_lifecycle_error}",
+                flush=True,
+            )
+
+    def schedule_lifecycle(self, coro: Awaitable[Any]) -> asyncio.Task[Any] | None:
+        """Schedule serialized lifecycle work (live toggle, restart) with failure observation."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if hasattr(coro, "close"):
+                coro.close()  # type: ignore[union-attr]
+            return None
+        task = loop.create_task(coro)
+        self._lifecycle_tasks.add(task)
+        task.add_done_callback(self._observe_lifecycle_task)
+        return task
 
     def register(self, hooks: HookRegistry, ctx: Any) -> None:
         """Bind Studio lifecycle and prompt-context hooks, then invoke ``on_register``."""
@@ -72,6 +102,8 @@ class GameIntegrationPlugin(StudioPlugin):
         self.hooks = hooks
         self._running = False
         self._lifecycle_lock = None
+        self._lifecycle_tasks.clear()
+        self.last_lifecycle_error = ""
         hooks.register(self.id, "on_studio_start", self._on_studio_start)
         hooks.register(self.id, "on_studio_stop", self._on_studio_stop)
         hooks.register(self.id, "on_prompt_context", self._on_prompt_context)
@@ -80,30 +112,42 @@ class GameIntegrationPlugin(StudioPlugin):
     def on_register(self, hooks: HookRegistry, ctx: Any) -> None:
         """Optional hook for subclasses to initialize state or bind extra hooks."""
 
-    async def _on_studio_start(self, _ctx: Any = None, _data: Any = None) -> None:
+    async def _reconcile_lifecycle(self) -> None:
+        """Reconcile running state against ``enabled`` and ``hooks.studio_started`` under one lock."""
         async with self._get_lifecycle_lock():
-            if self.enabled and not self._running:
-                await self.start()
+            should_run = bool(
+                self.enabled and self.hooks is not None and self.hooks.studio_started
+            )
+            if should_run and not self._running:
+                try:
+                    await self.start()
+                except Exception as exc:
+                    self._running = False
+                    self.last_lifecycle_error = f"{exc.__class__.__name__}: {exc}"
+                    raise
                 self._running = True
-
-    async def _on_studio_stop(self, _ctx: Any = None, _data: Any = None) -> None:
-        async with self._get_lifecycle_lock():
-            if self._running:
+                self.last_lifecycle_error = ""
+            elif not should_run and self._running:
                 self._running = False
                 await self.stop()
+
+    async def _on_studio_start(self, _ctx: Any = None, _data: Any = None) -> None:
+        await self._reconcile_lifecycle()
+
+    async def _on_studio_stop(self, _ctx: Any = None, _data: Any = None) -> None:
+        current = asyncio.current_task()
+        pending = [t for t in list(self._lifecycle_tasks) if t is not current and not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await self._reconcile_lifecycle()
 
     def on_enabled_changed(self) -> None:
         """Start or stop live when toggled after ``on_studio_start`` has already fired."""
         if self.hooks is None or not self.hooks.studio_started:
             return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        coro = self._on_studio_start() if self.enabled else self._on_studio_stop()
-        task = loop.create_task(coro)
-        self._lifecycle_tasks.add(task)
-        task.add_done_callback(self._lifecycle_tasks.discard)
+        self.schedule_lifecycle(self._reconcile_lifecycle())
 
     async def _on_prompt_context(self, _ctx: Any = None, _data: Any = None) -> str:
         if not self.enabled:
@@ -113,17 +157,31 @@ class GameIntegrationPlugin(StudioPlugin):
             result = await result
         return str(result or "")
 
-    def emit_game_event(self, event: dict[str, Any], *, enqueue: bool = True) -> bool:
+    def emit_game_event(
+        self,
+        event: dict[str, Any],
+        *,
+        enqueue: bool = True,
+        ttl_sec: float | None = None,
+    ) -> bool:
         """Broadcast a normalized game event to ``on_game_event`` hooks and, unless silent,
-        enqueue it on ``studio.enqueue_commentary``. Returns True iff commentary enqueued it."""
+        enqueue it on ``studio.enqueue_commentary`` with a monotonic ``expires_at`` deadline.
+
+        Returns True iff commentary enqueued it.
+        """
+        payload = dict(event)
+        if payload.get("expires_at") is None:
+            ttl = self.DEFAULT_COMMENTARY_TTL_SEC if ttl_sec is None else float(ttl_sec)
+            if math.isfinite(ttl) and ttl > 0.0:
+                payload["expires_at"] = time.monotonic() + ttl
         if self.hooks is not None:
-            self.hooks.emit_sync("on_game_event", self.studio, event)
-        if not enqueue or effective_speak(event) == "silent":
+            self.hooks.emit_sync("on_game_event", self.studio, payload)
+        if not enqueue or effective_speak(payload) == "silent":
             return False
         enqueue_fn = getattr(self.studio, "enqueue_commentary", None)
         if not callable(enqueue_fn):
             return False
-        return bool(enqueue_fn(event))
+        return bool(enqueue_fn(payload))
 
     async def start(self) -> None:
         """Start the game integration (open sockets, servers, or background loops)."""

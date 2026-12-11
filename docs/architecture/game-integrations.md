@@ -40,5 +40,7 @@ provides three small, game-agnostic extension points:
   already running without starting prematurely during discovery.
 - **`GameIntegrationPlugin` (`core/plugins.py`)**: abstract `StudioPlugin` base class (`is_abstract = True`,
   skipped by auto-discovery) with `default_enabled = False`, automatic `on_studio_start` / `on_studio_stop` /
-  `on_prompt_context` wiring, live toggle handling, `emit_game_event(...)`, and uniform `start()`, `stop()`,
-  `describe()`, and `decide(...)` extension points.
+  `on_prompt_context` wiring, lock-reconciled live toggle handling with task-error observation,
+  `emit_game_event(..., ttl_sec=...)` (which stamps a default monotonic `expires_at` deadline when none is
+  provided so Studio's commentary drain accepts the event), and uniform `start()`, `stop()`, `describe()`,
+  and `decide(...)` extension points.
