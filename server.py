@@ -635,6 +635,9 @@ def _split_spoken_text(text: str, frac: float) -> tuple[str, str]:
     return " ".join(words[:cut]), " ".join(words[cut:])
 
 
+VOICE_EVENTS = ("speech", "pcm_start", "pcm_chunk", "pcm_end")    # what an OBS voice source plays
+
+
 class SegmentPlayer:
     """Plays one reply's sentences back to back as Fish TTS finishes each one, so her voice starts with
     sentence 1 instead of after the whole reply is synthesized. Each segment is a normal `speech` event
@@ -1937,11 +1940,23 @@ class StudioRuntime:
             self.detach_viewer(ws)
         return [self.attach_viewer(ws) for ws in list(self.ws_clients) if ws is not exclude]
 
+    def _public_voice(self, payload: dict[str, Any], prov: Provenance | None) -> bool:
+        """May this event reach an OBS voice source? Only a voice event (a WAV `speech`, the live raw-PCM phrase
+        events) that PublicSink.voice lets through - a live public turn. Nothing else decides it."""
+        kind = payload.get("type")
+        sink = getattr(self, "sink", None)
+        return (kind in VOICE_EVENTS and (kind != "speech" or bool(payload.get("audioUrl")))
+                and sink is not None and sink.voice(prov, payload))
+
     def send_json(self, ws: Any, payload: dict[str, Any]) -> bool:
-        """Ordered message to ONE viewer through its bounded lane (never a second concurrent write on its socket)."""
+        """Ordered message to ONE viewer through its bounded lane (never a second concurrent write on its socket).
+        No provenance here, so a stage-only (OBS) socket never gets a voice event this way."""
         if ws not in self.ws_clients:
             return False
-        return self.attach_viewer(ws).offer_reliable(json.dumps(payload))
+        ch = self.attach_viewer(ws)
+        if ch.stage_only and payload.get("type") in VOICE_EVENTS:
+            return False
+        return ch.offer_reliable(json.dumps(payload))
 
     async def broadcast_json(self, payload: dict[str, Any], exclude: Any = None, *,
                              prov: Provenance | None = None) -> None:
@@ -1951,12 +1966,7 @@ class StudioRuntime:
         kind = payload.get("type")
         obs_update = kind in ("config_sync", "model_changed")
         stage_update = obs_update or kind in ("state", "profiles")
-        # The OBS voice gets a voice event (a WAV `speech`, the live raw-PCM phrase events) only when PublicSink says
-        # so: a live public turn's provenance. Nothing else decides it.
-        sink = getattr(self, "sink", None)
-        public_voice = (((kind == "speech" and bool(payload.get("audioUrl"))) or kind in ("pcm_start", "pcm_chunk",
-                                                                                         "pcm_end"))
-                        and sink is not None and sink.voice(prov, payload))
+        public_voice = self._public_voice(payload, prov)
         lanes = [ch for ch in self._viewer_lanes(exclude)
                  if obs_update or not ch.stage_only or (ch.obs_voice and (public_voice or kind == "interrupt"))]
         if not lanes:
