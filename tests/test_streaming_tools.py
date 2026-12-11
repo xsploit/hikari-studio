@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock, patch
 import zipfile
 
 STREAMING = Path(__file__).resolve().parent.parent / "scripts" / "streaming"
@@ -55,18 +56,41 @@ class WatchdogTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "install_omnibot_adapters"):
             game_watchdog.Match(27999, self.root / "state", omnibot=self.root / "omni-bot", install=self.install)
 
-    def test_match_writes_isolated_server_config_and_telemetry(self):
-        self.maps(["goldrush", "oasis"])
+    def make_match(self, *maps):
+        self.maps(maps)
         scripts = self.root / "omni-bot" / "et" / "scripts"
         scripts.mkdir(parents=True)
         (scripts / "hikari_game_plugin.gm").write_text("", encoding="ascii")
-        match = game_watchdog.Match(27999, self.root / "state", omnibot=self.root / "omni-bot",
-                                    install=self.install)
+        return game_watchdog.Match(27999, self.root / "state", omnibot=self.root / "omni-bot",
+                                   install=self.install)
+
+    def test_match_writes_isolated_server_config_and_telemetry(self):
+        match = self.make_match("goldrush", "oasis")
         config = match.config.read_text(encoding="ascii")
         self.assertIn('set match_goldrush "map goldrush ; set nextmap vstr match_oasis"', config)
         self.assertIn('set match_oasis "map oasis ; set nextmap vstr match_goldrush"', config)
         self.assertIn(match.secret, config)
         self.assertIn("HIKARI_EVENT", match.telemetry.read_text(encoding="utf-8"))
+
+    @patch.object(game_watchdog, "status", return_value=None)
+    def test_repeated_radar_failure_advances_even_before_startup_is_visible(self, _status):
+        match = self.make_match("goldrush", "radar", "fueldump")
+        with patch.object(match, "spawn", return_value=Mock(poll=Mock(return_value=11))) as spawn:
+            match.launch_server("radar")
+            self.assertEqual(match.tick()["phase"], "restarting")
+            self.assertEqual(match.tick()["phase"], "restarting")
+        self.assertEqual([call.args[1][-1] for call in spawn.call_args_list],
+                         ["radar", "radar", "fueldump"])
+
+    @patch.object(game_watchdog, "status", return_value=None)
+    def test_intermission_crash_advances_without_repeating_the_completed_map(self, _status):
+        match = self.make_match("goldrush", "radar", "fueldump")
+        with patch.object(match, "spawn", return_value=Mock(poll=Mock(return_value=11))) as spawn:
+            match.launch_server("radar")
+            match.map = "radar"
+            match.intermission_since = time.monotonic()
+            self.assertEqual(match.tick()["phase"], "restarting")
+        self.assertEqual([call.args[1][-1] for call in spawn.call_args_list], ["radar", "fueldump"])
 
     def test_telemetry_needs_current_map_and_fresh_samples(self):
         match = object.__new__(game_watchdog.Match)

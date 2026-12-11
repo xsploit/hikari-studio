@@ -119,6 +119,7 @@ class Match:
         self.server_log = legacy / "etconsole.log"
         self.ready = self.state_dir / "game-ready.json"
         self.server = self.observer = None
+        self.retried_map = None
         self.secret = secrets.token_hex(16)
         self.rotation = installed_rotation(self.install, self.omnibot / "et" / "nav")
         self.next_of = dict(zip(self.rotation, self.rotation[1:] + self.rotation[:1]))
@@ -142,8 +143,8 @@ class Match:
         return child
 
     def launch_server(self, start=None):
-        # After a crash the rotation resumes on the map that was running (never a special reset to the first map).
         start = start if start in self.next_of else self.rotation[0]
+        self.starting_map = start
         terminate(self.observer)
         terminate(self.server)
         if status(self.port) is not None:
@@ -240,26 +241,39 @@ class Match:
             if now - self.last_observer_launch > (60 if self.in_transition(now) else 25):
                 self.launch_observer()
 
+    def recover_server(self, reason):
+        current = self.map if self.map in self.next_of else self.starting_map
+        following = self.next_of[current]
+        if following != current and (self.intermission_since is not None or self.retried_map == current):
+            print(f"{reason} on {current}; advancing rotation to {following}", flush=True)
+            self.retried_map = None
+            self.launch_server(following)
+        else:
+            print(f"{reason} on {current}; restarting {current}", flush=True)
+            self.retried_map = current
+            self.launch_server(current)
+        return self.report(False, "restarting")
+
     def tick(self):
         now = time.monotonic()
-        if self.server.poll() is not None:
-            resume = self.map
-            print(f"game server exited (code {self.server.poll()}); resuming rotation at {resume}", flush=True)
-            self.launch_server(resume)
-            return self.report(False, "restarting")
+        exit_code = self.server.poll()
+        if exit_code is not None:
+            return self.recover_server(f"game server exited (code {exit_code})")
         current = status(self.port)
         if not current or current[0].get("sv_hostname") != HOSTNAME:
             if self.in_transition(now):          # a map load briefly stops answering getstatus
                 self.keep_observer(now, None)
                 return self.report(self.observer_alive(), "transition")
             if now - self.server_started > 25 and now - self.last_steady > TRANSITION_HOLD:
-                self.launch_server(self.map)
+                return self.recover_server("game server stopped answering")
             return self.report(False, "starting")
         fields, names, count = current
         mapname = fields.get("mapname", "").lower()
         if mapname != self.map:
             if self.map is not None:             # native rotation (or an off-list load): clients reconnect now
                 self.map_changes += 1
+                if mapname in self.next_of:
+                    self.retried_map = None
                 self.transition_until = max(self.transition_until, now + 60)
                 print(f"map changed {self.map} -> {mapname}", flush=True)
             self.map, self.map_since, self.armed_for = mapname, now, None
