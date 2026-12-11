@@ -319,6 +319,9 @@ class EtLegacyGamePlugin(StudioPlugin):
     _voice_gate: VoiceGate | None = None   # rate-limit + dedupe for incoming voice/announcer speech
     _callout_at: dict[str, float] | None = None
     _last_refusal_emit: tuple[str, str, float] | None = None
+    _seen_voice: set[tuple[int, str, str, str]] | None = None
+    _seen_announces: set[tuple[int, str, str]] | None = None
+    _last_action_ack: dict | None = None
     default_settings = {
         "controller": "observe",
         "gameModel": "",
@@ -516,8 +519,8 @@ class EtLegacyGamePlugin(StudioPlugin):
 
     def _reset_tactical_state(self) -> None:
         self._seen_tactical_combat.clear()
-        self._seen_voice.clear()
-        self._seen_announces.clear()
+        self._seen_voice_set().clear()
+        self._seen_announces_set().clear()
         self._gate().reset()
         self._callouts_map().clear()
         self._last_refusal_emit = None
@@ -915,34 +918,40 @@ class EtLegacyGamePlugin(StudioPlugin):
 
     def _process_speech_events(self, curr: dict, *, now: float | None = None) -> None:
         """Turn new telemetry voice/announcer lines into rate-limited, deduped speech events."""
+        announces = curr.get("recent_announces") or ()
+        voices = curr.get("recent_voice") or ()
+        if not announces and not voices:
+            return
         ts = time.monotonic() if now is None else now
         options = curr.get("options") or {}
         curr_obj = objective_label(curr.get("current_goal"), options) if curr.get("current_goal") else None
         plan_obj = objective_label(curr.get("preferred_goal"), options) if curr.get("preferred_goal") else None
         gate = self._gate()
+        seen_announces = self._seen_announces_set()
+        seen_voice = self._seen_voice_set()
 
-        for item in curr.get("recent_announces") or ():
+        for item in announces:
             key = (int(item.get("match_time_ms") or 0), str(item.get("kind") or ""), str(item.get("text") or ""))
-            if key in self._seen_announces:
+            if key in seen_announces:
                 continue
-            self._seen_announces.add(key)
+            seen_announces.add(key)
             intent = classify_announce(item, current_objective=curr_obj, planned_objective=plan_obj)
             if intent is not None and gate.allow(intent, ts):
                 self._emit_speech_event(intent, curr)
-        if len(self._seen_announces) > 64:
-            self._seen_announces = set(sorted(self._seen_announces)[-32:])
+        if len(seen_announces) > 64:
+            self._seen_announces = set(sorted(seen_announces)[-32:])
 
-        for item in curr.get("recent_voice") or ():
+        for item in voices:
             key = (int(item.get("match_time_ms") or 0), str(item.get("speaker") or ""),
                    str(item.get("macro") or ""), str(item.get("text") or ""))
-            if key in self._seen_voice:
+            if key in seen_voice:
                 continue
-            self._seen_voice.add(key)
+            seen_voice.add(key)
             intent = classify_voice(item, player_team=curr.get("team"), player_class=curr.get("class"))
             if intent is not None and gate.allow(intent, ts):
                 self._emit_speech_event(intent, curr)
-        if len(self._seen_voice) > 64:
-            self._seen_voice = set(sorted(self._seen_voice)[-32:])
+        if len(seen_voice) > 64:
+            self._seen_voice = set(sorted(seen_voice)[-32:])
 
     def _maybe_quiet_beat(self, now: float | None = None) -> bool:
         """Dead air: no Auto Yapper cue was queued and nothing was narrated for entertainQuietBeatSec (never less
@@ -996,17 +1005,17 @@ class EtLegacyGamePlugin(StudioPlugin):
             for item in curr.get("recent_combat") or ():
                 self._seen_combat.add(_combat_key(item))
             for item in curr.get("recent_announces") or ():
-                self._seen_announces.add((int(item.get("match_time_ms") or 0),
-                                          str(item.get("kind") or ""), str(item.get("text") or "")))
+                self._seen_announces_set().add((int(item.get("match_time_ms") or 0),
+                                                str(item.get("kind") or ""), str(item.get("text") or "")))
             for item in curr.get("recent_voice") or ():
-                self._seen_voice.add((int(item.get("match_time_ms") or 0), str(item.get("speaker") or ""),
-                                      str(item.get("macro") or ""), str(item.get("text") or "")))
+                self._seen_voice_set().add((int(item.get("match_time_ms") or 0), str(item.get("speaker") or ""),
+                                            str(item.get("macro") or ""), str(item.get("text") or "")))
             return
         # 0) Map rotation reset
         if prev.get("map_id") and curr.get("map_id") and prev["map_id"] != curr["map_id"]:
             self._seen_combat.clear()
-            self._seen_voice.clear()
-            self._seen_announces.clear()
+            self._seen_voice_set().clear()
+            self._seen_announces_set().clear()
             self._gate().reset()
             self._callouts_map().clear()
             self._last_refusal_emit = None
@@ -1125,6 +1134,16 @@ class EtLegacyGamePlugin(StudioPlugin):
         if self._callout_at is None:
             self._callout_at = {}
         return self._callout_at
+
+    def _seen_voice_set(self) -> set[tuple[int, str, str, str]]:
+        if self._seen_voice is None:
+            self._seen_voice = set()
+        return self._seen_voice
+
+    def _seen_announces_set(self) -> set[tuple[int, str, str]]:
+        if self._seen_announces is None:
+            self._seen_announces = set()
+        return self._seen_announces
 
     def _record_obituary(self, item: dict) -> CombatResult:
         """One recent_combat entry -> the generic tracker. Engine bookkeeping deaths (team switch) count nothing."""
