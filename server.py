@@ -2754,12 +2754,13 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             return bool(text and text.strip()) and not obvious_prompt_override(text)
         return bool(await asyncio.wait_for(approve_twitch_reply(runtime.ai.gateway, runtime.decisions, text), timeout))
 
-    def _public_phrase_gate(timeout: float, precheck: Any = None) -> Any:
+    def _public_phrase_gate(timeout: float, precheck: Any = None, recheck: Any = None) -> Any:
         """Outbound screen for streamed public speech (FishTtsStreamer.speak_stream `phrase_gate`). Each call asks
         the existing approve_twitch_reply reviewer about EVERYTHING said so far plus the new phrases, exactly as Fish
         will receive them (so the final call reviews the whole reply, like the old whole-reply guard). `precheck`
-        (async, (said_so_far, phrases) -> bool) runs first, without a model call (freshness / dedupe). Any False, timeout or error
-        blocks the batch and the rest of the reply."""
+        (async, (said_so_far, phrases) -> bool) runs first, without a model call (freshness / dedupe). `recheck` (sync,
+        () -> bool) runs again after the review returns, because the world can change during that model call (an event
+        expires, a viewer mention lands). Any False, timeout or error blocks the batch and the rest of the reply."""
         said: list[str] = []
 
         async def gate(phrases: list[str]) -> bool:
@@ -2772,6 +2773,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 ok = False
             if not ok:
                 twitch_stats["outboundBlocked"] += 1
+                return False
+            if recheck is not None and not recheck():
                 return False
             said.extend(phrases)
             return True
@@ -3107,10 +3110,16 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 health_before.update(before)
             return True
 
+        def recheck() -> bool:
+            """After the outbound review: nothing heard yet means a viewer reply / now-stale event still goes first."""
+            if owner.barged or not _commentary_audience_ok(event):
+                return False
+            return bool(player._audible or not (twitch_replies.has_pending() or not _commentary_prep_valid(owner, event)))
+
         fish_model = str(event.get("fish_model") or "").strip() or None
         gen = runtime.ai.generate_reply_with_voice(
             "", None, on_segment=player.push_pcm, on_stream=player.push_stream, ephemeral=True,
-            phrase_gate=_public_phrase_gate(10.0, precheck), messages=msgs, lane="commentary", fish_model=fish_model)
+            phrase_gate=_public_phrase_gate(10.0, precheck, recheck), messages=msgs, lane="commentary", fish_model=fish_model)
         ok, res = await _barge_guard(owner, asyncio.wait_for(gen, 90.0))
         if not ok or not isinstance(res, tuple) or not res[0] or player._cancelled:
             player.cancel()

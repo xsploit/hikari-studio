@@ -534,5 +534,43 @@ class CommentaryPreAudioTests(AppCase):
         self.assertTrue(await wait_for(lambda: rt.onair_lines and rt.onair_lines[0][0] == "commentary"))
 
 
+class CommentaryReviewWindowTests(AppCase):
+    """The outbound review (a model call) runs between the narrator's pre-audio checks and its first audio. Anything
+    that changes while the review is in flight must still be honoured before a single sound is made."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.ai.public_voice_inline = True
+        self.rt.config.data["ai"]["twitchOutputReview"] = True     # the model review is the window under test
+
+    async def test_beat_that_expires_during_review_is_never_heard(self):
+        self.ai.review_delay = 0.8
+        self.assertTrue(self.rt.enqueue_commentary(beat(expires_at=time.monotonic() + 0.4)))
+        self.assertTrue(await wait_for(lambda: [g for g in self.ai.generations if g[0] == "commentary"]))
+        self.assertTrue(await wait_for(lambda: self.rt.commentary_status()["phase"] == "idle", 6.0))
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.rt.speeches(), [])
+        self.assertEqual(self.rt.onair_lines, [])
+
+    async def test_viewer_mention_during_review_goes_first(self):
+        rt = self.rt
+        asked = asyncio.Event()
+        orig = self.ai._complete
+
+        async def complete(messages, **kw):
+            if "Ooh, the tank" in json.dumps(messages) and not asked.is_set():
+                asked.set()
+                await self.callback(mention("what's up?", 7))
+                await asyncio.sleep(0.05)
+            return await orig(messages, **kw)
+        self.ai.gateway.complete.side_effect = complete
+        self.assertTrue(rt.enqueue_commentary(beat()))
+        self.assertTrue(await wait_for(lambda: ("twitch", "Streamed viewer reply.") in rt.speeches(), 8.0),
+                        rt.speeches())
+        self.assertTrue(await self.idle())
+        self.assertTrue(asked.is_set())
+        self.assertNotIn("commentary", [src for src, _ in rt.speeches()])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
