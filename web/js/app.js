@@ -1088,10 +1088,10 @@ async function boot() {
   window.addEventListener('pagehide', cancelPtt);
   document.addEventListener('visibilitychange', syncVoiceFocus);
 
-  async function handleTranscript(r) {
+  async function handleTranscript(r, capture) {
     if (r && r.ok && r.text) {
       showSubtitle('you', r.text, 3.5);
-      await sendChatText(r.text);
+      await sendChatText(r.text, { capture });
     } else {
       showSubtitle('stt', r?.error || 'No speech detected.', 3.5);
     }
@@ -1102,11 +1102,20 @@ async function boot() {
     if (!ptt.settle(turn)) return;               // cancelled meanwhile (a call owns the mic now) or already done
     hostChatDispatches += 1;                     // keep host priority until the chat endpoint takes the correction
     try {
-      await handleTranscript(r);
+      await handleTranscript(r, turn.capture);
     } finally {
       hostChatDispatches -= 1;
       syncHostMic();
     }
+  }
+
+  /** A push-to-talk turn opens: the server stamps its mic NOW (POST /api/capture). The id goes with the transcript
+   *  to /api/chat, so the utterance keeps the audience it was spoken under - a socket reconnect never restamps it. */
+  function openPttTurn(release) {
+    const turn = ptt.open(release);
+    turn.capture = fetch('/api/capture', { method: 'POST' }).then((r) => r.json())
+      .then((d) => String(d?.captureId || '')).catch(() => '');
+    return turn;
   }
 
   /** The turn ends with a message instead of a transcript. */
@@ -1216,7 +1225,7 @@ async function boot() {
                    voiceGate: monitor?.gate, interruption: null };
     // Registered NOW - the mic tracks exist - not when the worklet has finished loading: a Fish call that starts
     // during the load releases this capture at once through the ledger.
-    live.turn = ptt.open(() => teardownLive(live));
+    live.turn = openPttTurn(() => teardownLive(live));
     if (monitor) monitor.live = live;
     else pttLive = live;
     try {
@@ -1361,7 +1370,7 @@ async function boot() {
     live.timer = setTimeout(() => transcribeCapture(live), PTT_FINAL_WAIT_MS);
   }
 
-  async function sendChatText(message, { includeScreen = false } = {}) {
+  async function sendChatText(message, { includeScreen = false, capture = null } = {}) {
     if (!message) return;
     if (store.fishCall.connected) {
       // Never bypass an active Drama 3 / Live 3 call to /api/chat (prevents overlapping TTS voice streams!).
@@ -1374,6 +1383,10 @@ async function boot() {
     btnVision.classList.toggle('busy', look);
     try {
       const payload = look ? { message, includeScreen: true } : { message };
+      if (capture) {                               // a transcript: private unless its capture was stamped on air
+        payload.voice = true;
+        payload.captureId = await capture;
+      }
       // Source "browser" = this page's own display picker: the server never captures the desktop in its place, so
       // a look at the screen can only use a frame sent from here (while the share is running).
       if ((store.config?.vision?.source || 'desktop') === 'browser' && store.config?.vision?.enabled !== false) {
@@ -1870,7 +1883,7 @@ async function boot() {
   function startRecorderPtt(stream, local) {
     const rec = { stream, recorder: new MediaRecorder(stream), chunks: [], budget: new RecorderBudget(),
                   timer: 0, abort: null, turn: null, local };
-    rec.turn = ptt.open(() => teardownRec(rec));
+    rec.turn = openPttTurn(() => teardownRec(rec));
     rec.turn.state = 'recording';
     pttRec = rec;
     rec.recorder.ondataavailable = (e) => {

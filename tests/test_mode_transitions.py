@@ -300,7 +300,9 @@ class ReviewedSeamTests(ModeCase):
         await asyncio.sleep(2.5)                                          # past every requeue backoff
         self.assertNotIn(("twitch", "Viewer reply here."), rt.speeches())
 
-    async def test_a_fallback_wav_that_is_only_queued_is_not_said_on_air_yet(self):
+    async def test_a_fallback_wav_is_remembered_when_it_actually_starts(self):
+        """Fish streamed nothing, so the reply goes out as a fallback WAV that is still loading when the turn ends:
+        not on the record while it is only queued - in the ledger and the co-host thread once it starts."""
         rt = self.rt
         ledger = real_ledger(self)
         await self.set_mode("stream")
@@ -325,6 +327,8 @@ class ReviewedSeamTests(ModeCase):
         self.assertEqual(ledger_rows(ledger), [])                         # queued, not aired: not on the record
         rt.lipsync.hold[held_wav[0]].set()
         self.assertTrue(await wait_for(lambda: any(m.get("source") == "cohost" for m in self.obs_speech())))
+        self.assertTrue(await wait_for(lambda: [r[2] for r in ledger_rows(ledger)] == ["Fallback co-host line."]),
+                        ledger_rows(ledger))
         seen: list[Any] = []
         orig_generate = self.ai.generate_reply
 
@@ -334,7 +338,7 @@ class ReviewedSeamTests(ModeCase):
         self.ai.public_voice_inline = False
         self.ai.synthesize_tts, self.ai.generate_reply = orig_synth, generate
         await (await self.client.post("/api/chat", json={"message": "and again"})).json()
-        self.assertNotIn("Fallback co-host line.", seen[0])             # nor in the co-host thread
+        self.assertIn("Fallback co-host line.", seen[0])                # and in the co-host thread
 
     async def test_a_time_sensitive_narration_never_blocks_its_own_second_phrase(self):
         """Auto must match integration: while the narrator's first WAV is still loading, its own queued segment
@@ -407,13 +411,11 @@ class ReviewedSeamTests(ModeCase):
         await asyncio.sleep(0.3)
         self.assertEqual(ledger_rows(ledger), [])
 
-    async def test_a_mention_queued_across_a_bounce_never_airs_even_if_the_queue_clear_was_lost(self):
-        """Privacy is held at the sink, not by Personal's queue clear: with that clear lost, a mention queued before
-        an Auto -> Personal -> Auto bounce still never reaches OBS - and it does not hold up the next mention."""
-        from test_voice_admission import write_wav
+    async def test_a_mention_waiting_in_auto_is_never_dropped_however_busy_chat_gets(self):
+        """Twitch chat is public whatever the mode: a mention that waits while she speaks is answered afterwards,
+        even after hundreds of chat lines arrived meanwhile."""
+        from test_voice_admission import chatter, write_wav
         rt = self.rt
-        session = self.intake.on_clear.__self__
-        session.clear_pending_replies = lambda: None                    # the clear is lost
         await self.set_mode("auto")
         normal_synth = self.ai.synthesize_tts
 
@@ -425,14 +427,91 @@ class ReviewedSeamTests(ModeCase):
         self.ai.synthesize_tts = normal_synth
         await self.callback(mention("first?", 36))
         self.assertTrue(rt.twitch_replies.has_pending())                 # waits for her
+        lines = [chatter(f"chat line {i}", 1000 + i) for i in range(600)]   # (alive, as a busy chat keeps them)
+        for line in lines:
+            await self.callback(line)
+        self.assertTrue(await wait_for(lambda: [m for m in self.obs_speech() if m.get("source") == "twitch"], 8.0),
+                        "the waiting mention was never answered")
+
+    async def test_twitch_chat_and_game_results_from_personal_are_public_context_later(self):
+        """The audience depends on the kind of source, not the mode it arrived in: a mention and a game result that
+        arrive in Personal are not voiced, but she may use them on air later (the mention as Twitch chat context, the
+        result in the narrator's finished-map block). The host's Personal words never."""
+        from test_voice_admission import beat
+        rt = self.rt
+        real_ledger(self)
+        rt.onair_block = server.StudioRuntime.onair_block.__get__(rt)
         await self.set_mode("personal")
+        data = await (await self.client.post("/api/chat", json={"message": "my plan HOSTWORD"})).json()
+        self.assertTrue(data["ok"], data)
+        await self.callback(mention("did you see that BOSSWORD fight?", 43))
+        rt.record_round_result("Axis won the map ROUNDWORD.")
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.obs_speech(), [])                          # nothing voiced in Personal
+        self.assertFalse(rt.twitch_replies.has_pending())
+        prompts: list[str] = []
+        reply = self.ai.generate_reply
+
+        async def seen(text, context, **kw):
+            prompts.append(repr(context) if kw.get("reply_guard") is not None else "")
+            return await reply(text, context, **kw)
+        self.ai.generate_reply = seen
         await self.set_mode("auto")
-        self.assertTrue(await wait_for(lambda: not rt.lipsync.is_speaking()))
-        await asyncio.sleep(1.0)                                         # the worker has tried it by now
-        self.assertEqual([m for m in self.obs_speech() if m.get("source") == "twitch"], [])
-        await self.callback(mention("second?", 37))
-        self.assertTrue(await wait_for(lambda: [m for m in self.obs_speech() if m.get("source") == "twitch"]),
-                        "a mention after the bounce never went on air")
+        await self.callback(mention("what did I miss?", 44))
+        self.assertTrue(await wait_for(lambda: [m for m in self.obs_speech() if m.get("source") == "twitch"]))
+        mark = len(self.ai.generations)
+        self.assertTrue(rt.enqueue_commentary(beat(min_interval_sec=0)))
+        self.assertTrue(await wait_for(lambda: any(lane == "commentary" for lane, _ in self.ai.generations[mark:])))
+        public = " ".join(prompts) + json.dumps([t for lane, t in self.ai.generations if lane == "commentary"])
+        self.assertIn("BOSSWORD", public)
+        self.assertIn("ROUNDWORD", public)
+        self.assertNotIn("HOSTWORD", public)
+        self.assertNotIn("Host reply here.", public)
+
+    async def test_with_tts_off_a_viewer_reply_is_remembered_as_in_integration(self):
+        """TTS off: the text is what the audience gets, so the reply joins the Twitch reply history and the ledger
+        (integration writes both)."""
+        rt = self.rt
+        ledger = real_ledger(self)
+        await self.set_mode("auto")
+        self.ai.cfg["ttsEnabled"] = False
+
+        async def no_tts(_text, emotion=None, **_kw):                    # as AICompanion does with TTS off
+            return None
+        self.ai.synthesize_tts = no_tts
+        await self.callback(mention("hello?", 41))
+        self.assertTrue(await wait_for(lambda: [r[2] for r in ledger_rows(ledger)] == ["Viewer reply here."]),
+                        ledger_rows(ledger))
+        session = self.intake.on_clear.__self__
+        self.assertTrue(any(reply == "Viewer reply here." for *_h, reply in session.public_history),
+                        list(session.public_history))
+        self.assertEqual(self.obs_speech(), [])                          # nothing audible went to OBS
+
+    async def test_a_phrase_with_no_audio_bytes_is_not_on_the_record(self):
+        """A streamed reply whose phrase started (pcm_start) but carried no audio bytes was not heard: not in the
+        ledger, not in the reply history."""
+        rt = self.rt
+        ledger = real_ledger(self)
+        await self.set_mode("auto")
+        self.ai.public_voice_inline = True
+
+        async def silent_stream(text, ctx, *, on_stream=None, phrase_gate=None, lane="chat", **_kw):
+            self.ai.generations.append((lane, text))
+            if not await phrase_gate(["Nothing to hear. "]):
+                return "", None
+
+            async def chunks():
+                yield b""
+            await on_stream(0, "Nothing to hear. ", 24000, chunks())
+            self.ai.last_turn = {"tts": {}}
+            return "Nothing to hear.", None
+        self.ai.generate_reply_with_voice = silent_stream
+        await self.callback(mention("hello?", 42))
+        self.assertTrue(await wait_for(lambda: any(m.get("type") == "pcm_start" for m in rt.obs.got)))
+        self.assertTrue(await wait_for(lambda: rt._chat_turn is None and rt._segment_player is None))
+        await asyncio.sleep(0.3)
+        self.assertEqual(ledger_rows(ledger), [])
+        self.assertEqual(list(self.intake.on_clear.__self__.public_history), [])
 
     async def test_a_mode_switch_that_stops_public_speech_is_not_a_barge_in(self):
         """The Studio stopping a reply (mode switch) is not someone talking: no yield reaction and no "listening",
@@ -658,6 +737,28 @@ class ScreenVisionModeTests(ModeCase):
         self.assertEqual(self.describe.call_count, 0)
         self.assertEqual(self.obs_speech(), [])
 
+    async def test_a_stale_public_look_never_sends_its_frame_to_the_vision_eye(self):
+        """An on-air look held before its capture (ensure_memory) while the Studio leaves Stream: the request is stale
+        by the time the frame is taken, so the frame never goes to the Vision Eye (second layer: barge stubbed)."""
+        self.rt.voice.stop_stale_public = AsyncMock()
+        self.descriptions = ["PRIVATE-SCREEN: described for a stale request"]
+        await self.set_mode("stream")
+        gate, held = asyncio.Event(), asyncio.Event()
+
+        async def ensure_memory():
+            held.set()
+            await gate.wait()
+        self.rt.ensure_memory = ensure_memory
+        pending = asyncio.ensure_future(self.client.post("/api/chat", json={
+            "message": "look at this", "includeScreen": True, "imageDataUrl": frame(90)}))
+        self.assertTrue(await wait_for(held.is_set))
+        await self.set_mode("auto")
+        gate.set()
+        data = await (await pending).json()
+        self.assertTrue(data.get("interrupted"), data)
+        self.assertEqual(self.describe.call_count, 0)
+        self.assertEqual(self.pixels, [])
+
     async def test_leaving_stream_mid_look_barges_the_on_air_turn(self):
         await self.set_mode("stream")
         self.descriptions = ["PRIVATE-SCREEN: looked at as the stream ended"]
@@ -677,6 +778,138 @@ class ScreenVisionModeTests(ModeCase):
         self.descriptions = ["STREAM-SCREEN: the scoreboard"]
         await self.host_turn("look at this", includeScreen=True, imageDataUrl=frame(90))
         self.assertEqual(self.seen, [("cohost", "STREAM-SCREEN: the scoreboard")])
+
+
+class FakeAsrSession:
+    """Fish realtime ASR stand-in: takes the audio, commits a fixed transcript."""
+
+    def __init__(self, *_a, **_k) -> None:
+        self.failed, self.stats = False, {}
+
+    def start(self) -> "FakeAsrSession":
+        return self
+
+    def send_audio(self, _block: bytes) -> None:
+        pass
+
+    async def commit(self) -> str:
+        return "what is that over there"
+
+    async def close(self) -> None:
+        pass
+
+
+class MicCaptureTests(ModeCase):
+    """A push-to-talk utterance keeps the audience it was spoken under: its mic is stamped when it opens (POST
+    /api/capture) and the stamp travels with the transcript. A socket reconnect never restamps it, and a transcript
+    without a valid capture is private."""
+
+    def on_air(self) -> list:
+        return [m for m in self.obs_speech() if m.get("source") == "cohost"] + self.rt.onair_lines
+
+    async def capture(self) -> str:
+        return (await (await self.client.post("/api/capture")).json())["captureId"]
+
+    async def voice_turn(self, capture: Any = None) -> dict:
+        body: dict[str, Any] = {"message": "did you hear that", "voice": True}
+        if capture is not None:
+            body["captureId"] = capture
+        return await (await self.client.post("/api/chat", json=body)).json()
+
+    async def test_a_reconnect_after_a_switch_never_puts_a_personal_mic_turn_on_air(self):
+        """The reviewed repro: host_mic opens in Personal, the Studio socket drops, the Studio switches to Stream,
+        the socket comes back and reports the mic again - the pending transcript must stay private."""
+        await self.set_mode("personal")
+        ws = await self.client.ws_connect("/ws")
+        await ws.send_str(json.dumps({"type": "host_mic", "active": True}))
+        await asyncio.sleep(0.05)
+        await ws.close()                                                  # the socket drops
+        await self.set_mode("stream")
+        ws = await self.client.ws_connect("/ws")                          # ... and reconnects
+        await ws.send_str(json.dumps({"type": "host_mic", "active": True}))
+        await asyncio.sleep(0.05)
+        await ws.send_str(json.dumps({"type": "host_mic", "active": False}))
+        await asyncio.sleep(0.05)
+        data = await self.voice_turn()                                    # the transcript (no capture)
+        await ws.close()
+        self.assertEqual(data.get("reply"), "Host reply here.", data)    # the private turn
+        self.assertEqual([lane for lane, _ in self.ai.generations], ["chat"])
+        self.assertEqual(self.on_air(), [])
+
+    async def test_a_capture_keeps_the_audience_its_mic_opened_under(self):
+        await self.set_mode("personal")
+        cid = await self.capture()
+        await self.set_mode("stream")
+        data = await self.voice_turn(cid)
+        self.assertEqual(data.get("reply"), "Host reply here.", data)    # spoken in Personal: private
+        self.assertEqual(self.on_air(), [])
+        cid = await self.capture()                                        # spoken in Stream: on air
+        data = await self.voice_turn(cid)
+        self.assertEqual(data.get("reply"), "Co-host reply here.", data)
+        self.assertTrue(await wait_for(lambda: self.on_air()))
+
+    async def test_a_transcript_without_a_valid_capture_is_private(self):
+        await self.set_mode("stream")
+        cid = await self.capture()
+        await self.voice_turn(cid)                                        # (claimed: one use only)
+        before = len(self.on_air())
+        for capture in (None, "not-a-capture", cid):
+            with self.subTest(capture=capture):
+                data = await self.voice_turn(capture)
+                self.assertEqual(data.get("reply"), "Host reply here.", data)
+        await asyncio.sleep(0.2)
+        self.assertEqual(len(self.on_air()), before)
+
+
+class AbandonedTranscriptTests(ModeCase):
+    """A push-to-talk transcript that no chat turn follows (the page closed, the request never came) does not leave
+    her "listening" - that holds every public lane - past the transcript wait."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        rt = self.rt
+        rt.rig.get_interaction_state = lambda: rt._interaction_state    # as the real rig reports it
+        rt.config.data["ai"]["fishAsrMode"] = "realtime"
+        self.ai._effective_fish_key = lambda: "test-key"
+        for p in (patch.object(server, "FishAsrSession", FakeAsrSession),
+                  patch.object(server, "TRANSCRIPT_TURN_WAIT_SEC", 0.4, create=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    async def utterance(self, *, stop: bool = True):
+        ws = await self.client.ws_connect("/ws/asr")
+        await ws.send_bytes(b"\0\1" * 4000)
+        if not stop:
+            return ws
+        await ws.send_str(json.dumps({"type": "stop"}))
+        async for m in ws:
+            data = json.loads(m.data)
+            if data["type"] in ("final", "error"):
+                break
+        await ws.close()
+        return data
+
+    async def test_an_abandoned_transcript_releases_listening(self):
+        rt = self.rt
+        await self.set_mode("auto")
+        final = await self.utterance()
+        self.assertEqual(final.get("text"), "what is that over there", final)
+        self.assertEqual(rt._interaction_state, "listening")             # waiting for the chat turn
+        self.assertTrue(await wait_for(lambda: rt._interaction_state != "listening", 2.0),
+                        "an abandoned transcript left her listening")
+        self.assertFalse(rt.voice.public_voice_busy())
+        await self.callback(mention("hi there?", 40))
+        self.assertTrue(await wait_for(lambda: ("twitch", "Viewer reply here.") in rt.speeches()))
+
+    async def test_the_wait_never_releases_a_newer_utterance(self):
+        rt = self.rt
+        await self.set_mode("auto")
+        await self.utterance()
+        second = await self.utterance(stop=False)                        # the host is talking again
+        await asyncio.sleep(0.8)                                         # past the first transcript's wait
+        self.assertEqual(rt._interaction_state, "listening")
+        await second.send_str(json.dumps({"type": "cancel"}))
+        await second.close()
 
 
 # --- every await point x every mode switch ------------------------------------------------------------------------

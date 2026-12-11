@@ -15,14 +15,14 @@ from unittest.mock import AsyncMock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from modules.public_sink import (  # noqa: E402
-    PRIVATE, PUBLIC, UNSTAMPED, ModeEpochs, Provenance, PublicSink, merge,
+    PRIVATE, PUBLIC, UNSTAMPED, ModeEpochs, Provenance, PublicPrompt, PublicSink, merge,
 )
 
-AUDIBLE = {"type": "pcm_start"}
-WAV = {"type": "speech", "audioUrl": "/uploads/audio/a.wav"}
-SILENT = {"type": "speech", "audioUrl": ""}
-CHUNK = {"type": "pcm_chunk"}
-
+START = {"type": "pcm_start", "text": "Hello."}
+CHUNK = {"type": "pcm_chunk", "data": "AAAA"}
+EMPTY_CHUNK = {"type": "pcm_chunk", "data": ""}
+WAV = {"type": "speech", "text": "Hello.", "audioUrl": "/uploads/audio/a.wav"}
+TEXT = {"type": "speech", "text": "Hello.", "audioUrl": ""}
 
 class StampTests(unittest.TestCase):
     def test_audience_follows_the_lane_and_the_mode(self):
@@ -104,59 +104,101 @@ class EpochTests(unittest.TestCase):
 
 
 class SinkTests(unittest.IsolatedAsyncioTestCase):
-    def sink(self, mode: str = "stream"):
+    def sink(self, mode: str = "stream", *, text_only: bool = False):
         modes = ModeEpochs(mode)
         write, fact = AsyncMock(return_value=True), AsyncMock(return_value=True)
-        return PublicSink(modes, write=write, write_fact=fact), modes, write, fact
+        self.spawned: list[asyncio.Future] = []
+        sink = PublicSink(modes, write=write, write_fact=fact,
+                          spawn=lambda coro: self.spawned.append(asyncio.ensure_future(coro)),
+                          text_only=lambda: text_only)
+        return sink, modes, write, fact
 
-    def test_public_prompt_refuses_a_private_or_stale_turn_and_drops_private_inputs(self):
+    def test_a_public_prompt_is_made_only_for_a_live_turn_and_only_from_on_air_inputs(self):
         sink, modes, _w, _f = self.sink()
         turn = modes.stamp("cohost")
         private_view = Provenance(PRIVATE, 0, "cohost", 7)
-        got = sink.public_prompt(turn, screen=("a view", private_view), look=("a look", turn), none=("x", None))
-        self.assertEqual(got, {"screen": None, "look": "a look", "none": None})
-        self.assertIsNone(sink.public_prompt(ModeEpochs("auto").stamp("cohost")))
+        line = {"role": "user", "content": "hi"}
+        got = sink.public_prompt(turn, pinned="ledger", dynamic="game", history=[line], aux="chat",
+                                 image=("frame", turn), screen=("a view", private_view))
+        self.assertEqual(got, PublicPrompt("ledger", "game", (line,), "chat", "frame", None))
+        ctx = got.context()
+        self.assertEqual((ctx.pinned, ctx.dynamic, ctx.aux_user_message, ctx.history_override),
+                         ("ledger", "game", "chat", [line]))          # a list: the renderer adds no private memory
+        self.assertIsNone(sink.public_prompt(turn, screen=("x", None)).screen)       # unstamped: private
+        self.assertIsNone(sink.public_prompt(ModeEpochs("auto").stamp("cohost")))    # a private turn
         modes.switch("auto")
-        self.assertIsNone(sink.public_prompt(turn))
+        self.assertIsNone(sink.public_prompt(turn))                                   # a stale turn
 
-    def test_voice_only_for_a_live_public_turn_and_audible_marks_it_aired(self):
+    def test_voice_reaches_obs_only_for_a_live_public_turn_and_only_audio(self):
         sink, modes, _w, _f = self.sink()
         turn = modes.stamp("cohost")
-        self.assertTrue(sink.voice(turn, SILENT))
-        self.assertFalse(sink.aired(turn))                       # a speech event without audio is not airing
-        self.assertTrue(sink.voice(turn, CHUNK))
-        self.assertFalse(sink.aired(turn))
-        self.assertTrue(sink.voice(turn, AUDIBLE))
-        self.assertTrue(sink.aired(turn))
-        other = modes.stamp("cohost")
-        self.assertTrue(sink.voice(other, WAV) and sink.aired(other))
+        for event in (START, CHUNK, WAV):
+            self.assertTrue(sink.voice(turn, event))
+        self.assertFalse(sink.voice(turn, TEXT))                  # OBS plays audio only
         self.assertFalse(sink.voice(None, WAV))
         self.assertFalse(sink.voice(Provenance(PRIVATE, 0, "cohost", 99), WAV))
         late = modes.stamp("cohost")
         modes.switch("personal")
-        self.assertFalse(sink.voice(late, WAV))
+        self.assertFalse(sink.voice(late, CHUNK))
         self.assertFalse(sink.aired(late))
+
+    def test_a_turn_airs_once_the_audience_got_something(self):
+        sink, modes, _w, _f = self.sink()
+        turn = modes.stamp("twitch")
+        for event in (START, EMPTY_CHUNK, TEXT):                   # a phrase start, no bytes, text with TTS on
+            sink.voice(turn, event)
+        self.assertFalse(sink.aired(turn))
+        sink.voice(turn, CHUNK)
+        self.assertTrue(sink.aired(turn))
+        wav = modes.stamp("twitch")
+        sink.voice(wav, WAV)
+        self.assertTrue(sink.aired(wav))
+
+    def test_with_tts_off_the_text_itself_airs(self):
+        sink, modes, _w, _f = self.sink("auto", text_only=True)
+        turn = modes.stamp("twitch")
+        self.assertFalse(sink.voice(turn, TEXT))                  # still nothing for OBS
+        self.assertTrue(sink.aired(turn))
+        stale = modes.stamp("twitch")
+        modes.switch("personal")
+        sink.voice(stale, TEXT)
+        self.assertFalse(sink.aired(stale))
 
     async def test_the_ledger_takes_only_aired_public_text(self):
         sink, modes, write, _f = self.sink()
         turn = modes.stamp("twitch")
         self.assertFalse(await sink.record(turn, "not heard yet", channel="ch"))
         write.assert_not_awaited()
-        sink.voice(turn, WAV)
+        sink.voice(turn, CHUNK)
         self.assertTrue(await sink.record(turn, "heard", channel="ch", msg_id="m1", login="al"))
         write.assert_awaited_once_with("twitch", "heard", channel="ch", msg_id="m1", login="al")
         self.assertFalse(await sink.record(turn, "", channel="ch"))
         modes.switch("personal")                                  # what aired, aired: still recorded
         self.assertTrue(await sink.record(turn, "heard, then Personal", channel="ch"))
 
-    async def test_game_facts_only_while_their_lane_is_live(self):
-        sink, modes, _w, fact = self.sink("auto")
-        live = modes.stamp("commentary")
-        self.assertTrue(await sink.record_fact(live, "Map won.", channel="ch"))
+    async def test_a_line_waiting_for_its_audio_is_remembered_when_the_audio_starts(self):
+        sink, modes, write, _f = self.sink()
+        turn = modes.stamp("twitch")
+        await sink.when_aired(turn, lambda: sink.record(turn, "late wav", channel="ch"))
+        write.assert_not_awaited()                                # queued, not heard
+        sink.voice(turn, WAV)                                     # it starts after the turn finished
+        await asyncio.gather(*self.spawned)
+        write.assert_awaited_once_with("twitch", "late wav", channel="ch", msg_id="", login="")
+        await sink.when_aired(turn, lambda: sink.record(turn, "already aired", channel="ch"))
+        self.assertEqual(write.await_count, 2)                    # aired already: at once
+        stale = modes.stamp("twitch")
+        await sink.when_aired(stale, lambda: sink.record(stale, "never heard", channel="ch"))
+        await sink.when_aired(Provenance(PRIVATE, 0, "cohost", 5), AsyncMock())
         modes.switch("personal")
-        self.assertFalse(await sink.record_fact(modes.stamp("commentary"), "Private game.", channel="ch"))
-        self.assertFalse(await sink.record_fact(live, "Stale.", channel="ch"))
-        self.assertEqual(fact.await_count, 1)
+        sink.voice(stale, WAV)                                    # refused: never airs, never remembered
+        await asyncio.gather(*self.spawned)
+        self.assertEqual(write.await_count, 2)
+
+    async def test_game_results_are_recorded_whatever_the_mode(self):
+        sink, _modes, _w, fact = self.sink("personal")
+        self.assertTrue(await sink.record_fact("Map won.", channel="ch"))
+        self.assertFalse(await sink.record_fact("", channel="ch"))
+        fact.assert_awaited_once_with("Map won.", channel="ch")
 
     def test_aired_memory_is_bounded(self):
         sink, modes, _w, _f = self.sink()
@@ -165,6 +207,12 @@ class SinkTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(300):
             sink.voice(modes.stamp("cohost"), WAV)
         self.assertFalse(sink.aired(first))
+
+    async def test_waiting_lines_are_bounded(self):
+        sink, modes, _w, _f = self.sink()
+        for _ in range(100):
+            await sink.when_aired(modes.stamp("twitch"), AsyncMock())
+        self.assertLessEqual(len(sink._waiting), 64)
 
 
 if __name__ == "__main__":

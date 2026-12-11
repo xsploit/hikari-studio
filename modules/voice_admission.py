@@ -27,6 +27,8 @@ Rust state machine needs.
 from __future__ import annotations
 
 import asyncio
+import collections
+import secrets
 from typing import Any, Callable, Protocol
 
 from modules.public_sink import UNSTAMPED, ModeEpochs, Provenance
@@ -129,24 +131,34 @@ class HostInputs:
 
 
 class StudioMicInput:
-    """The Studio page's push-to-talk / voice turns: each Studio socket reports `host_mic` active / inactive."""
+    """The Studio page's push-to-talk: each Studio socket reports `host_mic` active / inactive (she yields), and each
+    utterance is stamped when its mic opens (begin_capture). The stamp travels with its transcript to /api/chat, so
+    a socket that drops and reconnects meanwhile never restamps it."""
 
     name = "studio_mic"
 
     def __init__(self, stamp: Callable[[], Provenance] = lambda: UNSTAMPED) -> None:
         self._active: set[Any] = set()
         self._stamp = stamp
-        self.held: Provenance | None = None      # stamped when the host started talking (first line, no await)
+        self._captures: collections.OrderedDict[str, Provenance] = collections.OrderedDict()
 
     def set_active(self, key: Any, active: bool) -> None:
         if active:
-            if not self._active:
-                self.held = self._stamp()
             self._active.add(key)
         else:
             self._active.discard(key)
-            if not self._active:
-                self.held = None
+
+    def begin_capture(self) -> str:
+        """A mic opened for one utterance: its stamp, under a one-time id."""
+        cid = secrets.token_hex(8)
+        self._captures[cid] = self._stamp()
+        while len(self._captures) > 64:
+            self._captures.popitem(last=False)
+        return cid
+
+    def claim(self, cid: Any) -> Provenance:
+        """The stamp of capture `cid`, once. Unknown, already claimed or missing: private."""
+        return self._captures.pop(cid, UNSTAMPED) if isinstance(cid, str) else UNSTAMPED
 
     def speaking(self) -> bool:
         return bool(self._active)
