@@ -9,6 +9,12 @@ local mapname = ""
 -- round, and a once-per-InitGame latch. Both reset in et_InitGame (new map and map_restart).
 local roundTeam = 0
 local resultSent = false
+local eventSeq = 0
+
+local function nextSeq()
+    eventSeq = eventSeq + 1
+    return eventSeq
+end
 
 local function currentMap()
     return (string.lower(tostring(et.trap_Cvar_Get("mapname") or "")):gsub("[^%w_]", ""))
@@ -90,6 +96,7 @@ function et_InitGame(levelTime, randomSeed, restart)
     nextFollowSample = 0
     roundTeam = 0
     resultSent = false
+    eventSeq = 0
     et.RegisterModname("Hikari local telemetry proof")
     mapname = currentMap()
     fact("match_init", "time=" .. levelTime .. " map=" .. mapname)
@@ -158,8 +165,8 @@ end
 function et_Obituary(victim, killer, meansOfDeath)
     if tracked ~= nil and (victim == tracked or killer == tracked) then
         -- The first four fields are unchanged for older readers; names stay last because they are text.
-        fact("combat", ("slot=%d victim=%d killer=%d means=%d victim_team=%d killer_team=%d victim_name=%s killer_name=%s")
-            :format(tracked, victim, killer, meansOfDeath, teamOf(victim), teamOf(killer),
+        fact("combat", ("slot=%d victim=%d killer=%d means=%d seq=%d victim_team=%d killer_team=%d victim_name=%s killer_name=%s")
+            :format(tracked, victim, killer, meansOfDeath, nextSeq(), teamOf(victim), teamOf(killer),
                 nameField(victim), nameField(killer)))
     end
 end
@@ -183,15 +190,21 @@ function et_ClientCommand(clientNum, command)
     local muted = et.gentity_get(clientNum, "sess.muted")
     if muted and muted ~= 0 then return 0 end
 
+    local argc = tonumber(et.trap_Argc()) or 0
     local idx = 1
     if scope == "buddy" then
-        local offset = tonumber(et.trap_Argv(2)) or 0
-        if offset < 0 then offset = 0 end
+        if argc < 4 then return 0 end
+        local rawOffset = tostring(et.trap_Argv(2) or "")
+        if not rawOffset:match("^%d+$") then return 0 end
+        local offset = tonumber(rawOffset)
+        if offset == nil or offset < 0 or (3 + offset) >= argc then return 0 end
         idx = 3 + offset
     end
+    if idx >= argc then return 0 end
     local macro = tostring(et.trap_Argv(idx) or "")
     if macro:match("^%d") then
         idx = idx + 1
+        if idx >= argc then return 0 end
         macro = tostring(et.trap_Argv(idx) or "")
     end
     if macro == "" then return 0 end
@@ -202,8 +215,8 @@ function et_ClientCommand(clientNum, command)
     end
     local isSelf = (tracked ~= nil and clientNum == tracked) and 1 or 0
     local custom = et.ConcatArgs(idx + 1) or ""
-    fact("voice", ("slot=%d team=%d self=%d scope=%s macro=%s speaker=%s text=%s")
-        :format(clientNum, team, isSelf, scope, encodeField(macro, 40), nameField(clientNum), encodeField(custom, 120)))
+    fact("voice", ("seq=%d slot=%d team=%d self=%d scope=%s macro=%s speaker=%s text=%s")
+        :format(nextSeq(), clientNum, team, isSelf, scope, encodeField(macro, 40), nameField(clientNum), encodeField(custom, 120)))
     return 0
 end
 
@@ -221,7 +234,7 @@ function et_Print(text)
         if mod == "legacy" or mod == "etmain" or (gameMod ~= "" and mod == gameMod) then
             local enc = encodeField(msg, 160)
             if enc ~= "" then
-                fact("announce", ("kind=objective text=%s"):format(enc))
+                fact("announce", ("seq=%d kind=objective text=%s"):format(nextSeq(), enc))
             end
         end
         return
@@ -230,7 +243,7 @@ function et_Print(text)
     if exitMsg and not exitMsg:find("(already triggered)", 1, true) then
         local enc = encodeField(exitMsg, 140)
         if enc ~= "" then
-            fact("announce", ("kind=exit text=%s"):format(enc))
+            fact("announce", ("seq=%d kind=exit text=%s"):format(nextSeq(), enc))
         end
     end
 end

@@ -22,7 +22,8 @@ MULTI_KILL_WINDOW_SEC = 4.0      # ... within this many seconds
 CLUTCH_LOW_HEALTH = 20           # alive at or below this health counts as "nearly dead"
 CLUTCH_RECOVERED_HEALTH = 60     # back at or above this health within the window means she pulled through
 CLUTCH_WINDOW_SEC = 20.0         # the low sample and the recovery (or the won fight) must be this close
-CLUTCH_CONFIRM_SEC = 2.0         # after a kill while low, a sample this much later must still show her alive
+CLUTCH_KILL_LOW_MAX_AGE_SEC = 5.0  # a kill only counts as "won while low" if she was still low this recently
+CLUTCH_CONFIRM_SEC = 2.0         # after a kill while low, a distinct post-kill sample must show her alive
 BITS_TOP_N = 3                   # largest per-opponent / per-cause tallies included in bits
 
 # Category defaults for integrations that pass no per-cause hints on an obituary.
@@ -55,6 +56,7 @@ class Obituary:
     timestamp: float | None = None
     killer_is_player: bool = False
     victim_is_player: bool = False
+    by_world: bool | None = None
     notable: bool | None = None
     repeats: bool | None = None
 
@@ -99,7 +101,11 @@ class CombatTracker:
         self._kill_times: deque[float] = deque(maxlen=8)
         self._last_death_at: float | None = None
         self._low_at: float | None = None                 # time of the first low-health sample in this scrape
+        self._low_recent_at: float | None = None          # most recent sample at or below CLUTCH_LOW_HEALTH
+        self._still_low: bool = False                     # True only while the latest health reading is still low
+        self._last_health_at: float | None = None         # timestamp of the latest health sample
         self._won_low_at: float | None = None             # time she eliminated someone while low
+        self._won_low_sample_at: float | None = None      # health-sample time when the kill landed (must advance)
 
     # -- inputs ------------------------------------------------------------------------------------
     def record(self, obit: Obituary) -> CombatResult:
@@ -122,22 +128,36 @@ class CombatTracker:
         """Feed one real health reading. Fires clutch_survival only from samples, never by guessing."""
         if not isinstance(health, (int, float)) or not isinstance(timestamp, (int, float)):
             return CombatResult((), self.bits())
+        ts = float(timestamp)
         if alive is False or health <= 0 or (self._last_death_at is not None and self._low_at is not None
-                                            and self._low_at <= self._last_death_at):
+                                             and self._low_at <= self._last_death_at):
             self._clear_low()
+            self._last_health_at = ts
             if alive is False or health <= 0:
                 return CombatResult((), self.bits())
-        if self._low_at is not None and timestamp - self._low_at > CLUTCH_WINDOW_SEC:
+        if self._last_death_at is not None and ts <= self._last_death_at:
+            return CombatResult((), self.bits())
+        if self._low_at is not None and ts - self._low_at > CLUTCH_WINDOW_SEC:
             self._clear_low()
+        is_distinct_sample = self._last_health_at is None or ts > self._last_health_at
+        self._last_health_at = ts
         if health <= CLUTCH_LOW_HEALTH:
             if self._low_at is None:
-                self._low_at = float(timestamp)
-            if self._won_low_at is None or timestamp - self._won_low_at < CLUTCH_CONFIRM_SEC:
-                return CombatResult((), self.bits())
+                self._low_at = ts
+            self._low_recent_at = ts
+            self._still_low = True
+        else:
+            self._still_low = False
         if self._low_at is None:
             return CombatResult((), self.bits())
         recovered = health >= CLUTCH_RECOVERED_HEALTH
-        won = self._won_low_at is not None and timestamp - self._won_low_at >= CLUTCH_CONFIRM_SEC
+        won = (
+            is_distinct_sample
+            and self._won_low_at is not None
+            and ts > self._won_low_at
+            and (self._won_low_sample_at is None or ts > self._won_low_sample_at)
+            and ts - self._won_low_at >= CLUTCH_CONFIRM_SEC
+        )
         if recovered or won:
             self._clear_low()
             return CombatResult(("clutch_survival",), self.bits())
@@ -167,7 +187,7 @@ class CombatTracker:
         self._clear_low()
         if obit.killer_is_player or category == SELF_CATEGORY:
             fired.add("self_kill")
-        elif killer and obit.killer_team and obit.killer_team == obit.victim_team:
+        elif obit.killer_team and obit.victim_team and obit.killer_team == obit.victim_team:
             fired.add("teamkilled")
         elif killer:
             self.killed_by[killer] += 1
@@ -175,7 +195,11 @@ class CombatTracker:
             if self._unanswered[killer] >= NEMESIS_MIN_KILLS:
                 self.nemesis = killer
                 fired.add("nemesis")
-        if category == ENVIRONMENT_CATEGORY:
+        is_world_death = (
+            obit.by_world if obit.by_world is not None
+            else (killer is None and not obit.killer_is_player and category == ENVIRONMENT_CATEGORY)
+        )
+        if is_world_death and not obit.killer_is_player and category != SELF_CATEGORY:
             fired.add("environment_death")
         repeats = obit.repeats if obit.repeats is not None else category in REPEAT_CATEGORIES
         if repeats and cause != UNKNOWN and self.deaths_by_cause[cause] >= REPEAT_CAUSE_MIN:
@@ -184,7 +208,7 @@ class CombatTracker:
             fired.add("death_streak")
 
     def _count_kill(self, obit: Obituary, victim: str | None, when: float | None, fired: set[str]) -> bool:
-        if victim and obit.killer_team and obit.killer_team == obit.victim_team:
+        if obit.killer_team and obit.victim_team and obit.killer_team == obit.victim_team:
             return False  # she shot a teammate: not an elimination for any streak or tally
         self.kills += 1
         self.kill_streak += 1
@@ -199,12 +223,20 @@ class CombatTracker:
             recent = [t for t in self._kill_times if when - t <= MULTI_KILL_WINDOW_SEC]
             if len(recent) >= MULTI_KILL_MIN:
                 fired.add("multi_kill")
-            if self._low_at is not None:
+            if (
+                self._still_low
+                and self._low_recent_at is not None
+                and 0.0 <= float(when) - self._low_recent_at <= CLUTCH_KILL_LOW_MAX_AGE_SEC
+            ):
                 self._won_low_at = float(when)
+                self._won_low_sample_at = self._last_health_at
         if _streak_hit(self.kill_streak, KILL_STREAK_MIN):
             fired.add("kill_streak")
         return True
 
     def _clear_low(self) -> None:
         self._low_at = None
+        self._low_recent_at = None
+        self._still_low = False
         self._won_low_at = None
+        self._won_low_sample_at = None

@@ -132,7 +132,7 @@ CAUSES: dict[str, DeathCause] = {
     "MOD_SMOKEGRENADE": DeathCause("smoke grenade", "melee"),
     "MOD_SWAP_PLACES": DeathCause("swapped places", "self", fight=False),
     "MOD_SWITCHTEAM": DeathCause("team switch", "self", fight=False),
-    "MOD_SHOVE": _env("shoved off a ledge"),
+    "MOD_SHOVE": DeathCause("shoved off a ledge", "melee"),
     "MOD_KNIFE_KABAR": DeathCause("KA-BAR knife", "melee"),
     "MOD_MOBILE_BROWNING": _bullet("Browning"),
     "MOD_MORTAR2": _MORTAR,

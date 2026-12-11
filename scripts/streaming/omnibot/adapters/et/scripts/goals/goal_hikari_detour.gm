@@ -9,6 +9,7 @@
 this.Name = "HikariDetour";
 this.Parent = "HighLevel";
 this.AutoAdd = true;
+this.AlwaysRecieveEvents = true;
 this.LimitToTeam(TEAM.ALLIES);
 
 if (!HikariDetours) {
@@ -257,4 +258,18 @@ this.Exit = function()
 	}
 	this.Running = null;
 	this.Id = null;
+};
+
+// Share the 25 s callout cooldown when stock goal_askforhealth / goal_askforammo makes Hikari call out.
+// (Reverse suppression of stock goals isn't feasible without editing stock scripts because their Counter is private.)
+this.Events[EVENT.TEAM_VOICE] = function(whoSaidIt, macroId)
+{
+	if (!this.Bot || this.Bot.Name != "Hikari" || !HikariCalloutCooldown) { return; }
+	if (whoSaidIt != this.Bot.GetGameEntity()) { return; }
+	if (macroId == VOICE.NEED_MEDIC) {
+		this.Bot.HikariCalloutMedicUntil = GetTime() + HikariCalloutCooldown;
+	}
+	else if (macroId == VOICE.NEED_AMMO) {
+		this.Bot.HikariCalloutAmmoUntil = GetTime() + HikariCalloutCooldown;
+	}
 };

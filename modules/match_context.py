@@ -66,13 +66,17 @@ def _map_of(fields: str) -> str | None:
 
 
 def clean_encoded_text(raw: str, *, max_len: int = VOICE_TEXT_MAX) -> str:
-    """Decode percent-encoded telemetry text, strip ET color codes, keep printable ASCII only, bounded."""
-    text = _COLOR_CODE.sub("", unquote(str(raw or ""), errors="replace"))
+    """Decode percent-encoded telemetry text, keep printable ASCII only, and bound length.
+
+    ET color codes are stripped once in Lua (cleanName); Python never strips them a second time
+    so literal carets (e.g. ``^^1Ace`` -> ``^Ace``) survive intact.
+    """
+    text = unquote(str(raw or ""), errors="replace")
     return "".join(ch for ch in text if " " <= ch <= "~").strip()[:max_len]
 
 
 def clean_player_name(raw: str) -> str:
-    """A display name fit to show: decoded, without ET color codes, printable ASCII only, bounded."""
+    """A display name fit to show: decoded, printable ASCII only, bounded."""
     return clean_encoded_text(raw, max_len=NAME_MAX)
 
 
@@ -94,26 +98,40 @@ def _voice_entry(values: dict, fields: str) -> dict | None:
         "team": TEAMS.get(team_num) if team_num in (1, 2) else None,
         "self": bool(values.get("self")),
     }
+    if isinstance(values.get("seq"), int):
+        out["seq"] = values["seq"]
+    if isinstance(values.get("slot"), int):
+        out["slot"] = values["slot"]
     custom = clean_encoded_text(tokens.get("text", ""), max_len=VOICE_TEXT_MAX)
     if custom:
         out["text"] = custom
     return out
 
 
-def _announce_entry(fields: str) -> dict | None:
+def _announce_entry(values: dict, fields: str) -> dict | None:
     """Parse one `HIKARI_EVENT announce ...` line into a clean, bounded dict (None if malformed)."""
     tokens = dict(ANNOUNCE_TOKEN.findall(fields))
     kind = tokens.get("kind", "")
     text = clean_encoded_text(tokens.get("text", ""), max_len=VOICE_TEXT_MAX)
     if kind not in _ANNOUNCE_KINDS or not text:
         return None
-    return {"kind": kind, "text": text}
+    out: dict = {"kind": kind, "text": text}
+    if isinstance(values.get("seq"), int):
+        out["seq"] = values["seq"]
+    return out
 
 
 def _combat_people(values: dict, fields: str) -> dict:
     """Who was involved, from the optional fields newer telemetry adds; nothing for older lines."""
     names = dict(NAME_TOKEN.findall(fields))
-    out: dict = {"self_inflicted": values["killer"] == values["victim"], "by_world": is_world(values["killer"])}
+    out: dict = {
+        "self_inflicted": values["killer"] == values["victim"],
+        "by_world": is_world(values["killer"]),
+        "victim_slot": values["victim"],
+        "killer_slot": values["killer"],
+    }
+    if isinstance(values.get("seq"), int):
+        out["seq"] = values["seq"]
     for side in ("victim", "killer"):
         if f"{side}_name" in names:
             out[side] = clean_player_name(names[f"{side}_name"]) or None
@@ -133,8 +151,12 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
             if time.time() - os.fstat(file.fileno()).st_mtime > 12:
                 return {}
             length = file.seek(0, 2)
-            file.seek(max(0, length - 65536))
+            start = max(0, length - 65536)
+            file.seek(start)
             tail = file.read().decode("ascii", "ignore")
+            if start > 0:
+                nl = tail.find("\n")
+                tail = tail[nl + 1:] if nl >= 0 else ""
     except OSError:
         return {}
 
@@ -143,10 +165,11 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
     telemetry_map = None   # newest map named by match_init/map_state/player_position
     died_at = None         # authoritative death of the tracked slot newer than `latest`
     tick = None            # newest map_state fields (levelTime + gamestate) on this map
-    recent = deque(maxlen=6)
-    recent_voice = deque(maxlen=12)
-    recent_announces = deque(maxlen=8)
-    for match in re.finditer(r"(?m)^\s*(\d+) HIKARI_EVENT (\w+) ([^\r\n]+)", tail):
+    combat_all: list[tuple[int, dict]] = []
+    recent_voice = deque(maxlen=24)
+    recent_announces = deque(maxlen=16)
+    # Only accept complete newline-terminated records so a mid-flush partial line is never parsed twice.
+    for match in re.finditer(r"(?m)^\s*(\d+) HIKARI_EVENT (\w+) ([^\r\n]+)\r?\n", tail):
         timestamp, kind, fields = match.groups()
         values = {key: float(value) if "." in value else int(value)
                   for key, value in re.findall(r"(\w+)=(-?\d+(?:\.\d+)?)", fields)}
@@ -160,7 +183,7 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
         if kind in ("match_init", "player_left", "player_ready"):
             latest = None
             latest_map = None
-            recent.clear()
+            combat_all.clear()
             recent_voice.clear()
             recent_announces.clear()
         elif kind == "player_position" and {"x", "y", "z", "health", "slot"} <= values.keys():
@@ -169,7 +192,7 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
             died_at = None  # a newer sample is authoritative again (respawn, revive or a dead body)
         elif kind == "combat" and {"slot", "victim", "killer", "means"} <= values.keys():
             died = values["victim"] == values["slot"]
-            recent.append((int(timestamp), {
+            combat_all.append((int(timestamp), {
                 "event": "died" if died else "eliminated an opponent",
                 "cause_code": values["means"],
                 **_combat_people(values, fields),
@@ -181,7 +204,7 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
             if parsed is not None:
                 recent_voice.append((int(timestamp), parsed))
         elif kind == "announce":
-            parsed = _announce_entry(fields)
+            parsed = _announce_entry(values, fields)
             if parsed is not None:
                 recent_announces.append((int(timestamp), parsed))
     if latest is None:
@@ -196,17 +219,21 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
     health = max(0, pos["health"])
     if died_at is not None:
         health = 0  # the death is newer than the last 3s position sample
-    newest = max([timestamp, *(when for when, _ in recent)])
+    newest = max([timestamp, *(when for when, _ in combat_all[-6:])])
     active_class = CLASSES.get(pos.get("class", 2), "Unknown")
     game_state = GAME_STATES.get(tick["state"], "Starting") if tick and "state" in tick else None
+    all_recent = [{**event, "match_time_ms": when, "seconds_ago": round(max(0, newest - when) / 1000, 1)}
+                  for when, event in combat_all if newest - when <= 45000]
     state = {"map": format_map_name(map_name or telemetry_map), "team": TEAMS.get(pos.get("team"), "Allies"), "class": active_class,
              "alive": health > 0 and game_state in (None, "Playing"),  # warmup/intermission is not live play
              "health": health,
+             "health_time_ms": timestamp,
              "round_seconds_left": pos.get("round_left") if pos.get("round_left", -1) >= 0 else None,
              "position": [pos["x"], pos["y"], pos["z"]],
              "match_time_ms": newest,
-             "recent_combat": [{**event, "match_time_ms": when, "seconds_ago": round(max(0, newest - when) / 1000, 1)}
-                               for when, event in recent if newest - when <= 45000]}
+             "recent_combat": all_recent[-6:]}
+    if len(all_recent) > 6:
+        state["combat_events"] = all_recent
     if game_state:
         state["game_state"] = game_state
     if "seed" in pos:

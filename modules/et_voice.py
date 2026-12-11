@@ -210,13 +210,12 @@ def classify_voice(
     else:
         spoken_text = custom or macro.text
 
-    # Default: generic bot chatter and non-actionable calls stay context-only ("never").
+    # Default: generic bot chatter, unverified-recipient buddy commands, and non-actionable calls
+    # stay context-only ("never"). Only verified team-wide needs matching Hikari's class enter "maybe".
     reply, urgency, priority = "never", "low", 0
-    if macro is not None and same_team:
+    if macro is not None and same_team and scope == "team":
         if macro.category == "need" and macro.need_class and _norm_token(player_class) == _norm_token(macro.need_class):
             reply, urgency, priority = "maybe", "medium", 2
-        elif scope == "buddy" and macro.category in ("order", "tactical"):
-            reply, urgency, priority = "maybe", "low", 2
 
     return SpeechIntent(
         speaker=speaker,
@@ -228,50 +227,77 @@ def classify_voice(
     )
 
 
-_OBJ_FILLER = frozenset({
-    "the", "a", "an", "to", "for", "of", "on", "in", "at", "and", "or", "our", "your",
-    "repair", "build", "clear", "escort", "destroy", "steal", "secure", "man", "call",
-    "airstrike", "smoke", "mortar", "flank", "switch", "next", "spawn", "capture",
-    "breach", "flip", "push", "back", "ride", "east", "west", "north", "south",
-    "first", "second", "allied", "allies", "axis", "default", "team", "objective",
-    "follow", "use", "native",
-})
-_COMPOUND_NOUNS = (
-    ("barrier", "barrier"),
-    ("bridge", "bridge"),
-    ("command", "post"),
-    ("fuel", "dump"),
-    ("water", "pump"),
-    ("gun", "controls"),
-    ("anti", "gun"),
-    ("radar", "radar"),
-    ("gold", "gold"),
-    ("generator", "generator"),
-    ("wall", "wall"),
-    ("ramp", "ramp"),
-    ("bunker", "bunker"),
-    ("railgun", "railgun"),
-    ("tug", "tug"),
-    ("truck", "truck"),
-    ("tank", "tank"),
-    ("flag", "flag"),
+_ORDINAL_1 = re.compile(r"(?:\bfirst\b|#\s*1\b|\b1\b)", re.I)
+_ORDINAL_2 = re.compile(r"(?:\bsecond\b|#\s*2\b|\b2\b)", re.I)
+_QUALIFIERS = ("north", "south", "east", "west", "main", "side", "foot", "oasis")
+_CONFLICT_PAIRS = (("north", "south"), ("east", "west"), ("main", "side"))
+_PRECISE_OBJECTIVES: tuple[tuple[frozenset[str], frozenset[str], frozenset[str]], ...] = (
+    # (objective_markers, required_announce_words, forbidden_announce_words)
+    (frozenset({"tank", "barrier"}), frozenset({"tank", "barrier"}), frozenset()),
+    (frozenset({"truck", "barrier"}), frozenset({"truck", "barrier"}), frozenset()),
+    (frozenset({"command", "post"}), frozenset({"command", "post"}), frozenset()),
+    (frozenset({"fuel", "dump"}), frozenset({"fuel", "dump"}), frozenset()),
+    (frozenset({"water", "pump"}), frozenset({"pump"}), frozenset()),
+    (frozenset({"gun", "controls"}), frozenset({"gun", "controls"}), frozenset()),
+    (frozenset({"railgun", "controls"}), frozenset({"railgun"}), frozenset()),
+    (frozenset({"anti", "tank", "gun"}), frozenset({"gun"}), frozenset({"controls"})),
+    (frozenset({"foot", "bridge"}), frozenset({"foot", "bridge"}), frozenset()),
+    (frozenset({"bridge"}), frozenset({"bridge"}), frozenset({"foot"})),
+    (frozenset({"radar"}), frozenset({"radar"}), frozenset()),
+    (frozenset({"gold"}), frozenset({"gold"}), frozenset()),
+    (frozenset({"generator"}), frozenset({"generator"}), frozenset()),
+    (frozenset({"wall"}), frozenset({"wall"}), frozenset()),
+    (frozenset({"ramp"}), frozenset({"ramp"}), frozenset()),
+    (frozenset({"bunker"}), frozenset({"bunker"}), frozenset()),
+    (frozenset({"tug"}), frozenset({"tug"}), frozenset()),
+    (frozenset({"truck"}), frozenset({"truck"}), frozenset({"barrier"})),
+    (frozenset({"tank"}), frozenset({"tank"}), frozenset({"barrier", "bridge", "anti", "gun"})),
 )
 
 
-def _objective_keywords(label: str | None) -> set[str]:
-    """Extract the concrete target noun(s) of a Hikari objective label (e.g. 'bridge', 'gold', 'barrier')."""
-    if not label:
-        return set()
-    low = str(label).lower()
-    words = _words(low)
-    if not words:
-        return set()
-    # Compound targets first so 'tank barrier' keys on 'barrier' (not generic 'tank'),
-    # and 'tank bridge' keys on 'bridge'.
-    for marker, key in _COMPOUND_NOUNS:
-        if marker in words:
-            return {key}
-    return {w for w in words if len(w) >= 3 and w not in _OBJ_FILLER}
+def _ordinals(text: str) -> set[int]:
+    found: set[int] = set()
+    if _ORDINAL_1.search(text):
+        found.add(1)
+    if _ORDINAL_2.search(text):
+        found.add(2)
+    return found
+
+
+def _precise_objective_match(announce_text: str, objective: str | None) -> bool:
+    """True only when an announcement precisely identifies Hikari's objective (including ordinals/sides)."""
+    if not objective or not announce_text:
+        return False
+    obj_low = str(objective).lower()
+    msg_low = str(announce_text).lower()
+    obj_words = _words(obj_low)
+    msg_words = _words(msg_low)
+    if not obj_words or not msg_words:
+        return False
+
+    # Ordinals (e.g. Barrier #1 vs Barrier #2): if objective names one, announcement must match it exactly.
+    obj_ords = _ordinals(obj_low)
+    msg_ords = _ordinals(msg_low)
+    if obj_ords and obj_ords != msg_ords:
+        return False
+    if msg_ords and obj_ords and not (obj_ords <= msg_ords):
+        return False
+
+    # Side/variant qualifiers (e.g. north vs south gun, main vs side entrance, foot vs tank bridge).
+    obj_quals = {q for q in _QUALIFIERS if q in obj_words}
+    msg_quals = {q for q in _QUALIFIERS if q in msg_words}
+    if obj_quals and not (obj_quals <= msg_quals):
+        return False
+    if "old" in obj_words and "city" in obj_words and not ({"old", "city"} <= msg_words):
+        return False
+    for a, b in _CONFLICT_PAIRS:
+        if (a in obj_words and b in msg_words) or (b in obj_words and a in msg_words):
+            return False
+
+    for markers, required, forbidden in _PRECISE_OBJECTIVES:
+        if markers <= obj_words:
+            return (required <= msg_words) and not (forbidden & msg_words)
+    return False
 
 
 def _concerns_player_or_objective(
@@ -280,17 +306,10 @@ def _concerns_player_or_objective(
     planned_objective: str | None,
     player_name: str,
 ) -> bool:
-    """True only when an announcer line directly names Hikari or directly hits her active objective."""
+    """True only when an announcer line explicitly names Hikari or precisely matches her active objective."""
     if player_name and re.search(rf"\b{re.escape(player_name)}\b", text, re.I):
         return True
-    msg_words = _words(text)
-    if not msg_words:
-        return False
-    for obj in (current_objective, planned_objective):
-        keys = _objective_keywords(obj)
-        if keys and (keys & msg_words):
-            return True
-    return False
+    return any(_precise_objective_match(text, obj) for obj in (current_objective, planned_objective))
 
 
 def _format_exit_announce(raw: str) -> str:
@@ -341,8 +360,9 @@ def classify_announce(
 class VoiceGate:
     """Rate-limit and deduplicate incoming speech events so spam storms cannot flood Hikari.
 
-    Announcer lines keep their own budget so a voice-chat spam storm can never starve an objective
-    announcement. Pure state machine with explicit `now` timestamps (no hidden wall-clock reads).
+    Three independent budgets prevent lower-priority chatter from ever starving higher-value lines:
+    1) announcer lines, 2) reply-eligible teammate voice (``reply != 'never'``), and 3) context-only
+    chatter (``reply == 'never'``). Pure state machine with explicit ``now`` timestamps.
     """
 
     def __init__(
@@ -354,6 +374,7 @@ class VoiceGate:
         voice_window_sec: float = 30.0,
         voice_max_per_window: int = 4,
         voice_reply_cooldown_sec: float = 15.0,
+        voice_reply_max_per_window: int = 3,
         announce_window_sec: float = 30.0,
         announce_max_per_window: int = 6,
     ) -> None:
@@ -363,6 +384,7 @@ class VoiceGate:
         self.voice_window_sec = float(voice_window_sec)
         self.voice_max_per_window = int(voice_max_per_window)
         self.voice_reply_cooldown_sec = float(voice_reply_cooldown_sec)
+        self.voice_reply_max_per_window = int(voice_reply_max_per_window)
         self.announce_window_sec = float(announce_window_sec)
         self.announce_max_per_window = int(announce_max_per_window)
         self.reset()
@@ -371,7 +393,8 @@ class VoiceGate:
         self._seen_exact: dict[tuple[str, str, str], float] = {}
         self._seen_text: dict[tuple[str, str], float] = {}
         self._speaker_at: dict[str, float] = {}
-        self._voice_times: deque[float] = deque()
+        self._voice_chatter_times: deque[float] = deque()
+        self._voice_reply_times: deque[float] = deque()
         self._announce_times: deque[float] = deque()
         self._last_voice_reply_at: float = float("-inf")
 
@@ -397,23 +420,27 @@ class VoiceGate:
             if intent.reply != "always" and len(self._announce_times) >= self.announce_max_per_window:
                 return False
             self._announce_times.append(now)
+        elif intent.reply != "never":
+            # Actionable teammate voice keeps its own budget so chatter bursts can never drop it.
+            if now - self._last_voice_reply_at < self.voice_reply_cooldown_sec:
+                return False
+            while self._voice_reply_times and now - self._voice_reply_times[0] >= self.voice_window_sec:
+                self._voice_reply_times.popleft()
+            if len(self._voice_reply_times) >= self.voice_reply_max_per_window:
+                return False
+            self._voice_reply_times.append(now)
+            self._last_voice_reply_at = now
         else:
-            # Per-speaker cooldown
+            # Context-only chatter has per-speaker cooldown + its own sliding window cap.
             prev_speaker = self._speaker_at.get(norm_speaker)
             if prev_speaker is not None and now - prev_speaker < self.per_speaker_sec:
                 return False
-            # Sliding window cap for voice chat
-            while self._voice_times and now - self._voice_times[0] >= self.voice_window_sec:
-                self._voice_times.popleft()
-            if len(self._voice_times) >= self.voice_max_per_window:
-                return False
-            # Reply-eligible voice cooldown (never floods her with consecutive reply prompts)
-            if intent.reply != "never" and now - self._last_voice_reply_at < self.voice_reply_cooldown_sec:
+            while self._voice_chatter_times and now - self._voice_chatter_times[0] >= self.voice_window_sec:
+                self._voice_chatter_times.popleft()
+            if len(self._voice_chatter_times) >= self.voice_max_per_window:
                 return False
             self._speaker_at[norm_speaker] = now
-            self._voice_times.append(now)
-            if intent.reply != "never":
-                self._last_voice_reply_at = now
+            self._voice_chatter_times.append(now)
 
         self._seen_exact[exact_key] = now
         self._seen_text[text_key] = now
@@ -535,6 +562,8 @@ _STATIC_REFUSALS: dict[str, str] = {
     "medic_nearby": "a Medic is already right nearby",
     "no_medic_alive": "there's no Medic up on her team right now",
     "no_fieldops_alive": "there's no Field Ops up on her team right now",
+    "not_playing": "the round isn't live right now",
+    "unknown_callout": "that callout isn't available",
     "operator_cooldown": "too soon after the last command",
     "detour_active": "she's already mid-flank",
 }

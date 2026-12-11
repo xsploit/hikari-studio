@@ -302,8 +302,10 @@ global HikariGameUnavailableReason = function(bot, name)
         entity = goal.GetEntity();
         if (goal.TraceEntity) { entity = goal.TraceEntity; }
         if (entity && EntityIsValid(entity)) {
-            if (name.Find("BUILD_") == 0 && bot.GetConstructableState(entity) < 1) { return "already_built"; }
-            if (name.Find("PLANT_") == 0 && bot.GetDestroyableState(entity) < 1) { return "already_destroyed"; }
+            // Non-positive constructable/destroyable state can also mean invulnerable or inactive;
+            // keep generic unavailable wording instead of claiming completion without direct proof.
+            if (name.Find("BUILD_") == 0 && bot.GetConstructableState(entity) < 1) { return "goal_unavailable"; }
+            if (name.Find("PLANT_") == 0 && bot.GetDestroyableState(entity) < 1) { return "goal_unavailable"; }
         }
     }
     if (name.Find("BUILD_") == 0 && bot.GetClass() != CLASS.ENGINEER) { return "needs_engineer"; }
