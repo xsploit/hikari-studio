@@ -22,6 +22,31 @@ game code belongs, so each new game reuses the same pieces instead of bolting on
 5. **Every new key is optional.** Events without the new keys behave exactly as before (`speak` defaults to `maybe`, `urgency` defaults to `low`).
 6. **No new heavy dependencies.** Use what `requirements.txt` already has. Any optional extra must fall back cleanly when it isn't installed.
 
+## Narrator reactor
+
+`modules/narrator_reactor.py` decides whether an event prompts Hikari, how urgently, and from which comedic angle.
+It reads only contract keys: the `speak` lane, `urgency` (rank first, then legacy `priority`, for the single queue
+slot; `medium`+ skips the cooldown; `critical` cuts off her own narration but never a viewer reply), triggers,
+`bits` and `reset_bits`. Its Studio settings live in the `narrator` config section (`reactorEnabled`,
+`bannedPhrases`, `repeatSimilarity`, `kindCooldownSec`) and show in the AI panel. With `reactorEnabled` off the
+narrator prompts and checks lines as before; the contract lanes (`silent`, `urgency`) are still honoured.
+
+- **Urgency never interrupts yet.** `high` goes next after the current turn finishes; `critical` goes next, ahead of
+  `high`. Neither cuts off a viewer reply, the host or her own narration. Stale, out-of-audience, invalid or already
+  covered events never take the queue slot from a valid one.
+- **No status narration, legacy events included.** An event whose facts are only standing status (health, ammo,
+  alive, respawned, loadout, a bare `state` snapshot) and that has no trigger does not prompt. This is intentional.
+- **Kind cooldown and producer pacing.** An event kind prompts at most once per `kindCooldownSec`, unless it is
+  `high` / `critical` or carries a trigger. A producer that paces a kind itself sets `cadence_sec`; the cooldown for
+  that event never exceeds it (`0` opts out), so a 90 s quiet beat still fires every 90 s.
+- **Line check.** On the streamed path the check runs phrase by phrase: a banned or repeated phrase ends the line
+  there, and only the voiced prefix is recorded (ledger and repeat memory). A rejected first phrase, or a rejected
+  whole line on the non-streamed path, gets one regeneration with a nudge, then the line is dropped.
+- **Running bits** come only from observed facts (`bits`, triggers). A suggested joke angle is never recorded as
+  something she said.
+- **death_correction** (Studio's own correction after a stale health claim) is `urgency: high`, so it outranks any
+  legacy event regardless of priority. It is a fact correction, so this is intended.
+
 ## Event contract
 
 See the docstring in `core/game_events.py`. Build events with `make_event(...)` or `speech_event(...)`

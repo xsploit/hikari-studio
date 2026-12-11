@@ -37,7 +37,7 @@ from aiohttp.web_runner import GracefulExit
 from core.config import (
     FRAME_SECTIONS, ConfigStore, EXPRESSION_PRESETS, EYE_STYLE_PRESETS, ROOM_AMBIENT_MAP, SHADER_PRESETS, default_config,
     mask_secrets, public_config, sanitize_ai_brain_patch, sanitize_ambient_patch, sanitize_lipsync_patch,
-    sanitize_memory_patch, sanitize_section, sanitize_vision_patch, secrets_set,
+    sanitize_memory_patch, sanitize_narrator_patch, sanitize_section, sanitize_vision_patch, secrets_set,
 )
 from core.customizer import (
     DEFAULT_CUSTOMIZER_CFG,
@@ -65,6 +65,7 @@ from modules.fish_asr_stream import FishAsrError, FishAsrSession, MAX_SESSION_BY
 from modules.fish_duplex import FishDuplexController, clean_voice_id, compose_session_prompt
 from modules.fish_tts_stream import FISH_FREE_MODELS, FISH_TRANSPORTS, clean_for_speech, heard_prefix, heard_words
 from modules.ambient_presence import AmbientPresenceMonitor
+from modules.narrator_reactor import Attempt, NarratorReactor, should_replace, skips_cooldown
 from modules.lipsync import LiveLipSyncEngine
 from modules.memory_store import (
     CATEGORIES, COMPANION_KINDS, MemoryClosedError, MemoryStore, PinLimitError, temporal_label,
@@ -115,7 +116,8 @@ LIBRARY_DIR = MODELS_DIR / "library"                 # extra Inochi2D puppets (.
 HIKARI_MODEL = MODELS_DIR / "Hikari-v28-Custom.inp"
 MINT_CLI = DEFAULT_MINT_CLI
 HIKARI_LABEL = "Hikari (Custom)"
-CONFIG_SECTIONS = ("stage", "camera", "shader", "rig", "lipsync", "visemes", "ai", "memory", "vision", "ambient")
+CONFIG_SECTIONS = ("stage", "camera", "shader", "rig", "lipsync", "visemes", "ai", "memory", "vision", "ambient",
+                   "narrator")
 CHAT_MOOD_WEIGHT = 0.3                # one reviewed chat line nudges her mood a little; a hyped chat moves it a lot
 PROBE_VIEWER_COOLDOWN_SEC = 600.0     # she calls out the same viewer's injection attempt at most every 10 min
 PROBE_GLOBAL_COOLDOWN_SEC = 120.0     # and any injection attempt at most every 2 min
@@ -2606,6 +2608,9 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     commentary_wake = asyncio.Event()
     last_commentary_at = float("-inf")
     commentary_retry_after = float("-inf")
+    # Narrator reactor (modules/narrator_reactor.py): whether / how urgently / from what angle she narrates.
+    narrator = NarratorReactor(runtime.config.data.get("narrator"))
+    runtime.narrator = narrator
     twitch_channel = ""
     twitch_command_help = ViewerCommandHelp()
     last_twitch_reply_at = float("-inf")
@@ -2899,6 +2904,10 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         get_mood = getattr(runtime.decisions, "get_mood_state", None)
         mood = get_mood() if callable(get_mood) else None
         label = mood.get("label") if isinstance(mood, dict) else None
+        # Narrator reactor: trigger facts, running bits, a mood-weighted angle and what to avoid ("" when off).
+        notes = narrator.cue(event, (event.get("facts") if facts is None else facts) or {}, mood).text
+        if notes:
+            cue += " " + notes
         msgs.append({"role": "system", "content": NARRATOR_STYLE + (
             f" Your mood right now: {label}. Let it show: tilted when you keep dying, insufferable when you are winning."
             if label else "")})
@@ -2918,7 +2927,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         if kind in ("quiet_beat", "death_correction", ""):
             return ""
         facts = event.get("facts") if isinstance(event.get("facts"), dict) else {}
-        detail = {k: v for k, v in facts.items() if k not in ("state", "event", "status", "note")}
+        detail = {k: v for k, v in facts.items()       # bits / reset_bits: volatile callback metadata
+                  if k not in ("state", "event", "status", "note", "bits", "reset_bits")}
         return json.dumps([kind, str(event.get("status") or ""), detail], sort_keys=True, ensure_ascii=False,
                           default=str)
 
@@ -3035,6 +3045,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                     enqueue_commentary({
                         "kind": "death_correction",
                         "priority": 8,
+                        "urgency": "high",          # goes next and skips the cooldown (game_events contract)
                         "expires_at": last_death_cut + 14.0,
                         "fish_model": event.get("fish_model"),
                         "audience_check": event.get("audience_check"),
@@ -3044,12 +3055,13 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         return False
 
     async def _stream_commentary(owner: ChatTurn, event: dict[str, Any], msgs: list[dict[str, str]],
-                                 cap: Any, lip_gen_start: int) -> str:
+                                 cap: Any, lip_gen_start: int, rejected: list[Any] | None = None) -> str:
         """Auto Yapper at ordinary Studio speed: the same queue / audience / freshness rules, but the line streams
         LLM -> per-phrase outbound screen -> Fish PCM -> SegmentPlayer (lip-sync + Studio + OBS voice). The voice
         lane is claimed BEFORE generation (nothing is synthesized ahead and parked any more); until her first audio
         a pending viewer reply, the host, a barge-in or a stale event stops it silently. Returns the line that was
-        really voiced ("" = nothing spoken)."""
+        really voiced ("" = nothing spoken). `rejected` collects the narrator reactor's verdict when it stopped the
+        line before anything was heard (so the caller may regenerate once)."""
         nonlocal commentary_phase, last_death_cut
         time_sensitive = bool(event.get("time_sensitive"))
         while not _commentary_lane_free():
@@ -3074,6 +3086,11 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             if not player._audible and (twitch_replies.has_pending() or not _commentary_prep_valid(owner, event)):
                 return False                     # nothing heard yet: a viewer reply / stale event goes first
             plain = strip_vocal_tags(" ".join([*said, *phrases])).strip()
+            verdict = narrator.check_line(plain, narrator.speech_refs(event))   # Narrator reactor: banned / repeat
+            if not verdict.ok:
+                if rejected is not None and not player._audible:
+                    rejected.append(verdict)
+                return False
             if _repeats_recent(plain):
                 return False
             claim = _LIVE_HEALTH_CLAIM.search(plain)
@@ -3128,7 +3145,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                         info = runtime.handle_interrupt()
                         await runtime.broadcast_json({"type": "interrupt", "interrupted": True,
                                                       "spoken": info["spoken"]})
-                        enqueue_commentary({"kind": "death_correction", "priority": 8,
+                        enqueue_commentary({"kind": "death_correction", "priority": 8, "urgency": "high",
                                             "expires_at": last_death_cut + 14.0, "fish_model": event.get("fish_model"),
                                             "audience_check": event.get("audience_check")})
                         break
@@ -3194,11 +3211,22 @@ def build_app(runtime: StudioRuntime) -> web.Application:
 
             def _delivered(line: str) -> None:
                 _mark_covered(event, line)
+                narrator.record_spoken(event, line)       # Narrator reactor: repeat memory + running bits
                 if chat_upto >= 0:
                     twitch_context.mark_narrated(chat_upto)
 
             if event.get("kind") != "death_correction" and _public_stream_ready():
-                spoken = await _stream_commentary(owner, event, msgs, cap, lip_gen_start)
+                async def _streamed(attempt_msgs: list[dict[str, str]]) -> Attempt:
+                    # Narrator reactor: a line it stopped before anything was heard may be regenerated once.
+                    nonlocal commentary_phase
+                    if runtime._chat_turn is owner:
+                        runtime._chat_turn = None
+                        commentary_phase = "preparing"
+                    held: list[Any] = []
+                    said = await _stream_commentary(owner, event, attempt_msgs, cap, lip_gen_start, rejected=held)
+                    return Attempt(said, held[0] if held and not said else None)
+
+                spoken = await narrator.speak_checked(_streamed, msgs)
                 if spoken:
                     played = True
                     _delivered(spoken)
@@ -3206,11 +3234,21 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             if event.get("kind") == "death_correction":
                 raw_reply = plain = _DEATH_CORRECTION
             else:
-                ok, raw_reply = await _barge_guard(owner, asyncio.wait_for(_complete_commentary(msgs), 25.0))
-                if not ok or not isinstance(raw_reply, str) or not raw_reply.strip():
-                    return False
+                async def _completed(attempt_msgs: list[dict[str, str]]) -> Attempt:
+                    ok, raw = await _barge_guard(owner, asyncio.wait_for(_complete_commentary(attempt_msgs), 25.0))
+                    if not ok or not isinstance(raw, str) or not raw.strip():
+                        return Attempt()
+                    text = strip_vocal_tags(raw).strip()
+                    if not text or not _commentary_prep_valid(owner, event):
+                        return Attempt()
+                    verdict = narrator.check_line(text, narrator.speech_refs(event))   # Narrator reactor
+                    if not verdict.ok:
+                        return Attempt(rejected=verdict)
+                    return Attempt("" if _repeats_recent(text) else raw)
+
+                raw_reply = await narrator.speak_checked(_completed, msgs)
                 plain = strip_vocal_tags(raw_reply).strip()
-                if not plain or not _commentary_prep_valid(owner, event) or _repeats_recent(plain):
+                if not plain:
                     return False
                 ok, approved = await _barge_guard(
                     owner, _approve_public(plain, 10.0)
@@ -3311,7 +3349,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 if pending_commentary is event:      # (covered: the same beat was voiced recently)
                     pending_commentary = None
                 continue
-            min_gap = (0.0 if event.get("kind") == "death_correction"
+            min_gap = (0.0 if skips_cooldown(event)      # Narrator reactor: urgency medium+ skips the cooldown
                        else max(30.0, min(120.0, float(event.get("min_interval_sec", 38.0)))))
             wait_for = max(last_commentary_at + min_gap - now, commentary_retry_after - now)
             if wait_for > 0:
@@ -3326,6 +3364,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             commentary_turn = owner
             commentary_phase = "preparing"
             commentary_time_sensitive = bool(event.get("time_sensitive"))
+            narrator.note_prompted(event)                # Narrator reactor: starts this kind's cooldown
             try:
                 spoken = await _deliver_commentary(owner, event)
                 if spoken:
@@ -3345,14 +3384,21 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         if _closing() is not None or not isinstance(event, dict):
             return False
         incoming = dict(event)
+        if not narrator.gate(incoming).prompt:           # Narrator reactor: speak lane, kind cooldown, status-only
+            return False                                 # (recorded for later callbacks, never prompts)
         eff_model = str(incoming.get("fish_model") or runtime.ai.cfg.get("fishModel") or "").strip().lower()
         if incoming.get("time_sensitive") and eff_model in FISH_FREE_MODELS:
             return False
         now = time.monotonic()
         incoming.setdefault("captured_mono", now)       # when the event's own snapshot was taken (freshness gate)
+        # An event that is already stale, out of audience, invalid or covered never takes the slot from one that is
+        # still good (drain_commentary would only discard it).
+        if (now >= float(incoming.get("expires_at") or 0.0) or not _commentary_audience_ok(incoming)
+                or not _commentary_state_ok(incoming) or _event_covered(incoming, now)):
+            return False
         existing = pending_commentary
         if existing is not None and now < float(existing.get("expires_at") or 0.0) and _commentary_state_ok(existing):
-            if int(incoming.get("priority", 1)) < int(existing.get("priority", 1)):
+            if not should_replace(existing, incoming):   # Narrator reactor: urgency rank first, then priority
                 return False
         pending_commentary = incoming
         commentary_wake.set()
@@ -3819,6 +3865,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             vals = sanitize_vision_patch(raw)             # enabled / model / providerOrder / mode (enum)
         elif sec == "ambient":
             vals = sanitize_ambient_patch(raw)            # off by default: local window category & idle reactions
+        elif sec == "narrator":
+            vals = sanitize_narrator_patch(raw)           # Studio-wide Auto Yapper reactor (every game / source)
         elif sec in FRAME_SECTIONS:
             # rig / camera / shader / stage / visemes feed the 60 FPS loop: type-checked against the defaults,
             # NaN / Inf / non-numeric dropped, numbers clamped, rig.overrides finite [x, y] pairs only.
@@ -3854,6 +3902,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             amb = getattr(runtime, "ambient", None)
             if amb is not None:
                 amb.update_config(vals)
+        elif sec == "narrator":
+            narrator.update_config(vals)
         elif sec == "rig":
             runtime.sync_rig_flags()
             if "idlePhraseSec" in vals and runtime.config.data["rig"].get("idleClip"):
@@ -4546,6 +4596,9 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     async def api_ambient_status(_req):
         amb = getattr(runtime, "ambient", None)
         return web.json_response({"ok": True, "ambient": amb.status() if amb is not None else {"enabled": False}})
+
+    async def api_narrator_status(_req):
+        return web.json_response({"ok": True, "narrator": narrator.status()})
 
     async def api_memory_self_list(_req):
         notes = await runtime.memory.list_companion_notes()
@@ -5905,6 +5958,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     app.router.add_post("/api/memory/clear", api_clear_memory)
     app.router.add_get("/api/memory/status", api_memory_status)
     app.router.add_get("/api/ambient/status", api_ambient_status)
+    app.router.add_get("/api/narrator/status", api_narrator_status)
     app.router.add_get("/api/memory/self", api_memory_self_list)
     app.router.add_post("/api/memory/self", api_memory_self_add)
     app.router.add_delete("/api/memory/self/{note_id}", api_memory_self_delete)

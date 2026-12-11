@@ -9,6 +9,29 @@ const BRAIN_MODES = [
   ['vercel_fish', 'Vercel AI Gateway + Fish Speech', 'Any gateway model with provider pinning, voiced by Fish'],
 ];
 
+// Studio-wide Auto Yapper reactor (config `narrator`): applies to every game and event source.
+function narratorGroup(store) {
+  const nar = store.config.narrator || {};
+  const on = nar.reactorEnabled !== false;
+  const setN = (vals) => store.patch('narrator', vals);
+  return group('Auto Yapper narrator', [
+    toggle({ label: 'Narrator reactor',
+      desc: 'Picks which game moments she reacts to, suggests a fresh joke angle, and blocks repeats and stock phrases. Off: narration works as before.',
+      checked: on, onChange: (v) => { setN({ reactorEnabled: v }); store.rerenderPanel(); } }),
+    on ? slider({ label: 'Same-moment cooldown', desc: 'One kind of moment prompts her at most once in this window, unless it is urgent or notable.',
+      min: 0, max: 600, step: 5, value: nar.kindCooldownSec ?? 75, def: 75, suffix: ' s',
+      onInput: (v) => setN({ kindCooldownSec: v }) }) : null,
+    on ? slider({ label: 'Repeat strictness', desc: 'How similar a phrase may be to her recent lines. Checked phrase by phrase as she speaks: a repeat ends the line there; a rejected first phrase is regenerated once, then dropped. Lower is stricter.',
+      min: 0.2, max: 0.95, step: 0.05, value: nar.repeatSimilarity ?? 0.5, def: 0.5,
+      onInput: (v) => setN({ repeatSimilarity: v }) }) : null,
+    on ? row({ title: 'Banned phrases', desc: 'One per line; case and punctuation are ignored. She is told to avoid them. Checked phrase by phrase as she speaks: a banned phrase ends the line there; if it is her first phrase, the line is regenerated once, then dropped.',
+      control: el('textarea', { rows: 5, text: (Array.isArray(nar.bannedPhrases) ? nar.bannedPhrases : []).join('\n'),
+        'aria-label': 'Banned narrator phrases', spellcheck: false,
+        onchange: (e) => setN({ bannedPhrases: e.target.value.split('\n').map((p) => p.trim()).filter(Boolean) }) }),
+      stack: true }) : null,
+  ].filter(Boolean), { desc: 'How Hikari comments on games and other live events' });
+}
+
 const FISH_TRANSPORTS = [
   ['sse', 'SSE Streaming (Fastest)'],
   ['ws', 'WebSocket Stream'],
@@ -854,6 +877,8 @@ export function renderAiPanel(store) {
         }),
       }),
     ]),
+
+    narratorGroup(store),
 
     group('Voice Designer (Fish Audio)', [renderVoiceDesigner(store, { onSaved: onVoiceSaved })],
       { desc: 'Design a brand-new voice from a description and save it to your Fish account' }),
