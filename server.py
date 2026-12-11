@@ -89,7 +89,9 @@ from modules.memory_store import PromptContext
 from modules import context_notes
 from modules.onair_ledger import OnAirLedger
 from modules.public_voice import PublicVoicePolicy
-from modules.voice_admission import ChatTurn, VoiceAdmission
+from modules.voice_admission import (
+    COHOST_ON_AIR_INSTRUCTION, HOST_ROLE_COHOST, ON_AIR_SOURCE, ChatTurn, VoiceAdmission,
+)
 from modules.twitch_session import CHAT_MOOD_WEIGHT, PluginGameAdapter, TwitchSession  # noqa: F401  (server.CHAT_MOOD_WEIGHT)
 from modules.match_context import match_state
 from modules.turn_context import (
@@ -651,7 +653,7 @@ class SegmentPlayer:
         self.rt = runtime
         # "twitch" / "commentary" = public speech: its pcm_* / speech events carry `source`, which is what lets
         # them (and only them) reach an OBS voice source (StudioRuntime.broadcast_json). "" = private voice.
-        self.source = source if source in ("twitch", "commentary") else ""
+        self.source = source if source in ("twitch", "commentary", ON_AIR_SOURCE) else ""
         self.on_first_audio = on_first_audio
         self.q: asyncio.Queue = asyncio.Queue()
         self.started = asyncio.Event()           # first segment is playing
@@ -1601,7 +1603,8 @@ class StudioRuntime:
         if self.onair is not None and text:
             try:
                 stored = await asyncio.to_thread(
-                    self.onair.record_line, self.onair_channel(), "reply" if lane == "twitch" else "commentary",
+                    self.onair.record_line, self.onair_channel(),
+                    "reply" if lane in ("twitch", ON_AIR_SOURCE) else "commentary",
                     text, src_msg_id=str(msg_id or ""), src_login=str(login or ""))
             except Exception as exc:
                 print(f"[Hikari Studio] On-air ledger write failed: {exc.__class__.__name__}", flush=True)
@@ -1940,9 +1943,10 @@ class StudioRuntime:
         kind = payload.get("type")
         obs_update = kind in ("config_sync", "model_changed")
         stage_update = obs_update or kind in ("state", "profiles")
-        # Public speech only (Twitch replies / game commentary): a WAV `speech` event, or the live raw-PCM phrase
-        # events of a public SegmentPlayer. Private voice never carries a public `source`, so it never reaches OBS.
-        public_voice = (payload.get("source") in ("twitch", "commentary")
+        # Public speech only (Twitch replies / game commentary / stream-mode replies to the host): a WAV `speech`
+        # event, or the live raw-PCM phrase events of a public SegmentPlayer. Private voice never carries a public
+        # `source`, so it never reaches OBS.
+        public_voice = (payload.get("source") in ("twitch", "commentary", ON_AIR_SOURCE)
                         and ((kind == "speech" and bool(payload.get("audioUrl")))
                              or kind in ("pcm_start", "pcm_chunk", "pcm_end")))
         lanes = [ch for ch in self._viewer_lanes(exclude)
@@ -2230,7 +2234,7 @@ class StudioRuntime:
             fired = player.reply_emote
         else:
             evt = await self.speak_text(reply, action=act, decision=decision, tag=tag, wav_path=wav_path,
-                                        synth=False, is_chat=source != "twitch", source=source,
+                                        synth=False, is_chat=not source, source=source,
                                         on_playback_start=on_playback_start)
             speech_end = time.monotonic() + float(evt.get("duration") or 3.8)
             # ... as she says hi back: her voice starts right here. If a voice was expected but synthesis produced
@@ -2570,6 +2574,13 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     # Voice admission (modules/voice_admission.py): host vs public lanes, the Studio mode, host input sources.
     voice = VoiceAdmission(runtime, mode=lambda: studio_mode(runtime.config.data))
     runtime.voice = voice
+    # Stream mode's on-air thread with the host: (host line, her approved + voiced reply). Public content only;
+    # in memory, never in her private history, and dropped when the Studio leaves stream mode.
+    _cohost_turns: collections.deque[tuple[str, str]] = collections.deque(maxlen=6)
+
+    def _cohost_history() -> list[dict[str, str]]:
+        return [m for host_line, reply in _cohost_turns
+                for m in ({"role": "user", "content": host_line}, {"role": "assistant", "content": reply})]
     aux_sockets: set[web.WebSocketResponse] = set()      # open /ws/asr + /ws/fish-pcm sockets (see on_shutdown)
 
     async def capture_screen(source: str | None = None, image_data_url: Any = None):
@@ -3370,6 +3381,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         elif sec == "narrator":
             narrator.update_config(vals)
         elif sec == "studio":
+            if voice.host_role() != HOST_ROLE_COHOST:
+                _cohost_turns.clear()                     # the on-air thread with the host ends with stream mode
             if not voice.public_lanes_open():
                 # personal mode: nothing already queued for the public lanes is spoken, and they go quiet now
                 twitch_session.clear_pending_replies()
@@ -3792,6 +3805,12 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         runtime._chat_inflight = getattr(runtime, "_chat_inflight", 0) + 1
         runtime._ai_busy = True
         turn_twitch_channel = twitch_session.channel if twitch else ""
+        # Stream mode: the host is her co-host ON AIR, and this turn is public end to end (decided once, here): a
+        # public-safe prompt (no private notes, recall, history or interruption notes - the on-air ledger and the
+        # live game context instead), the outbound guard, the OBS voice and the on-air ledger. Nothing of it enters
+        # her private history or memory.
+        cohost = not twitch and voice.host_role() == HOST_ROLE_COHOST
+        public = twitch or cohost
         runtime.set_interaction("thinking")
         pre_voiced: Path | None = None
         player: SegmentPlayer | None = None
@@ -3839,6 +3858,12 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                     ledger_block = runtime.onair_block(twitch_session.onair_skip(), kinds=("reply",))
                     runtime.receipts.add("context", **cap.receipt, ledgerChars=len(ledger_block))
                     ctx = PromptContext(pinned=ledger_block, dynamic=reply_game_block(cap.block, msg))
+                elif cohost:
+                    # On air with the host: her earlier on-air replies + live game data; never private memory.
+                    cap = await capture_live(runtime.hooks, runtime, lane=ON_AIR_SOURCE, query=msg)
+                    ledger_block = runtime.onair_block((), kinds=("reply",))
+                    runtime.receipts.add("context", **cap.receipt, ledgerChars=len(ledger_block))
+                    ctx = PromptContext(pinned=ledger_block, dynamic=reply_game_block(cap.block, msg))
                 else:
                     ctx = await runtime.prompt_context(msg, greeting=greeting)   # (the Vision Eye runs meanwhile)
             except BaseException:
@@ -3857,6 +3882,28 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 gen_kw = {"screen_observation": ""} if look_error else {}
             if owner.turn_id is not None:
                 gen_kw["turn"] = owner.turn_id     # the turn is already open (begin_turn below, under the lock)
+
+            async def public_reply(raw: str) -> str:
+                """Outbound guard for a line that goes on air (Twitch reply, or a stream-mode reply to the host)."""
+                text = strip_vocal_tags(raw)
+                if not await _approve_public(text, 12):
+                    twitch_session.count_outbound_blocked()
+                    return ""
+                tag = explicit_cue_tag(raw)
+                return f"[{tag}] {text}" if tag else text
+
+            if cohost:
+                ctx.history_override = [*_cohost_history(), {"role": "user", "content": msg}]
+                ctx.dynamic = "\n".join(part for part in (ctx.dynamic, COHOST_ON_AIR_INSTRUCTION) if part)
+                gen_kw["reply_guard"] = public_reply
+                gen_kw["ephemeral"] = True
+                if _public_stream_ready():
+                    player = runtime.new_segment_player(source=ON_AIR_SOURCE)
+                    kw = {k: v for k, v in gen_kw.items() if k not in ("reply_guard", "ephemeral")}
+                    text, pre_voiced = await runtime.ai.generate_reply_with_voice(
+                        msg, ctx, on_segment=player.push_pcm, on_stream=player.push_stream, ephemeral=True,
+                        phrase_gate=_public_phrase_gate(12.0), lane="twitch", image_data_url=image_data_url, **kw)
+                    return text
             if twitch:
                 if ctx is None:
                     ctx = PromptContext()
@@ -3869,15 +3916,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 ]
                 ctx.dynamic = "\n".join(part for part in sys_parts if part)
                 ctx.aux_user_message = aux_json
-
-                async def public_reply(raw: str) -> str:
-                    text = strip_vocal_tags(raw)
-                    if not await _approve_public(text, 12):
-                        twitch_session.count_outbound_blocked()
-                        return ""
-                    tag = explicit_cue_tag(raw)
-                    return f"[{tag}] {text}" if tag else text
-
                 gen_kw["reply_guard"] = public_reply
                 gen_kw["ephemeral"] = True
                 if _public_stream_ready():
@@ -3893,7 +3931,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                         msg, ctx, on_segment=player.push_pcm, on_stream=player.push_stream, ephemeral=True,
                         phrase_gate=_public_phrase_gate(12.0), lane="twitch", **kw)
                     return text
-            if runtime.ai.voices_inline and not twitch:
+            if runtime.ai.voices_inline and not public:
                 if runtime.config.data["ai"].get("segmentedPlayback", True):
                     player = runtime.new_segment_player()
                 text, pre_voiced = await runtime.ai.generate_reply_with_voice(
@@ -3906,7 +3944,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         try:
             async with chat_lock:                  # history: user turn + reply stay paired and in order
                 begin = getattr(runtime.ai, "begin_turn", None)
-                if begin is not None and not twitch:
+                if begin is not None and not public:
                     # The viewer's line enters history / SQLite NOW, before the first step a barge-in can cancel
                     # (screen look, memory recall). An interrupt during those steps therefore closes THIS turn
                     # ("[interrupted before speaking]") instead of rewriting the previous turn's finished reply and
@@ -3922,7 +3960,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                     if eye is not None:
                         eye.cancel()
                     abort = getattr(runtime.ai, "abort_turn", None)
-                    if abort is not None and not twitch:
+                    if abort is not None and not public:
                         await abort()
         except Exception:
             if player is not None:
@@ -3966,10 +4004,10 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                                       "decisions": {"user": user_decision.to_dict()}, "brainMode": runtime.ai.brain_mode,
                                       "usedVision": bool(vision), **vision, **look_error},
                                      status=502)
-        if not twitch:
-            runtime.commit_context(ctx, reply, delivered=True)   # private turns only; public Twitch is ephemeral
+        if not public:
+            runtime.commit_context(ctx, reply, delivered=True)   # private turns only; public turns are ephemeral
         # Persist live mood + relationship session count (works in browser/CLI mode, not only Tauri shutdown)
-        if not twitch and hasattr(runtime.memory, "record_session_mood"):
+        if not public and hasattr(runtime.memory, "record_session_mood"):
             st_mood = runtime.decisions.get_mood_state() or {}
             runtime.spawn(runtime.memory.record_session_mood(
                 str(st_mood.get("label") or "neutral"),
@@ -3981,7 +4019,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         decision_task = _track_turn_task(asyncio.create_task(runtime.decisions.decide(reply, "reply")))
         # Delivery (classic TTS synthesis, the re-voiced rest of a broken stream) is cancellable too: a barge-in
         # that lands here stops the Fish request instead of letting her start speaking after she was cut off.
-        source = {"source": "twitch"} if twitch else {}
+        source = {"source": "twitch"} if twitch else {"source": ON_AIR_SOURCE} if cohost else {}
         if twitch and twitch_state is not None:
             def _mark_audio_started() -> None:
                 twitch_state["audio_started"] = True
@@ -4012,6 +4050,11 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             await runtime.onair_record("twitch", clean, msg_id=twitch_trigger.id if twitch_trigger else "",
                                        login=twitch_trigger.login if twitch_trigger else "")
             await twitch_session.confirm_ledger_write(turn_twitch_channel, twitch_trigger)
+        if (cohost and clean and (evt.get("audioUrl") or evt.get("voiced") or not runtime.ai.cfg.get("ttsEnabled", True))
+                and not turn.get("incomplete")):
+            # an on-air reply to the host that was approved AND voiced: the co-host thread + the on-air ledger
+            _cohost_turns.append((msg[:500], clean))
+            await runtime.onair_record(ON_AIR_SOURCE, clean)
         # The LLM stream died after part of the reply was already voiced: that part was delivered (and is what is
         # returned), but the turn is reported as INCOMPLETE - never as an ordinary finished reply.
         incomplete: dict[str, Any] = {}
@@ -4025,7 +4068,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             "emote": (reply_decision.emote or "") if reply_decision else "",
             "decisions": {"user": user_decision.to_dict(), "reply": reply_decision.to_dict() if reply_decision else None},
             "decisionPending": reply_decision is None,
-            "brainMode": runtime.ai.brain_mode, "memories": runtime.memory.last_recall,
+            "brainMode": runtime.ai.brain_mode, "memories": [] if public else runtime.memory.last_recall,
             "context": ctx.debug if ctx is not None else {},
             "recallMs": round(runtime.memory.last_recall_ms, 3),
             "turn": turn,

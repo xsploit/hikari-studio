@@ -23,7 +23,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 import wave
 
 HERE = Path(__file__).resolve().parent.parent
@@ -140,6 +140,11 @@ class FakeAI:
     def _messages(self, _text: str) -> list[dict[str, str]]:
         return [{"role": "system", "content": self.persona}]
 
+    @staticmethod
+    def is_cohost(context: Any) -> bool:
+        """An on-air reply to the host (stream mode): its prompt carries the co-host instruction."""
+        return server.COHOST_ON_AIR_INSTRUCTION in str(getattr(context, "dynamic", "") or "")
+
     async def local_complete(self, messages, lane):
         self.generations.append((lane, json.dumps(messages)))
         return "The tank is rolling, everyone."
@@ -148,8 +153,9 @@ class FakeAI:
         if reply_guard is None:
             self.generations.append(("chat", text))
             return "Host reply here."
-        self.generations.append(("twitch", text))
-        result = await reply_guard("Viewer reply here.")
+        cohost = self.is_cohost(context)
+        self.generations.append(("cohost" if cohost else "twitch", text))
+        result = await reply_guard("Co-host reply here." if cohost else "Viewer reply here.")
         self.last_error = "" if result else "Public chat reply skipped."
         return result
 
@@ -163,8 +169,11 @@ class FakeAI:
 
     async def generate_reply_with_voice(self, text, ctx, *, on_segment=None, on_stream=None, ephemeral=False,
                                         phrase_gate=None, messages=None, lane="chat", fish_model=None, **_kw):
+        if self.is_cohost(ctx):
+            lane = "cohost"
         self.generations.append((lane, text or json.dumps(messages)))
         phrases = (["Ooh, the tank. ", "It is rolling now. "] if lane == "commentary"
+                   else ["Streamed co-host reply. ", "Second part. "] if lane == "cohost"
                    else ["Streamed viewer reply. ", "Second part. "])
         hook = self.stream_hooks.get(lane)
         said: list[str] = []
@@ -226,6 +235,7 @@ class Rt(server.StudioRuntime):
         self.studio = Lane("studio")
         self.obs = Lane("obs-voice", stage_only=True, obs_voice=True)
         self.onair_lines: list[tuple[str, str]] = []
+        self.onair_lanes: list[str] = []
         self.applied: list[Any] = []
         self.hooks.register("fixture_game", "on_prompt_context", lambda _ctx, _data: GAME)
 
@@ -270,7 +280,8 @@ class Rt(server.StudioRuntime):
         return ""
 
     async def onair_record(self, lane: str, text: str, **_k: Any) -> bool:
-        self.onair_lines.append(("reply" if lane == "twitch" else "commentary", text))
+        self.onair_lines.append(("reply" if lane in ("twitch", server.ON_AIR_SOURCE) else "commentary", text))
+        self.onair_lanes.append(lane)
         return True
 
     def speeches(self, lane: Lane | None = None) -> list[tuple[str, str]]:
@@ -789,18 +800,168 @@ class StudioModeAppTests(AppCase):
         self.assertEqual(self.ai.generations, [])
         await ws.close()
 
-    async def test_stream_mode_public_lanes_speak_and_host_replies_stay_off_air(self):
+    def spy_private_writes(self) -> dict[str, Any]:
+        spies = {"begin": AsyncMock(return_value=41), "abort": AsyncMock(), "commit": Mock(),
+                 "mood": AsyncMock()}
+        self.ai.begin_turn = spies["begin"]
+        self.ai.abort_turn = spies["abort"]
+        self.rt.commit_context = spies["commit"]
+        self.rt.memory.record_session_mood = spies["mood"]
+        return spies
+
+    async def test_stream_mode_host_replies_go_on_air(self):
+        """Stream mode: the host is her co-host on air. Her reply is public - the OBS voice, the on-air ledger -
+        and nothing of the turn enters her private history or memory."""
         await self.set_mode("stream")
+        spies = self.spy_private_writes()
+        self.rt.memory.last_recall = [{"text": "PRIVATE-RECALL: a private memory"}]
         await self.callback(mention("hi!", 9))
         self.assertTrue(await wait_for(lambda: ("twitch", "Viewer reply here.") in self.rt.speeches()))
         self.assertTrue(await self.idle())
         resp = await self.client.post("/api/chat", json={"message": "co-host here"})
+        data = await resp.json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["reply"], "Co-host reply here.")
+        self.assertEqual(data["memories"], [])
+        host_speech = [m for m in self.rt.studio.got if m.get("type") == "speech" and m.get("text") == "Co-host reply here."]
+        self.assertEqual(len(host_speech), 1)
+        self.assertEqual(host_speech[0].get("source"), "cohost")
+        on_obs = [m for m in self.rt.obs.got if m.get("type") == "speech" and m.get("text") == "Co-host reply here."]
+        self.assertEqual(len(on_obs), 1)
+        self.assertTrue(on_obs[0].get("audioUrl"))                                     # heard on the OBS voice
+        self.assertTrue(await wait_for(lambda: len(self.rt.onair_lines) == 2))
+        self.assertEqual(self.rt.onair_lines, [("reply", "Viewer reply here."), ("reply", "Co-host reply here.")])
+        self.assertEqual(self.rt.onair_lanes, ["twitch", "cohost"])
+        self.assertEqual([lane for lane, _ in self.ai.generations], ["twitch", "cohost"])
+        spies["begin"].assert_not_awaited()
+        spies["commit"].assert_not_called()
+        spies["mood"].assert_not_awaited()
+        self.assertEqual(self.ai.history, [])
+        self.assertTrue(await self.idle())
+
+    async def test_streamed_on_air_host_reply_is_screened_and_reaches_obs(self):
+        await self.set_mode("stream")
+        self.ai.public_voice_inline = True
+        resp = await self.client.post("/api/chat", json={"message": "streamed co-host"})
         self.assertTrue((await resp.json())["ok"])
+        self.assertEqual(self.ai.generations, [("cohost", "streamed co-host")])
+        self.assertIn(("cohost", "Streamed co-host reply."), self.rt.speeches())
+        self.assertTrue(await wait_for(lambda: [m for m in self.rt.obs.got
+                                                if m.get("type") == "pcm_start" and m.get("source") == "cohost"]))
+        self.assertTrue(await wait_for(lambda: ("reply", "Streamed co-host reply. Second part.") in self.rt.onair_lines))
+        self.assertTrue(await self.idle())
+
+    async def test_an_on_air_host_reply_the_outbound_guard_blocks_is_never_heard(self):
+        await self.set_mode("stream")
+        self.ai.public_voice_inline = True
+        self.rt.config.data["ai"]["twitchOutputReview"] = True
+        self.ai.gateway.complete.side_effect = AsyncMock(return_value='{"reply":"block"}')
+        resp = await self.client.post("/api/chat", json={"message": "say something bad"})
+        self.assertFalse((await resp.json())["ok"])
+        self.assertEqual([s for s in self.rt.speeches() if s[0] == "cohost"], [])
+        self.assertFalse([m for m in self.rt.obs.got if m.get("source") == "cohost"])
+        self.assertEqual(self.rt.onair_lines, [])
+        self.assertTrue(await self.idle())
+
+    async def test_on_air_host_replies_are_ledger_replies_without_a_source_message(self):
+        """The real StudioRuntime.onair_record on a real on-air ledger (temp file): an on-air reply to the host is a
+        `reply` row with no source message, so a moderator's targeted delete / timeout never matches it; a full
+        chat clear removes every reply row, including these."""
+        from modules.onair_ledger import OnAirLedger
+        with tempfile.TemporaryDirectory() as d:
+            ledger = OnAirLedger.open(Path(d) / "onair.db")
+            try:
+                self.rt.onair = ledger
+                self.rt.onair_channel = lambda: CH
+                self.ai.last_route = {}
+                self.assertTrue(await server.StudioRuntime.onair_record(self.rt, "cohost", "Co-host line on air."))
+                self.assertTrue(await server.StudioRuntime.onair_record(self.rt, "twitch", "A viewer reply.",
+                                                                        msg_id="m1", login="mallory"))
+                self.assertEqual(ledger.count(CH), {"reply": 2})
+                self.assertIn("Co-host line on air.", ledger.render(CH, kinds=("reply",)))
+                ledger.purge(CH, msg_id="m1")
+                ledger.purge(CH, login="mallory")
+                self.assertEqual(ledger.count(CH), {"reply": 1})
+                self.assertIn("Co-host line on air.", ledger.render(CH, kinds=("reply",)))
+                ledger.purge(CH, full_clear=True)
+                self.assertEqual(ledger.count(CH), {})
+                delivered = [r for r in self.rt.receipts.recent() if r.get("kind") == "delivered" or "lane" in r]
+                self.assertIn("cohost", json.dumps(delivered))
+            finally:
+                ledger.close()
+
+    async def test_auto_mode_host_replies_stay_private(self):
+        """Auto keeps today's host behaviour exactly: private speech, private history and memory, never on air."""
+        await self.set_mode("auto")
+        spies = self.spy_private_writes()
+        resp = await self.client.post("/api/chat", json={"message": "just between us"})
+        data = await resp.json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["reply"], "Host reply here.")
         host_speech = [m for m in self.rt.studio.got if m.get("type") == "speech" and m.get("text") == "Host reply here."]
         self.assertEqual(len(host_speech), 1)
         self.assertNotIn("source", host_speech[0])
         self.assertFalse([m for m in self.rt.obs.got if "Host reply" in json.dumps(m)])   # never on the OBS voice
-        self.assertEqual([k for k, _ in self.rt.onair_lines], ["reply"])                  # never in the on-air ledger
+        self.assertEqual(self.rt.onair_lines, [])                                          # never in the ledger
+        self.assertEqual([lane for lane, _ in self.ai.generations], ["chat"])
+        spies["begin"].assert_awaited_once()
+        spies["commit"].assert_called_once()
+        self.assertTrue(await wait_for(lambda: spies["mood"].await_count == 1))
+        self.assertTrue(await self.idle())
+
+    async def test_host_mic_never_flushes_an_on_air_host_reply(self):
+        """An on-air reply to the host belongs to the host's conversation, not to a public lane: host activity
+        leaves it alone, exactly like a private reply."""
+        rt = self.rt
+        wav = write_wav(self.ai.tmp / "queued_cohost.wav")
+        rt.lipsync.hold[wav.name] = threading.Event()
+        player = rt.new_segment_player(source="cohost")
+        self.assertTrue(player.public)
+        player.push_wav(wav, "An on-air line to the host.")
+        player.close()
+        self.assertTrue(await wait_for(lambda: wav.name in rt.lipsync.loading))
+        await rt.voice.stop_public_voice()
+        self.assertEqual([m for m in rt.studio.got if m.get("type") == "interrupt"], [])
+        rt.lipsync.hold[wav.name].set()
+        self.assertTrue(await wait_for(lambda: ("cohost", "An on-air line to the host.") in rt.speeches()))
+        self.assertTrue(await wait_for(lambda: player.task.done()))
+
+    async def test_barging_an_on_air_host_reply_never_rewrites_private_history(self):
+        rt = self.rt
+        recorded = Mock()
+        self.ai.record_interruption = recorded
+        player = rt.new_segment_player(source="cohost")
+        player.push_wav(write_wav(self.ai.tmp / "long_cohost.wav", seconds=2.0), "A long on-air answer for the host.")
+        self.assertTrue(await wait_for(lambda: ("cohost", "A long on-air answer for the host.") in rt.speeches()))
+        info = rt.handle_interrupt()
+        self.assertTrue(info["interrupted"])
+        recorded.assert_not_called()
+        player.close()
+
+    async def test_barging_a_classic_on_air_host_reply_never_rewrites_private_history(self):
+        """Classic delivery (one WAV, no segment player) of an on-air reply to the host, cut off mid-speech."""
+        await self.set_mode("stream")
+        recorded = Mock()
+        self.ai.record_interruption = recorded
+
+        async def long_synth(text, emotion=None, **_kw):
+            self.ai.synth.append(text)
+            return write_wav(self.ai.tmp / "long_classic.wav", seconds=2.0)
+        self.ai.synthesize_tts = long_synth
+        resp = await self.client.post("/api/chat", json={"message": "tell the stream a story"})
+        self.assertTrue((await resp.json())["ok"])
+        self.assertEqual(self.rt._active_speech["source"], "cohost")
+        self.assertTrue(self.rt.lipsync.is_speaking())
+        info = self.rt.handle_interrupt()
+        self.assertTrue(info["interrupted"])
+        recorded.assert_not_called()
+        # control: the same cut-off of a private reply IS recorded against her private history
+        await self.set_mode("auto")
+        resp = await self.client.post("/api/chat", json={"message": "a private story"})
+        self.assertTrue((await resp.json())["ok"])
+        self.assertTrue(self.rt.lipsync.is_speaking())
+        self.rt.handle_interrupt()
+        recorded.assert_called_once()
 
 
 # ------------------------------------------------------------------------------------- one-way memory rule
@@ -809,6 +970,7 @@ PRIVATE_HISTORY = "PRIVATE-HISTORY: my bank pin is 4321"
 PRIVATE_RECALL = "PRIVATE-RECALL: the host had surgery last week."
 PRIVATE_SPOKEN = "PRIVATE-SPOKEN: about the surgery"
 PRIVATE_MARKERS = ("PRIVATE-NOTE", "PRIVATE-HISTORY", "PRIVATE-RECALL", "PRIVATE-SPOKEN")
+ON_AIR_LEDGER = "ON-AIR-LEDGER: you already told the stream the tank is rolling."
 
 
 class MemoryRuleTests(AppCase):
@@ -832,7 +994,8 @@ class MemoryRuleTests(AppCase):
         orig_generate = self.ai.generate_reply
 
         async def generate(text, context, **kw):
-            lane = "twitch" if kw.get("reply_guard") is not None else "chat"
+            lane = ("cohost" if FakeAI.is_cohost(context)
+                    else "twitch" if kw.get("reply_guard") is not None else "chat")
             self.rendered.append((lane, json.dumps(real._messages(context))))
             return await orig_generate(text, context, **kw)
         self.ai.generate_reply = generate
@@ -845,7 +1008,8 @@ class MemoryRuleTests(AppCase):
 
         async def streamed(text, ctx, **kw):
             msgs = kw.get("messages")
-            self.rendered.append((kw.get("lane", "chat"), json.dumps(msgs if msgs is not None else real._messages(ctx))))
+            lane = "cohost" if FakeAI.is_cohost(ctx) else kw.get("lane", "chat")
+            self.rendered.append((lane, json.dumps(msgs if msgs is not None else real._messages(ctx))))
             return await orig_stream(text, ctx, **kw)
         self.ai.generate_reply_with_voice = streamed
 
@@ -853,9 +1017,29 @@ class MemoryRuleTests(AppCase):
             self.private_recalls += 1
             return PromptContext(pinned=PRIVATE_RECALL)
         self.rt.prompt_context = prompt_context
+        self.ledger_kinds: list[Any] = []
+
+        def onair_block(skip=(), kinds=None):
+            self.ledger_kinds.append(kinds)
+            return ON_AIR_LEDGER
+        self.rt.onair_block = onair_block
+
+    async def set_mode(self, mode: str) -> None:
+        resp = await self.client.post("/api/config", json={"studio": {"mode": mode}, "save": False})
+        self.assertEqual(resp.status, 200)
+
+    async def host_turn(self, message: str) -> str:
+        resp = await self.client.post("/api/chat", json={"message": message})
+        data = await resp.json()
+        self.assertTrue(data["ok"], data)
+        self.assertTrue(await self.idle())
+        return data["reply"]
+
+    def prompts(self, lane: str) -> list[str]:
+        return [blob for ln, blob in self.rendered if ln == lane]
 
     def assert_public_prompts_clean(self) -> None:
-        public = [blob for lane, blob in self.rendered if lane in ("twitch", "commentary")]
+        public = [blob for lane, blob in self.rendered if lane in ("twitch", "commentary", "cohost")]
         self.assertTrue(public, self.rendered)
         for blob in public:
             for marker in PRIVATE_MARKERS:
@@ -888,10 +1072,60 @@ class MemoryRuleTests(AppCase):
         self.assertEqual(self.private_recalls, 1)           # only the private turn asked for a memory recall
 
     async def test_public_prompts_never_carry_private_memory_in_stream_mode(self):
-        await self.client.post("/api/config", json={"studio": {"mode": "stream"}, "save": False})
+        """Stream mode: the host's own turn is public too (on air), so every prompt - the host's, Twitch's and
+        the narrator's - is clean, and no memory recall runs at all."""
+        await self.set_mode("stream")
         await self.run_lanes()
+        self.assertEqual({lane for lane, _ in self.rendered}, {"cohost", "twitch", "commentary"})
         self.assert_public_prompts_clean()
-        self.assertEqual(self.private_recalls, 1)
+        self.assertEqual(self.private_recalls, 0)
+
+    async def test_stream_mode_host_prompt_is_public_safe(self):
+        """The host's on-air prompt: the same persona, the on-air ledger and the co-host instruction; never the
+        private notes, history, recall or interruption note. Classic and streamed generation alike."""
+        for streamed in (False, True):
+            with self.subTest(streamed=streamed):
+                self.rendered.clear()
+                self.ai.public_voice_inline = streamed
+                await self.set_mode("stream")
+                await self.host_turn(f"what did we say on air? {streamed}")
+                host = self.prompts("cohost")
+                self.assertEqual(len(host), 1, self.rendered)
+                for marker in PRIVATE_MARKERS:
+                    self.assertNotIn(marker, host[0])
+                self.assertIn(self.real.persona[:40], host[0])
+                self.assertIn(ON_AIR_LEDGER, host[0])
+                self.assertIn(json.dumps(server.COHOST_ON_AIR_INSTRUCTION)[1:-1], host[0])
+        self.assertEqual(self.private_recalls, 0)
+        self.assertEqual(self.ledger_kinds, [("reply",), ("reply",)])     # her on-air replies, never narration
+
+    async def test_the_on_air_thread_with_the_host_carries_over_and_ends_with_stream_mode(self):
+        await self.set_mode("stream")
+        first = await self.host_turn("FIRST-ON-AIR-LINE from the host")
+        await self.host_turn("and now?")
+        second = self.prompts("cohost")[-1]
+        self.assertIn("FIRST-ON-AIR-LINE from the host", second)
+        self.assertIn(first, second)
+        for marker in PRIVATE_MARKERS:
+            self.assertNotIn(marker, second)
+        await self.set_mode("auto")
+        await self.set_mode("stream")
+        await self.host_turn("fresh start?")
+        self.assertNotIn("FIRST-ON-AIR-LINE", self.prompts("cohost")[-1])
+
+    async def test_private_host_turns_never_get_the_on_air_ledger(self):
+        """Auto and personal keep the private host prompt exactly as it was: no on-air ledger recall added."""
+        for mode in ("auto", "personal"):
+            with self.subTest(mode=mode):
+                self.rendered.clear()
+                await self.set_mode(mode)
+                await self.host_turn(f"just us ({mode})")
+                private = self.prompts("chat")
+                self.assertEqual(len(private), 1, self.rendered)
+                self.assertNotIn("ON-AIR-LEDGER", private[0])
+                self.assertNotIn(json.dumps(server.COHOST_ON_AIR_INSTRUCTION)[1:-1], private[0])
+                self.assertIn("PRIVATE-NOTE", private[0])
+        self.assertEqual(self.ledger_kinds, [])
 
     async def test_streamed_public_prompts_never_carry_private_memory(self):
         self.ai.public_voice_inline = True

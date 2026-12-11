@@ -30,6 +30,12 @@ from typing import Any, Callable, Protocol
 PUBLIC_LANES = ("twitch", "commentary")
 HOST_ROLE_PRIVATE = "private"
 HOST_ROLE_COHOST = "cohost"
+ON_AIR_SOURCE = "cohost"                 # speech source of her on-air replies to the host (stream mode)
+COHOST_ON_AIR_INSTRUCTION = (
+    "You are live on stream right now. The host is talking to you on air as your co-host, and everything you say "
+    "is heard by the viewers. Answer the host's newest message - the last message here - directly, in your normal "
+    "voice. Your earlier on-air lines and the live game data are optional background. Keep it stream-safe: nothing "
+    "from private conversations or personal notes.")
 
 
 class ChatTurn:
@@ -253,7 +259,8 @@ class VoiceAdmission:
         queued_twitch = twitch_turn is not None and twitch_turn.active and current is twitch_turn
         queued_comm = commentary_turn is not None and commentary_turn.active
         player = getattr(rt, "_segment_player", None)
-        public_stream = (player is not None and getattr(player, "public", False)
+        # a public LANE's reply (an on-air reply to the host belongs to the host's turn and is left alone)
+        public_stream = (player is not None and getattr(player, "source", "") in PUBLIC_LANES
                          and (player.remaining() > 0.05 or not player.task.done()))
         public_owner = current is None or current is twitch_turn or current is commentary_turn
         # audible public speech, or a public reply whose next WAV is queued / still loading (quiet lip-sync)
