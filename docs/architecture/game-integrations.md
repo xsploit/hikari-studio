@@ -50,4 +50,23 @@ narrator prompts and checks lines as before; the contract lanes (`silent`, `urge
 ## Event contract
 
 See the docstring in `core/game_events.py`. Build events with `make_event(...)` or `speech_event(...)`
-and pass them to `studio.enqueue_commentary(event)`.
+and pass them to `studio.enqueue_commentary(event)` (or `GameIntegrationPlugin.emit_game_event(event)`).
+
+## Core extension points
+
+To keep game integrations first-class without duplicating boilerplate or modifying `server.py`, core
+provides three small, game-agnostic extension points:
+
+- **`on_game_event` hook (`core/events.py`)**: synchronous notification hook `(ctx, event)` fired whenever
+  a game integration publishes a normalized `core.game_events` dict (including `speak == "silent"` events
+  that are not enqueued for speech). Other plugins can observe game moments without coupling to a specific game.
+- **`HookRegistry.studio_started` (`core/events.py`)**: read-only lifecycle flag set between `on_studio_start`
+  and `on_studio_stop`, so `default_enabled = False` integrations enabled live at runtime know Studio is
+  already running without starting prematurely during discovery.
+- **`GameIntegrationPlugin` (`core/plugins.py`)**: abstract `StudioPlugin` base class (`is_abstract = True`,
+  skipped by auto-discovery) with `default_enabled = False`, automatic `on_studio_start` / `on_studio_stop`
+  (with `run_when_disabled=True` so shutdown awaits cleanup even if the plugin was disabled just before Studio
+  stopped) / `on_prompt_context` wiring, lock-reconciled live toggle and `needs_restart()` handling with
+  task-error observation, `status()` surfaced via `PluginManager.list_metadata()`, `emit_game_event(..., ttl_sec=...)`
+  (which stamps a default monotonic `expires_at` deadline when none is provided so Studio's commentary drain
+  accepts the event), and uniform `start()`, `stop()`, `describe()`, and `decide(...)` extension points.
