@@ -4,16 +4,19 @@ The Auto Yapper lane in ``server.py`` owns the queue, timing, voice and delivery
 so they stay testable and the same for every game and event source:
 
 * **Gate.** ``speak`` lanes from ``core.game_events`` (silent / maybe / always), a per-kind cooldown, and a rule
-  that a status-only event (health, ammo, "I respawned", her loadout) with no trigger never prompts.
-* **Urgency.** Which pending event wins the single queue slot, which ones skip the cooldown, which one may cut off
-  her own narration.
+  that a status-only event (health, ammo, "I respawned", her loadout) with no trigger never prompts. The status rule
+  applies to legacy events too (a bare respawn snapshot): no status narration is a product goal.
+* **Urgency.** Which pending event wins the single queue slot and which ones skip the cooldown. Nothing here
+  interrupts a line in progress: live interruption is not supported yet (``critical`` goes next, ahead of ``high``).
 * **Cue notes.** Plain facts about what happened (trigger, killer, cause), up to three running bits to call back
   to, and one joke angle drawn from a mood-weighted deck. Info, not direction: no line is ever scripted.
 * **Line check.** Banned stock phrases and lexical repeats (word 3-gram Jaccard) against her recent narrator lines
-  and any speech she is reacting to. One regeneration with a nudge, then the line is dropped.
+  and any speech she is reacting to. On the streamed path it runs phrase by phrase: a rejected phrase ends the line
+  there (what was already voiced stays, and only that is recorded); a rejected FIRST phrase, or a whole line on the
+  non-streamed path, gets one regeneration with a nudge, then the line is dropped.
 
 It is game-agnostic: it reads only the contract keys (``speak``, ``urgency``, ``facts.trigger`` / ``cause`` /
-``killer`` / ``victim`` / ``bits`` / ``reset_bits``, speech facts) plus generic signals such as how recently an
+``killer`` / ``victim`` / ``bits`` / ``reset_bits``, speech facts, ``cadence_sec``) plus generic signals such as how recently an
 event kind prompted. It never branches on a game's name or its event kinds. Pure Python with no I/O: the clock,
 the random source and the language-model calls are injected.
 """
@@ -71,24 +74,21 @@ class Angle:
     id: str
     text: str                          # the suggestion shown to the model: an angle, never a line
     moods: frozenset[str]              # mood buckets that favour it (angry / smug / sad / neutral)
-    callback: str = ""                 # running-bit template once spoken about a target ("{target}")
 
 
-def _angle(id_: str, text: str, moods: str, callback: str = "") -> Angle:
-    return Angle(id_, text, frozenset(moods.split()), callback)
+def _angle(id_: str, text: str, moods: str) -> Angle:
+    return Angle(id_, text, frozenset(moods.split()))
 
 
 ANGLES: tuple[Angle, ...] = (
     _angle("blame_map", "blame the map", "angry"),
-    _angle("petty_grudge", "petty grudge against whoever got you", "angry",
-           "you started a petty grudge against {target}"),
+    _angle("petty_grudge", "petty grudge against whoever got you", "angry"),
     _angle("fake_humble", "fake-humble brag", "smug"),
-    _angle("bot_conspiracy", "conspiracy theory about the bots or the game being rigged", "angry neutral",
-           "you floated a conspiracy theory about {target}"),
+    _angle("bot_conspiracy", "conspiracy theory about the bots or the game being rigged", "angry neutral"),
     _angle("overreaction", "dramatic overreaction to something small", "angry neutral"),
     _angle("deadpan", "deadpan understatement", "neutral sad"),
     _angle("bargain_chat", "bargain with chat", "sad"),
-    _angle("vow_revenge", "vow revenge", "angry", "you vowed revenge on {target}"),
+    _angle("vow_revenge", "vow revenge", "angry"),
     _angle("rate_it", "rate the moment out of 10", "smug neutral"),
     _angle("the_plan", "pretend it was the plan all along", "smug"),
     _angle("roast_self", "roast yourself", "sad"),
@@ -104,8 +104,7 @@ ANGLES: tuple[Angle, ...] = (
     _angle("lower_bar", "quietly lower your expectations", "sad"),
     _angle("mundane", "compare it to something mundane from everyday life", "neutral"),
     _angle("suspense", "claim you were building suspense on purpose", "sad smug"),
-    _angle("performance_review", "give the other player an unsolicited performance review", "smug angry",
-           "you gave {target} a performance review"),
+    _angle("performance_review", "give the other player an unsolicited performance review", "smug angry"),
     _angle("existential", "sudden tiny existential crisis", "sad neutral"),
 )
 
@@ -120,9 +119,12 @@ def skips_cooldown(event: dict[str, Any]) -> bool:
     return urgency_rank(effective_urgency(event)) >= urgency_rank("medium")
 
 
-def preempts(event: dict[str, Any]) -> bool:
-    """critical: interrupt her current narration now (never a viewer reply)."""
-    return effective_urgency(event) == "critical"
+def producer_cadence(event: dict[str, Any]) -> float | None:
+    """The producer's own pacing for this kind (``cadence_sec``), or None when it declares none."""
+    raw = event.get("cadence_sec")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw != raw or raw < 0:
+        return None
+    return float(raw)
 
 
 def queue_rank(event: dict[str, Any]) -> tuple[int, int]:
@@ -264,11 +266,9 @@ class NarratorReactor:
         self.angles: tuple[Angle, ...] = tuple(angles)
         self._deck: list[Angle] = []
         self._last_angle: Angle | None = None
-        self._cue_angle: Angle | None = None
         self._kind_prompted: dict[str, float] = {}
         self._lines: collections.deque[str] = collections.deque(maxlen=RECENT_LINES)
         self._counts: dict[str, Any] = {}
-        self._callbacks: collections.deque[tuple[float, str, str]] = collections.deque(maxlen=12)
         self._trigger_log: collections.deque[tuple[float, str, str]] = collections.deque(maxlen=12)
         self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=30)
         self.stats = {"silent": 0, "statusOnly": 0, "kindCooldown": 0, "regenerated": 0, "dropped": 0}
@@ -304,6 +304,9 @@ class NarratorReactor:
         if not has_trigger and self._status_only(facts):
             return self._deny("status_only", speak, urgency)
         cooldown = float(self.cfg.get("kindCooldownSec") or 0)
+        cadence = producer_cadence(event)
+        if cadence is not None:                          # never throttle a kind below its producer's own pacing
+            cooldown = min(cooldown, cadence)
         last = self._kind_prompted.get(str(event.get("kind") or ""))
         if (cooldown > 0 and last is not None and now - last < cooldown and not has_trigger
                 and urgency_rank(urgency) < urgency_rank("high")):
@@ -334,7 +337,6 @@ class NarratorReactor:
         facts = _facts(event)
         if facts.get("reset_bits") is True:
             self._counts.clear()
-            self._callbacks.clear()
             self._trigger_log.clear()
         bits = facts.get("bits")
         if isinstance(bits, dict):
@@ -384,9 +386,6 @@ class NarratorReactor:
                           ("death_streak", "{n} deaths without an elimination")):
             if _int(counts.get(key)) >= 3:
                 add(text.format(n=_int(counts.get(key))), "")
-        for at, text, target in reversed(self._callbacks):
-            if now - at <= CALLBACK_TTL_SEC:
-                add(f"{text} {_ago(now - at)}", target)
         own = {(t, self._target(facts)) for t in _triggers(facts)}       # this moment's trigger is not a callback
         for at, trig, who in reversed(self._trigger_log):
             if now - at <= CALLBACK_TTL_SEC and (trig, who) not in own:
@@ -419,7 +418,6 @@ class NarratorReactor:
             mood: dict[str, Any] | None = None) -> Cue:
         """Reactor notes for the narrator cue: what happened, running bits, one angle, and what to avoid."""
         if not self.enabled:
-            self._cue_angle = None
             return Cue("", None)
         facts = _facts(event) if facts is None else (facts if isinstance(facts, dict) else {})
         notes: list[str] = []
@@ -434,7 +432,6 @@ class NarratorReactor:
         if bits:
             notes.append("Running bits you could call back to, only if one fits: " + "; ".join(bits) + ".")
         angle = self.draw_angle(mood)
-        self._cue_angle = angle
         if angle is not None:
             notes.append(f"Angle idea, take it or leave it: {angle.text}.")
         notes.append("Don't report raw status (your health, ammo, being alive, respawning, your loadout) unless "
@@ -527,15 +524,11 @@ class NarratorReactor:
         return ""
 
     def record_spoken(self, event: dict[str, Any], line: str) -> None:
-        """A narrator line was really voiced: remember it for the repeat check, and the cue's angle as a bit."""
+        """A narrator line was really voiced (only what was voiced): remember it for the repeat check. The angle
+        that was merely suggested is never recorded as something she said; callbacks come from facts only."""
         norm = normalize(line)
-        if not norm:
-            return
-        self._lines.append(norm)
-        angle, self._cue_angle = self._cue_angle, None
-        target = self._target(_facts(event))
-        if angle is not None and angle.callback and target:
-            self._callbacks.append((self.clock(), angle.callback.format(target=target), target))
+        if norm:
+            self._lines.append(norm)
 
     # ------------------------------------------------------------------ status
     def status(self) -> dict[str, Any]:
