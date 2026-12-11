@@ -5242,11 +5242,14 @@ def build_app(runtime: StudioRuntime) -> web.Application:
 
     async def _release_listening(turn_no: int) -> None:
         """A transcript that no chat turn picked up (the page closed, the request never came) must not leave her
-        "listening" - that holds both public lanes - beyond the transcript wait."""
+        "listening" - that holds both public lanes - beyond the transcript wait. A mic still held then (possibly a
+        prompt that is then declined) is re-checked until it clears; a newer utterance owns "listening" from its start."""
         await asyncio.sleep(TRANSCRIPT_TURN_WAIT_SEC)
-        state = getattr(runtime.rig, "get_interaction_state", lambda: "")()
-        if turn_no == asr_turns and state == "listening" and not voice.host_inputs.speaking():
-            runtime.set_interaction("idle")
+        while turn_no == asr_turns and getattr(runtime.rig, "get_interaction_state", lambda: "")() == "listening":
+            if not voice.host_inputs.speaking():
+                runtime.set_interaction("idle")
+                return
+            await asyncio.sleep(0.5)
 
     async def api_capture(_req):
         """The Studio mic opened for one push-to-talk utterance: stamp it now (first line). The page sends the id with

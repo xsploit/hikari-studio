@@ -911,6 +911,22 @@ class AbandonedTranscriptTests(ModeCase):
         await second.send_str(json.dumps({"type": "cancel"}))
         await second.close()
 
+    async def test_a_mic_busy_when_the_wait_ends_releases_listening_once_it_clears(self):
+        """Another tab opened its mic (a permission prompt) as the wait ended and the prompt was then declined: no
+        utterance came of it, so "listening" is released once the mic clears."""
+        rt = self.rt
+        await self.set_mode("auto")
+        await self.utterance()
+        tab = await self.client.ws_connect("/ws")
+        await tab.send_str(json.dumps({"type": "host_mic", "active": True}))
+        self.assertTrue(await wait_for(rt.voice.host_inputs.speaking, 2.0))
+        await asyncio.sleep(0.8)                                         # past the transcript wait
+        self.assertEqual(rt._interaction_state, "listening")             # (the host might be talking)
+        await tab.send_str(json.dumps({"type": "host_mic", "active": False}))
+        self.assertTrue(await wait_for(lambda: rt._interaction_state != "listening", 3.0),
+                        "listening stayed stuck after the mic cleared")
+        await tab.close()
+
 
 # --- every await point x every mode switch ------------------------------------------------------------------------
 
