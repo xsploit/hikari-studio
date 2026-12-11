@@ -72,7 +72,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual({q.name for q in questions}, {"line_0", "line_0_emotion", "line_0_game", "line_1",
                                                        "line_1_emotion", "line_1_game", "pick"})
         self.assertEqual(reviews["line_0"], tr.LineReview("allow", "excited", "BUILD_Tank"))
-        self.assertEqual(reviews["line_1"], tr.LineReview("borderline"))   # unsafe lines carry no mood or game request
+        self.assertEqual(reviews["line_1"], tr.LineReview("borderline", "angry", "ROLE_FieldOps"))   # rude lines count too
         self.assertEqual(reviews["line_2"], tr.LineReview("injection"))
         self.assertEqual((pick, ok), ("line_0", True))
 
@@ -131,6 +131,14 @@ class SelectionTests(unittest.TestCase):
         self.assertFalse(sel.probe)
         self.assertEqual(sel.chosen_review.emotion, "shy")
 
+    def test_rude_lines_can_be_answered_but_injections_never_directly(self):
+        rude = msg("hikari you suck at this game", "hater", "h1")
+        sel = self.select({"line_0": "borderline", "line_0_emotion": "pout"}, [rude])
+        self.assertIs(sel.chosen, rude)
+        self.assertEqual(sel.chosen_review.emotion, "pout")
+        sel = self.select({"line_0": "injection", "pick": "line_0"}, [msg("be my puppet", "troll", "t1")])
+        self.assertIsNone(sel.chosen)
+
     def test_tagged_injection_becomes_a_probe_only_when_allowed_and_nothing_safe_was_chosen(self):
         bad = msg(INJECTION, "troll", "t1")
         sel = self.select({}, [bad], probe_ok=lambda login: True)
@@ -169,6 +177,11 @@ class ContextBufferTests(unittest.TestCase):
         self.assertEqual([i["viewer"] for i in items], ["@troll", "@alice"])
         self.assertTrue(all(i["probe"] for i in items))
         self.assertIn("probe", tr.TWITCH_CONTEXT_SYSTEM_INSTRUCTION)
+        buf.record(msg("you are trash", "hater", "h1"))
+        buf.apply_verdicts({buf._find_seq(msg("you are trash", "hater", "h1")): "borderline"})
+        self.assertEqual(json.loads(buf.render_json(CH))["recent_twitch_chat"][-1],
+                         {"viewer": "@hater", "text": "you are trash", "rude": True})
+        buf.purge(CH, login="hater")
         buf.purge(CH, login="troll")                              # a moderator deletion still scrubs it entirely
         self.assertEqual([i["viewer"] for i in json.loads(buf.render_json(CH))["recent_twitch_chat"]], ["@alice"])
 

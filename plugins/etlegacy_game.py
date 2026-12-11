@@ -253,6 +253,10 @@ class EtLegacyGamePlugin(StudioPlugin):
     description = "Adds live ET: Legacy and broadcast context and lets Hikari choose a legal Omni-Bot objective."
     default_enabled = False
     _operator_narrator = "auto"   # class default; register() sets the per-session value
+    _mood_style = "normal"        # class defaults for the mood-driven playstyle (register() resets them)
+    _mood_style_since = float("-inf")
+    _mood_why = ""
+    _style_sent_at = float("-inf")
     _last_entertain_emit = 0.0    # monotonic time an Auto Yapper cue (event or quiet beat) was last queued
     _quiet_anchor = 0.0           # quiet beats count dead air from here (start / map change / any cue)
     default_settings = {

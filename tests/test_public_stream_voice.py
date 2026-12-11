@@ -651,16 +651,17 @@ def freshness_checks() -> None:
     buf.record(make_message("borderline thing", 4, login="gina", mention=False))
     buf.apply_verdicts({0: "allow", 1: "allow", 2: "allow", 3: "borderline"})
     new = buf.new_human_chat("example")
-    check("8. one new eligible line counts as new human chat; spam, bot and blocked do not",
-          [e.text for e in new] == ["hey hikari how was your day"], str([e.text for e in new]))
+    check("8. new human chat counts (rude lines too); spam and bots do not",
+          [e.text for e in new] == ["hey hikari how was your day", "borderline thing"], str([e.text for e in new]))
     buf.mark_narrated(max(e.seq for e in new))
     check("8. after delivery it is not new on repeated ticks", not buf.new_human_chat("example")
           and not buf.new_human_chat("example"))
     pub = json.loads(buf.render_json("example", public_view=True))["recent_twitch_chat"]
-    check("8. the 20-line history is still available for follow-ups (aged, no bot / spam / blocked)",
-          pub == [{"viewer": "@frank", "text": "hey hikari how was your day", "age": "just now"}], str(pub))
+    check("8. the 20-line history is still available for follow-ups (aged, rude tagged, no bot / spam)",
+          pub == [{"viewer": "@frank", "text": "hey hikari how was your day", "age": "just now"},
+                  {"viewer": "@gina", "text": "borderline thing", "rude": True, "age": "just now"}], str(pub))
     legacy = json.loads(buf.render_json("example"))["recent_twitch_chat"]
-    check("8. the non-public rendering is unchanged (blocked placeholder kept)", any(i.get("blocked") for i in legacy))
+    check("8. the non-public rendering shows the rude line too, tagged", any(i.get("rude") for i in legacy))
     check("8. coarse ages", (chat_age_label(10), chat_age_label(200), chat_age_label(1200))
           == ("just now", "a few minutes ago", "earlier"))
     old = json.loads(buf.render_json("example", public_view=True, now=t0 + 1300))["recent_twitch_chat"]

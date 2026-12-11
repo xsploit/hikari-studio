@@ -2798,7 +2798,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
 
     def _apply_chat_effects(channel: str, login: str, msg_id: str, review: Any, *, mood: bool = True) -> None:
         """What the one chat review found besides safety: the line nudges her shared mood and may ask for a game move."""
-        if review.verdict != "allow":
+        if review.verdict not in ("allow", "borderline"):
             return
         nudge = getattr(runtime.decisions, "nudge_mood", None)
         if mood and review.emotion and callable(nudge):
