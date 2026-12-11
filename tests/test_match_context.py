@@ -10,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from modules.match_context import clean_player_name, match_state  # noqa: E402
+from modules.match_context import clean_player_name, match_context, match_state  # noqa: E402
 
 LUA = ROOT / "scripts" / "streaming" / "match_telemetry.lua"
 POSITION = "player_position time={t} slot=3 x=1.0 y=2.0 z=3.0 health=55 class=2 latch=2 round_left=300 team=2 map=goldrush"
@@ -87,12 +87,74 @@ class CombatParsingTests(unittest.TestCase):
     def test_more_than_six_kills_in_one_frame_keeps_all_in_combat_events(self):
         lines = [(1000, POSITION.format(t=1000))]
         for i in range(7):
-            lines.append((1200, f"combat slot=3 victim={10 + i} killer=3 means=4 seq={i + 1} "
-                                f"victim_team=1 killer_team=2 victim_name=Bot victim_name=Bot killer_name=Hikari"))
+            lines.append((1200, f"combat slot=3 victim={10 + i} killer=3 means=4 boot=5000 seq={i + 1} "
+                                f"victim_team=1 killer_team=2 victim_name=Bot killer_name=Hikari"))
         st = _state(*lines)
         self.assertEqual(len(st["recent_combat"]), 6)
         self.assertEqual(len(st["combat_events"]), 7)
         self.assertEqual([e["seq"] for e in st["combat_events"]], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual([e["boot"] for e in st["combat_events"]], [5000] * 7)
+
+    def test_64k_seek_keeps_complete_record_at_newline_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "etconsole.log"
+            first = f"1000 HIKARI_EVENT {POSITION.format(t=1000)}\n"
+            combat = "1200 HIKARI_EVENT combat slot=3 victim=8 killer=3 means=8 boot=99 seq=1 victim_team=1 killer_team=2 victim_name=A killer_name=Hikari\n"
+            # Pad after `combat` so `combat` starts at exact offset (length - 65536), preceded by '\n'.
+            pad_line = "x" * 99 + "\n"
+            tail_body = combat + first + pad_line * 652
+            rem = 65536 - len(tail_body.encode("ascii"))
+            self.assertGreater(rem, 0)
+            tail_body = combat + first + ("y" * (rem - 1) + "\n") + pad_line * 652
+            self.assertEqual(len(tail_body.encode("ascii")), 65536)
+            prefix = "earlier log line\n"
+            log.write_bytes((prefix + tail_body).encode("ascii"))
+            st = match_state(log, map_name="goldrush")
+            self.assertEqual(len(st["recent_combat"]), 1)
+            self.assertEqual(st["recent_combat"][0]["seq"], 1)
+
+            # Without a preceding newline, the partial line at seek start IS discarded.
+            log.write_bytes(("earlier log line without newline" + tail_body).encode("ascii"))
+            st2 = match_state(log, map_name="goldrush")
+            self.assertEqual(st2["recent_combat"], [])
+
+    def test_mod_switchteam_does_not_mark_living_player_dead(self):
+        st = _state(
+            (1000, POSITION.format(t=1000)),
+            (1200, "combat slot=3 victim=3 killer=3 means=59 boot=10 seq=1 victim_team=2 killer_team=2 "
+                   "victim_name=Hikari killer_name=Hikari"),
+        )
+        self.assertEqual(st["health"], 55)
+        self.assertTrue(st["alive"])
+
+    def test_ordered_health_samples_and_standalone_match_context_allowlist(self):
+        import json as _json
+        import os as _os
+        from unittest.mock import patch
+
+        lines = [
+            (1000, POSITION.format(t=1000).replace("health=55", "health=15")),
+            (2000, POSITION.format(t=2000).replace("health=55", "health=45")),
+            (3000, "combat slot=3 victim=8 killer=3 means=8 boot=77 seq=1 victim_team=1 killer_team=2 "
+                   "victim_name=Bot killer_name=Hikari"),
+            (3100, "voice boot=77 seq=2 slot=5 team=2 self=0 scope=team macro=Hi speaker=Bot text="),
+            (3200, "announce boot=77 seq=3 kind=objective text=Gold%20stolen"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "etconsole.log"
+            log.write_text("".join(f"{t} HIKARI_EVENT {body}\n" for t, body in lines), encoding="ascii")
+            st = match_state(log, map_name="goldrush")
+            self.assertEqual([(s["match_time_ms"], s["health"]) for s in st["health_samples"]], [(1000, 15), (2000, 45)])
+            with patch.dict(_os.environ, {"HIKARI_GAME_LOG": str(log)}):
+                rendered = match_context()
+            payload = _json.loads(rendered.removeprefix("Live game observations (data): "))
+            for private_key in ("combat_events", "recent_combat", "health_samples", "health_time_ms",
+                                "position", "round_seed", "recent_voice", "recent_announces",
+                                "seq", "boot", "victim_slot", "killer_slot", "cause_code"):
+                self.assertNotIn(private_key, payload)
+                self.assertNotIn(f'"{private_key}"', rendered)
+            self.assertEqual(payload["health"], 45)
+            self.assertEqual(payload["map"], "Gold Rush")
 
 
 class NameCleaningTests(unittest.TestCase):

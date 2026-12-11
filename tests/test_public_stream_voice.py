@@ -338,8 +338,13 @@ async def rehearsal(tmp: Path) -> None:
         def status(self) -> dict[str, Any]:
             return {"state": "connected", "viewerCount": 1}
 
+    uploads_dir = tmp / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
     try:
-        with patch.object(server, "TwitchChat", side_effect=Intake) as factory:
+        with (
+            patch.object(server, "UPLOADS_DIR", uploads_dir),
+            patch.object(server, "TwitchChat", side_effect=Intake) as factory,
+        ):
             app = server.build_app(rt)
         callback = factory.call_args.args[0]
         async with TestClient(TestServer(app, host="127.0.0.1")) as client:
@@ -640,8 +645,13 @@ async def quiet_beat_prompt(tmp: Path) -> None:
 
         def status(self) -> dict[str, Any]:
             return {"state": "connected", "viewerCount": 1}
+    uploads_dir = tmp / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
     try:
-        with patch.object(server, "TwitchChat", side_effect=Intake) as factory:
+        with (
+            patch.object(server, "UPLOADS_DIR", uploads_dir),
+            patch.object(server, "TwitchChat", side_effect=Intake) as factory,
+        ):
             app = server.build_app(rt)
         callback = factory.call_args.args[0]
         async with TestClient(TestServer(app, host="127.0.0.1")):

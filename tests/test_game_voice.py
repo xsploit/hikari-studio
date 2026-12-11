@@ -148,13 +148,6 @@ class SpeechMappingTests(unittest.TestCase):
         self.assertIsNotNone(general)
         self.assertEqual((general.speaker, general.reply, general.urgency), ("Announcer", "maybe", "medium"))
 
-        # Directly hits her active objective -> always
-        bridge = classify_announce(
-            {"kind": "objective", "text": "The bridge has been constructed!"},
-            current_objective="build tank bridge",
-        )
-        self.assertEqual((bridge.speaker, bridge.reply, bridge.urgency), ("Announcer", "always", "high"))
-
         # Directly names Hikari -> always
         named = classify_announce(
             {"kind": "objective", "text": "Hikari has planted the dynamite!"},
@@ -162,28 +155,95 @@ class SpeechMappingTests(unittest.TestCase):
         )
         self.assertEqual((named.reply, named.urgency), ("always", "high"))
 
-        # Compound objective & ordinal guard: Barrier #2 must NOT trigger always/high when objective is Barrier #1
-        not_barrier = classify_announce(
-            {"kind": "objective", "text": "The Tank has been damaged!"},
-            current_objective="clear the first tank barrier",
+        # Real stock radar.script announcements
+        radar_main = "Allies have breached the Main Entrance and secured the Forward Bunker!"
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": radar_main}, current_objective="breach main entrance").reply,
+            "always",
         )
-        self.assertEqual(not_barrier.reply, "maybe")
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": radar_main}, current_objective="capture forward bunker").reply,
+            "always",
+        )
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": radar_main}, current_objective="breach side entrance").reply,
+            "maybe",
+        )
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "Allies have breached the Side Entrance!"},
+                              current_objective="breach side entrance").reply,
+            "always",
+        )
+        # Shared single noun ("bunker") MUST stay maybe
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "The Bunker MG Nest has been destroyed."},
+                              current_objective="capture forward bunker").reply,
+            "maybe",
+        )
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "Allies have secured the West Radar Parts!"},
+                              current_objective="steal west radar parts").reply,
+            "always",
+        )
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "Allies have secured the West Radar Parts!"},
+                              current_objective="steal east radar parts").reply,
+            "maybe",
+        )
+
+        # Real stock oasis.script announcements (sides & compound names)
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "Allies have destroyed the North Anti-Tank Gun!"},
+                              current_objective="destroy north anti tank gun").reply,
+            "always",
+        )
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "Allies have destroyed the North Anti-Tank Gun!"},
+                              current_objective="destroy south anti tank gun").reply,
+            "maybe",
+        )
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "Allies have built the Old City Water Pump!"},
+                              current_objective="repair old city water pump").reply,
+            "always",
+        )
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "Allies have built the Old City Water Pump!"},
+                              current_objective="repair oasis water pump").reply,
+            "maybe",
+        )
+
+        # Real stock fueldump.script & goldrush.script announcements (ordinals & bridge variants)
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "Allied team has constructed the Foot Bridge!"},
+                              current_objective="build foot bridge").reply,
+            "always",
+        )
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "Allied team has constructed the bridge!"},
+                              current_objective="build foot bridge").reply,
+            "maybe",
+        )
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "The bridge has been constructed!"},
+                              current_objective="build the bridge").reply,
+            "always",
+        )
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "Tank Barrier #1 has been destroyed."},
+                              current_objective="clear the first tank barrier").reply,
+            "always",
+        )
         wrong_barrier = classify_announce(
-            {"kind": "objective", "text": "Tank Barrier #2 has been destroyed!"},
+            {"kind": "objective", "text": "Tank Barrier #2 has been destroyed."},
             current_objective="clear the first tank barrier",
         )
         self.assertEqual((wrong_barrier.reply, wrong_barrier.urgency), ("maybe", "medium"))
-        is_barrier = classify_announce(
-            {"kind": "objective", "text": "Tank Barrier #1 has been destroyed!"},
-            current_objective="clear the first tank barrier",
+        self.assertEqual(
+            classify_announce({"kind": "objective", "text": "The Tank has been damaged!"},
+                              current_objective="clear the first tank barrier").reply,
+            "maybe",
         )
-        self.assertEqual((is_barrier.reply, is_barrier.urgency), ("always", "high"))
-        # Foot bridge vs tank bridge qualifier precision
-        foot_vs_tank = classify_announce(
-            {"kind": "objective", "text": "The bridge has been constructed!"},
-            current_objective="build foot bridge",
-        )
-        self.assertEqual(foot_vs_tank.reply, "maybe")
 
         # Map exit announcement -> maybe, allowed in Intermission
         ended = classify_announce({"kind": "exit", "text": "Timelimit hit."})
@@ -248,17 +308,21 @@ class SpeechMappingTests(unittest.TestCase):
     def test_plugin_emits_contract_speech_events_with_expires_at(self):
         plugin, queued = _plugin_with_queue()
         plugin._last_entertain_emit = 10.0
-        prev = {**_BASE, "class": "Medic", "current_goal": "BUILD_Bridge"}
+        prev = {**_BASE, "class": "Medic", "current_goal": "BUILD_Foot_Bridge",
+                "options": {"BUILD_Foot_Bridge": "build foot bridge"}}
         plugin._detect_match_events({}, prev)  # seed initial snapshot
 
         curr = {
             **prev,
             "recent_announces": [
-                {"kind": "objective", "text": "The bridge has been constructed!", "match_time_ms": 2000},
+                {"boot": 100, "seq": 1, "kind": "objective",
+                 "text": "Allied team has constructed the Foot Bridge!", "match_time_ms": 2000},
             ],
             "recent_voice": [
-                {"scope": "team", "macro": "Thanks", "speaker": "[BOT]Al", "team": "Allies", "self": False, "match_time_ms": 2100},
-                {"scope": "team", "macro": "Medic", "speaker": "[BOT]Pat", "team": "Allies", "self": False, "match_time_ms": 2200},
+                {"boot": 100, "seq": 2, "scope": "team", "macro": "Thanks", "speaker": "[BOT]Al",
+                 "team": "Allies", "self": False, "match_time_ms": 2100},
+                {"boot": 100, "seq": 3, "scope": "team", "macro": "Medic", "speaker": "[BOT]Pat",
+                 "team": "Allies", "self": False, "match_time_ms": 2200},
             ],
         }
         plugin.match = curr
@@ -267,7 +331,8 @@ class SpeechMappingTests(unittest.TestCase):
         self.assertEqual(len(queued), 3)
         ann, chat, med = queued
         self.assertEqual((ann["kind"], ann["source"]), ("speech", "etlegacy"))
-        self.assertEqual(ann["facts"], {"speaker": "Announcer", "text": "The bridge has been constructed!", "reply": "always"})
+        self.assertEqual(ann["facts"], {"speaker": "Announcer",
+                                        "text": "Allied team has constructed the Foot Bridge!", "reply": "always"})
         self.assertEqual(effective_speak(ann), "always")
         self.assertEqual(effective_urgency(ann), "high")
         self.assertGreater(ann["expires_at"], time.monotonic())
@@ -345,6 +410,33 @@ class VoiceGateRateLimitTests(unittest.TestCase):
         self.assertTrue(gate.allow(m1, 200.0))
         self.assertFalse(gate.allow(need_eng, 210.0))  # within 15s voice_reply_cooldown_sec
         self.assertTrue(gate.allow(need_eng, 216.0))   # past cooldown
+
+    def test_buddy_medic_chatter_dedupe_does_not_swallow_team_medic_reply(self):
+        gate = VoiceGate()
+        buddy_med = classify_voice(
+            {"scope": "buddy", "macro": "Medic", "speaker": "[BOT]Pat", "team": "Allies", "self": False},
+            player_team="Allies", player_class="Medic",
+        )
+        team_med = classify_voice(
+            {"scope": "team", "macro": "Medic", "speaker": "[BOT]Pat", "team": "Allies", "self": False},
+            player_team="Allies", player_class="Medic",
+        )
+        self.assertEqual((buddy_med.reply, team_med.reply), ("never", "maybe"))
+        self.assertTrue(gate.allow(buddy_med, 100.0))
+        self.assertTrue(gate.allow(team_med, 101.0))
+
+    def test_lua_reload_with_new_boot_id_does_not_drop_seq_1_speech(self):
+        plugin, queued = _plugin_with_queue()
+        prev = {**_BASE, "round_seed": 100, "match_time_ms": 4000}
+        a1 = {"boot": 1000, "seq": 1, "kind": "objective", "text": "Axis have stolen the gold!", "match_time_ms": 5000}
+        a2 = {"boot": 2000, "seq": 1, "kind": "objective", "text": "The Tank has been damaged!", "match_time_ms": 6000}
+        plugin._detect_match_events({}, prev)
+        curr1 = {**prev, "match_time_ms": 5000, "recent_announces": [a1]}
+        plugin._detect_match_events(prev, curr1)
+        curr2 = {**prev, "match_time_ms": 6000, "recent_announces": [a1, a2]}
+        plugin._detect_match_events(curr1, curr2)
+        self.assertEqual([e["facts"]["text"] for e in queued],
+                         ["Axis have stolen the gold!", "The Tank has been damaged!"])
 
     def test_mid_round_timer_increase_does_not_replay_speech_while_seed_change_resets(self):
         plugin, queued = _plugin_with_queue()
@@ -742,7 +834,10 @@ class ProductionCommentaryQueueTests(unittest.TestCase):
                     def status(self):
                         return {"state": "disconnected"}
 
+                uploads_dir = tmp / "uploads"
+                uploads_dir.mkdir(exist_ok=True)
                 with (
+                    patch.object(server, "UPLOADS_DIR", uploads_dir),
                     patch.object(server, "TwitchChat", side_effect=_DummyTwitch),
                     patch.object(server, "complete_openai_compat", side_effect=_fake_complete),
                     patch.object(server, "_prune_audio_cache", lambda keep=20: None),
@@ -869,7 +964,9 @@ class StaticScriptContractTests(unittest.TestCase):
         self.assertIn("return 0", text)
         self.assertIn("et.trap_Argc()", text)
         self.assertIn('rawOffset:match("^%d+$")', text)
-        self.assertIn("seq=%d", text)
+        self.assertIn("bootId", text)
+        self.assertIn("et.trap_Milliseconds", text)
+        self.assertIn("boot=%d seq=%d", text)
         self.assertIn('fact("voice"', text)
         self.assertIn("function et_Print(text)", text)
         self.assertIn('text:find("HIKARI_EVENT ", 1, true)', text)
@@ -891,12 +988,12 @@ class StaticScriptContractTests(unittest.TestCase):
         self.assertNotIn('"already_built"', unavail.group(0))
         self.assertNotIn('"already_destroyed"', unavail.group(0))
 
-        # Stock callout cooldown sharing in Hikari's detour goal
+        # Stock callout cooldown is enforced via Python telemetry (dead EVENT.TEAM_VOICE removed from GM)
         detour_text = DETOUR_GM.read_text(encoding="utf-8")
         self.assertEqual(detour_text.count("{"), detour_text.count("}"))
-        self.assertIn("this.Events[EVENT.TEAM_VOICE]", detour_text)
-        self.assertIn("HikariCalloutMedicUntil", detour_text)
-        self.assertIn("HikariCalloutAmmoUntil", detour_text)
+        self.assertNotIn("this.Events[EVENT.TEAM_VOICE]", detour_text)
+        doc_text = (ROOT / "docs" / "architecture" / "game-integrations.md").read_text(encoding="utf-8")
+        self.assertIn("self=True", doc_text)
 
 
 if __name__ == "__main__":

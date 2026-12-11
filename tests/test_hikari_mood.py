@@ -359,14 +359,46 @@ class CombatFactsPluginTests(unittest.TestCase):
         self.assertEqual(self.plugin.events[-1][2]["urgency"], "high")
 
         # Two grenade kills (multi_kill, high) followed by an ordinary death (low) keeps the multi_kill cue
+        # AND applies mood nudges for every combat event in order (two kills + death).
+        self.plugin.events.clear()
+        self.decisions.nudges.clear()
+        self.plugin._reset_tactical_state()
+        self.prev = dict(_BASE)
+        k1 = {**_obit(5000, 4, died=False, victim="[BOT]A"), "boot": 100, "seq": 1}
+        k2 = {**_obit(5000, 4, died=False, victim="[BOT]B"), "boot": 100, "seq": 2}
+        d1 = {**_obit(5200, 8, died=True, killer="[BOT]C"), "boot": 100, "seq": 3}
+        kind, _, kw = self.feed(k1, k2, d1, alive=False)
+        self.assertEqual((kind, kw["detail"]["trigger"], kw["urgency"]), ("elimination", "multi_kill", "high"))
+        self.assertEqual(self.decisions.nudges, [("excited", 1.0), ("excited", 1.0), ("pout", 1.0)])
+
+        # Mid-round Lua reload resets seq to 1 with a new boot id: both seq=1 kills count
+        self.plugin.events.clear()
+        self.plugin._reset_tactical_state()
+        r1 = {**_obit(7000, 8, died=False, victim="[BOT]X"), "boot": 1000, "seq": 1}
+        r2 = {**_obit(8000, 8, died=False, victim="[BOT]Y"), "boot": 2000, "seq": 1}
+        self.feed(r1)
+        _, _, kw2 = self.feed(r1, r2)
+        self.assertEqual(kw2["detail"]["bits"]["kills"], 2)
+
+        # Interleaved health samples and kill inside one poll: 15 HP -> kill -> distinct 15 HP (>2s later) = clutch
         self.plugin.events.clear()
         self.plugin._reset_tactical_state()
         self.prev = dict(_BASE)
-        k1 = {**_obit(5000, 4, died=False, victim="[BOT]A"), "seq": 1}
-        k2 = {**_obit(5000, 4, died=False, victim="[BOT]B"), "seq": 2}
-        d1 = {**_obit(5200, 8, died=True, killer="[BOT]C"), "seq": 3}
-        kind, _, kw = self.feed(k1, k2, d1, alive=False)
-        self.assertEqual((kind, kw["detail"]["trigger"], kw["urgency"]), ("elimination", "multi_kill", "high"))
+        kill_mid = {**_obit(11000, 8, died=False, victim="[BOT]Z"), "boot": 3000, "seq": 1}
+        snap_interleaved = {
+            **_BASE,
+            "health": 15, "health_time_ms": 13500, "match_time_ms": 13500,
+            "health_samples": [
+                {"match_time_ms": 10000, "health": 15, "alive": True},
+                {"match_time_ms": 13500, "health": 15, "alive": True},
+            ],
+            "recent_combat": [kill_mid],
+        }
+        with patch.object(self.plugin, "_build_tactical_context", return_value={}):
+            self.plugin._detect_match_events(self.prev, snap_interleaved)
+        kind_c, _, kw_c = self.plugin.events[-1]
+        self.assertEqual((kind_c, kw_c["detail"]["trigger"], kw_c["urgency"]),
+                         ("elimination", "clutch_survival", "medium"))
 
         # 7 kills in one frame via combat_events are all tallied
         self.plugin.events.clear()
