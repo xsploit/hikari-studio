@@ -116,9 +116,46 @@ function et_ClientDisconnect(clientNum)
     end
 end
 
+-- Display name without ET color codes, as Q_CleanStr does: "^" followed by any character other than
+-- NUL or "^" that is graphic (or a non-ASCII byte) is a color code; then only printable ASCII is kept.
+local function cleanName(name)
+    local out, i, n = {}, 1, #name
+    while i <= n do
+        local c = name:byte(i)
+        local nxt = name:byte(i + 1)
+        if c == 94 and nxt ~= nil and nxt ~= 94 and (nxt >= 128 or (nxt > 32 and nxt < 127)) then
+            i = i + 2
+        else
+            if c >= 32 and c <= 126 then out[#out + 1] = string.char(c) end
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
+-- A name field that can never break the space-separated key=value line: "%", whitespace and "=" are
+-- percent-encoded (the Python reader decodes them). Empty when the world did it.
+local function nameField(slot)
+    local maxClients = tonumber(et.trap_Cvar_Get("sv_maxclients")) or 64
+    if slot == nil or slot < 0 or slot >= maxClients then return "" end
+    local name = cleanName(slotName(slot)):sub(1, 36)
+    return (name:gsub("[%%%s=]", function(ch) return ("%%%02X"):format(ch:byte()) end))
+end
+
+local function teamOf(slot)
+    local maxClients = tonumber(et.trap_Cvar_Get("sv_maxclients")) or 64
+    if slot == nil or slot < 0 or slot >= maxClients then return -1 end
+    local team = et.gentity_get(slot, "sess.sessionTeam")
+    if team == 1 or team == 2 then return team end
+    return -1
+end
+
 function et_Obituary(victim, killer, meansOfDeath)
     if tracked ~= nil and (victim == tracked or killer == tracked) then
-        fact("combat", ("slot=%d victim=%d killer=%d means=%d"):format(tracked, victim, killer, meansOfDeath))
+        -- The first four fields are unchanged for older readers; names stay last because they are text.
+        fact("combat", ("slot=%d victim=%d killer=%d means=%d victim_team=%d killer_team=%d victim_name=%s killer_name=%s")
+            :format(tracked, victim, killer, meansOfDeath, teamOf(victim), teamOf(killer),
+                nameField(victim), nameField(killer)))
     end
 end
 

@@ -1,0 +1,107 @@
+"""ET telemetry log -> match_state combat entries (killer, victim, teams), and the Lua line that feeds it."""
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from modules.match_context import clean_player_name, match_state  # noqa: E402
+
+LUA = ROOT / "scripts" / "streaming" / "match_telemetry.lua"
+POSITION = "player_position time={t} slot=3 x=1.0 y=2.0 z=3.0 health=55 class=2 latch=2 round_left=300 team=2 map=goldrush"
+
+
+def _state(*lines: str) -> dict:
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "etconsole.log"
+        log.write_text("".join(f"{t} HIKARI_EVENT {body}\n" for t, body in lines), encoding="ascii")
+        return match_state(log, map_name="goldrush")
+
+
+class CombatParsingTests(unittest.TestCase):
+    def test_new_line_keeps_killer_victim_and_teams(self):
+        st = _state((1000, POSITION.format(t=1000)),
+                    (1500, "combat slot=3 victim=3 killer=7 means=17 victim_team=2 killer_team=1 "
+                           "victim_name=Hikari killer_name=[BOT]^1Mor^7gan"),
+                    (1800, "combat slot=3 victim=9 killer=3 means=26 victim_team=1 killer_team=2 "
+                           "victim_name=Big%20Boss%3D1 killer_name=Hikari"))
+        died, elim = st["recent_combat"]
+        self.assertEqual(died["event"], "died")
+        self.assertEqual((died["killer"], died["victim"]), ("[BOT]Morgan", "Hikari"))
+        self.assertEqual((died["killer_team"], died["victim_team"]), ("Axis", "Allies"))
+        self.assertEqual((died["self_inflicted"], died["by_world"]), (False, False))
+        self.assertEqual(died["cause_code"], 17)
+        self.assertEqual(elim["event"], "eliminated an opponent")
+        self.assertEqual((elim["killer"], elim["victim"], elim["victim_team"]), ("Hikari", "Big Boss=1", "Axis"))
+        self.assertEqual(st["health"], 0)                   # the death is newer than the last sample
+
+    def test_world_and_self_kills(self):
+        st = _state((1000, POSITION.format(t=1000)),
+                    (1200, "combat slot=3 victim=3 killer=1022 means=32 victim_team=2 killer_team=-1 "
+                           "victim_name=Hikari killer_name="),
+                    (1300, "combat slot=3 victim=3 killer=3 means=4 victim_team=2 killer_team=2 "
+                           "victim_name=Hikari killer_name=Hikari"))
+        world, own = st["recent_combat"]
+        self.assertTrue(world["by_world"])
+        self.assertIsNone(world["killer"])
+        self.assertIsNone(world["killer_team"])
+        self.assertTrue(own["self_inflicted"])
+        self.assertFalse(own["by_world"])
+
+    def test_legacy_line_parses_exactly_as_before_plus_derived_flags(self):
+        st = _state((1000, POSITION.format(t=1000)), (1100, "combat slot=3 victim=8 killer=3 means=8"))
+        (item,) = st["recent_combat"]
+        self.assertEqual({k: item[k] for k in ("event", "cause_code", "match_time_ms")},
+                         {"event": "eliminated an opponent", "cause_code": 8, "match_time_ms": 1100})
+        self.assertNotIn("victim", item)
+        self.assertNotIn("killer_team", item)
+        self.assertNotIn("killer", item)                     # unknown, not "nobody"
+
+    def test_numeric_looking_names_do_not_disturb_the_numbers(self):
+        st = _state((1000, POSITION.format(t=1000)),
+                    (1100, "combat slot=3 victim=8 killer=3 means=8 victim_team=1 killer_team=2 "
+                           "victim_name=1337 killer_name=Hikari"))
+        (item,) = st["recent_combat"]
+        self.assertEqual((item["victim"], item["cause_code"], item["event"]), ("1337", 8, "eliminated an opponent"))
+
+
+class NameCleaningTests(unittest.TestCase):
+    def test_color_codes_and_encoding(self):
+        self.assertEqual(clean_player_name("^1Red^7Baron"), "RedBaron")
+        self.assertEqual(clean_player_name("a^^1b"), "a^b")           # "^^" is not a color code; "^1" is
+        self.assertEqual(clean_player_name("x^ y"), "x^ y")            # "^" + space is literal text
+        self.assertEqual(clean_player_name("Big%20Boss%25"), "Big Boss%")
+        self.assertEqual(clean_player_name("tab%09bell%07"), "tabbell")
+        self.assertEqual(clean_player_name("  "), "")
+        self.assertEqual(len(clean_player_name("n" * 80)), 36)
+
+
+class LuaContractTests(unittest.TestCase):
+    """The Lua cannot run here (no ET server or Lua interpreter); check the line it prints statically."""
+
+    def setUp(self):
+        self.text = LUA.read_text(encoding="utf-8")
+        body = re.search(r"function et_Obituary\(.*?\nend", self.text, re.S)
+        self.assertIsNotNone(body)
+        self.body = body.group(0)
+
+    def test_obituary_keeps_legacy_fields_first_and_adds_people(self):
+        fmt = re.search(r'fact\("combat", \("([^"]+)"\)', self.body).group(1)
+        self.assertTrue(fmt.startswith("slot=%d victim=%d killer=%d means=%d "), fmt)
+        self.assertTrue(fmt.endswith("victim_name=%s killer_name=%s"), fmt)
+        self.assertIn("victim_team=%d killer_team=%d", fmt)
+        self.assertIn("nameField(victim), nameField(killer)", self.body)
+
+    def test_names_are_cleaned_and_encoded_in_lua(self):
+        self.assertIn("local function cleanName(name)", self.text)
+        self.assertIn('name:gsub("[%%%s=]"', self.text)               # space, "%" and "=" are percent-encoded
+        self.assertIn("c == 94 and nxt ~= nil and nxt ~= 94", self.text)  # "^" + non-"^" char = color code
+
+
+if __name__ == "__main__":
+    unittest.main()

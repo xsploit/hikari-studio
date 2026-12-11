@@ -10,8 +10,11 @@ import time
 
 import httpx
 
+from core.game_events import make_event
 from core.plugins import StudioPlugin
+from modules.combat_tracker import TRIGGER_ORDER, CombatResult, CombatTracker, Obituary
 from modules.decision_engine import ChoiceQuestion, run_typed_decision
+from modules.et_means_of_death import describe as describe_death
 from modules.etlegacy_game import (EtLegacyGame, GameActionResult, PLAYSTYLES, coarse_sector, objective_label,
                                    obs_output_live)
 from modules.fish_tts_stream import FISH_FREE_MODELS
@@ -57,7 +60,10 @@ _UNSUPPORTED_GRENADE_DETAIL = (
     "and has no EVENT.WEAPON_FIRE completion callback."
 )
 _STOPWORDS = frozenset({"the", "a", "an", "to", "for", "of", "on", "next", "spawn", "switch"})
-_TIME_SENSITIVE_EVENTS = frozenset({"died", "elimination", "respawned", "goal_blocked"})
+_TIME_SENSITIVE_EVENTS = frozenset({"died", "elimination", "survived", "respawned", "goal_blocked"})
+SOURCE_ID = "etlegacy"          # core.game_events source id for every event this integration emits
+# Combat triggers that should reach her next (urgency "high"); any other trigger is "medium".
+_HIGH_URGENCY_TRIGGERS = frozenset({"nemesis", "revenge_kill", "self_kill", "teamkilled", "multi_kill", "notable_cause"})
 _EVENT_PRIORITY: dict[str, int] = {
     "round_result": 6,
     "map_changed": 5,
@@ -72,6 +78,7 @@ _EVENT_PRIORITY: dict[str, int] = {
     "quiet_beat": 0,          # dead-air filler: any real event replaces it in the single-slot queue
     "died": 2,
     "elimination": 2,
+    "survived": 2,
     "respawned": 1,
     "goal_blocked": 1,
 }
@@ -247,6 +254,44 @@ def _sanitized_public_facts(match: dict, live: bool | None, channel: str) -> dic
     return out
 
 
+def _combat_key(item: dict) -> tuple[int, str, str, str]:
+    """Dedup key for one recent_combat entry; names keep two kills in the same server frame apart."""
+    return (int(item.get("match_time_ms") or 0), str(item.get("event") or ""),
+            str(item.get("victim") or ""), str(item.get("killer") or ""))
+
+
+def _trigger_rank(trigger: str | None) -> int:
+    return TRIGGER_ORDER.index(trigger) if trigger in TRIGGER_ORDER else len(TRIGGER_ORDER)
+
+
+def _combat_urgency(triggers: tuple[str, ...]) -> str:
+    if _HIGH_URGENCY_TRIGGERS.intersection(triggers):
+        return "high"
+    return "medium" if triggers else "low"
+
+
+def _combat_facts(item: dict, triggers: tuple[str, ...], bits: dict) -> dict:
+    """Public narration facts for one obituary: plain cause, display names, trigger and tallies only.
+    The MOD number, client slots and positions never leave the integration."""
+    out: dict = {}
+    cause = describe_death(item.get("cause_code")).cause
+    if cause != "unknown":
+        out["cause"] = cause
+    for side in ("killer", "victim"):
+        name = item.get(side)
+        if isinstance(name, str) and name.strip():
+            out[side] = name.strip()
+    if triggers:
+        out["trigger"] = triggers[0]
+    out["bits"] = dict(bits)
+    return out
+
+
+def _role_token(name: str) -> str:
+    """Normalize a class name so that Field Ops, FieldOps and ROLE_FieldOps compare equal."""
+    return re.sub(r"[^a-z]", "", str(name or "").lower().removeprefix("role_"))
+
+
 class EtLegacyGamePlugin(StudioPlugin):
     id = "etlegacy_game"
     name = "ET: Legacy Game"
@@ -259,6 +304,8 @@ class EtLegacyGamePlugin(StudioPlugin):
     _style_sent_at = float("-inf")
     _last_entertain_emit = 0.0    # monotonic time an Auto Yapper cue (event or quiet beat) was last queued
     _quiet_anchor = 0.0           # quiet beats count dead air from here (start / map change / any cue)
+    _combat: CombatTracker | None = None   # generic kill tally for narration facts (see _tracker())
+    _role_note: dict | None = None         # the last role switch she queued and why it was notable, if it was
     default_settings = {
         "controller": "observe",
         "gameModel": "",
@@ -296,8 +343,10 @@ class EtLegacyGamePlugin(StudioPlugin):
         self.last_state = None
         self.selected = None
         self._prev_match = {}
-        self._seen_combat: set[tuple[int, str]] = set()
+        self._seen_combat: set[tuple[int, str, str, str]] = set()   # see _combat_key
         self._seen_tactical_combat: set[tuple[int, str]] = set()
+        self._combat = CombatTracker()
+        self._role_note = None
         self._death_log: list[dict] = []
         self._elim_log: list[float] = []
         self._tracked_goal: str | None = None
@@ -449,6 +498,7 @@ class EtLegacyGamePlugin(StudioPlugin):
 
     def _reset_tactical_state(self) -> None:
         self._seen_tactical_combat.clear()
+        self._tracker().reset()   # new map or round: combat triggers and tallies start over
         self._death_log.clear()
         self._elim_log.clear()
         self._tracked_goal = None
@@ -734,7 +784,7 @@ class EtLegacyGamePlugin(StudioPlugin):
 
     def _emit_entertain_event(self, kind: str, status: str, match: dict, *,
                               detail: dict | None = None, ambiguous: bool = False,
-                              goal_id: str | None = None) -> None:
+                              goal_id: str | None = None, speak: str = "maybe", urgency: str = "low") -> None:
         if not self._narrator_enabled():
             return
         if match.get("game_state") not in (None, "Playing"):
@@ -754,22 +804,22 @@ class EtLegacyGamePlugin(StudioPlugin):
             **(detail or {}),
         }
         ttl_sec = 14.0 if time_sensitive else 60.0
-        self._last_entertain_emit = time.monotonic()
-        enqueue({
-            "kind": kind,
-            "status": status,
-            "priority": _EVENT_PRIORITY.get(kind, 1),
-            "facts": facts,
-            "public_context": self.context(self.studio, {}),
-            "expires_at": time.monotonic() + ttl_sec,
-            "min_interval_sec": int(self.settings.get("entertainMinIntervalSec", 38)),
-            "fish_model": str(self.settings.get("commentaryFishModel") or "").strip(),
-            "audience_check": self.audience_allowed,
-            "state_check": self._make_state_check(kind, match, goal_id),
-            "vision_enabled": bool(self.settings.get("gameVisionEnabled", False)),
-            "ambiguous": bool(ambiguous),
-            "time_sensitive": time_sensitive,
-        })
+        if speak != "silent":     # a silent record is not a spoken cue: dead air keeps counting
+            self._last_entertain_emit = time.monotonic()
+        enqueue(make_event(
+            kind, source=SOURCE_ID, facts=facts, speak=speak, urgency=urgency,
+            priority=_EVENT_PRIORITY.get(kind, 1),
+            status=status,
+            public_context=self.context(self.studio, {}),
+            expires_at=time.monotonic() + ttl_sec,
+            min_interval_sec=int(self.settings.get("entertainMinIntervalSec", 38)),
+            fish_model=str(self.settings.get("commentaryFishModel") or "").strip(),
+            audience_check=self.audience_allowed,
+            state_check=self._make_state_check(kind, match, goal_id),
+            vision_enabled=bool(self.settings.get("gameVisionEnabled", False)),
+            ambiguous=bool(ambiguous),
+            time_sensitive=time_sensitive,
+        ))
 
     def _maybe_quiet_beat(self, now: float | None = None) -> bool:
         """Dead air: no Auto Yapper cue was queued and nothing was narrated for entertainQuietBeatSec (never less
@@ -821,11 +871,12 @@ class EtLegacyGamePlugin(StudioPlugin):
     def _detect_match_events(self, prev: dict, curr: dict) -> None:
         if not curr or not prev:
             for item in curr.get("recent_combat") or ():
-                self._seen_combat.add((int(item.get("match_time_ms") or 0), str(item.get("event") or "")))
+                self._seen_combat.add(_combat_key(item))
             return
         # 0) Map rotation reset
         if prev.get("map_id") and curr.get("map_id") and prev["map_id"] != curr["map_id"]:
             self._seen_combat.clear()
+            self._tracker().reset()
             self._viewer_votes.clear()
             self.selected = None
             self.last_state = None
@@ -833,40 +884,51 @@ class EtLegacyGamePlugin(StudioPlugin):
             return
         # 1) Confirmed class change from Lua sess.playerType
         if prev.get("class") and curr.get("class") and prev["class"] != curr["class"]:
+            reason = self._role_reason(curr["class"], consume=True)
             self._emit_entertain_event(
                 "class_changed", "confirmed", curr,
-                detail={"from_class": prev["class"], "to_class": curr["class"]},
+                detail={"from_class": prev["class"], "to_class": curr["class"], **({"reason": reason} if reason else {})},
+                speak="maybe" if reason else "silent",
             )
             return
         # 2) Role latched in limbo (still queued for respawn, not active class yet)
         if curr.get("latched_role") and curr.get("latched_role") != prev.get("latched_role"):
+            reason = self._role_reason(curr["latched_role"])
             self._emit_entertain_event(
                 "role_latched", "queued", curr,
-                detail={"target_class": curr["latched_role"]},
+                detail={"target_class": curr["latched_role"], **({"reason": reason} if reason else {})},
+                speak="maybe" if reason else "silent",
             )
             return
-        # 3) Significant combat (newest deduplicated combat entry, without raw MOD codes)
-        newest_combat = None
+        # 3) Significant combat: every new obituary feeds the combat tracker in order; the newest kind of
+        #    moment (died / elimination) is narrated with its most notable trigger. Never raw MOD codes.
+        fresh = []
         for item in curr.get("recent_combat") or ():
-            key = (int(item.get("match_time_ms") or 0), str(item.get("event") or ""))
+            key = _combat_key(item)
             if key not in self._seen_combat:
                 self._seen_combat.add(key)
-                newest_combat = str(item.get("event") or "")
+                fresh.append(item)
         if len(self._seen_combat) > 64:
             self._seen_combat = set(sorted(self._seen_combat)[-32:])
-        if newest_combat:
+        scored = [(item, self._record_obituary(item)) for item in fresh]
+        ms = curr.get("match_time_ms")
+        clutch = self._tracker().sample_health(curr.get("health"), ms / 1000 if isinstance(ms, (int, float)) else None,
+                                               alive=curr.get("alive"))
+        if scored:
+            newest_combat = str(scored[-1][0].get("event") or "")
             kind = "died" if newest_combat == "died" else "elimination"
-            if kind == "died":
-                tac = self._build_tactical_context(curr, dict(curr.get("options") or {}), time.monotonic())
-                spot = tac.get("repeated_death_sector") or tac.get("approximate_death_sector") or {}
-                deaths = int(spot.get("deaths") or 0) if isinstance(spot, dict) else 0
-                if deaths >= 2:
-                    self._nudge_mood("angry", 2.0, f"died {deaths} times in the same spot")
-                else:
-                    self._nudge_mood("pout", 1.0, "just died")
-            else:
-                self._nudge_mood("excited", 1.0, "got a kill")
-            self._emit_entertain_event(kind, "confirmed", curr, detail={"combat": newest_combat}, ambiguous=(kind == "died"))
+            same_kind = [pair for pair in scored if (pair[0].get("event") == "died") == (kind == "died")]
+            item, result = min(reversed(same_kind), key=lambda pair: _trigger_rank(pair[1].trigger))
+            triggers = result.triggers or (clutch.triggers if kind == "elimination" else ())
+            detail = {"combat": str(item.get("event") or ""), **_combat_facts(item, triggers, scored[-1][1].bits)}
+            self._nudge_combat_mood(kind, triggers, item, curr)
+            self._emit_entertain_event(kind, "confirmed", curr, detail=detail, ambiguous=(kind == "died"),
+                                       urgency=_combat_urgency(triggers))
+            return
+        if clutch.triggers:
+            self._emit_entertain_event("survived", "confirmed", curr,
+                                       detail={"trigger": clutch.trigger, "bits": clutch.bits},
+                                       urgency=_combat_urgency(clutch.triggers))
             return
         # 4) Respawned back into action
         if prev.get("alive") is False and curr.get("alive") is True:
@@ -905,6 +967,69 @@ class EtLegacyGamePlugin(StudioPlugin):
                 detail={"objective": objective_label(prev.get("preferred_goal"), prev_opts)},
                 ambiguous=True,
             )
+
+    def _tracker(self) -> CombatTracker:
+        if self._combat is None:
+            self._combat = CombatTracker()
+        return self._combat
+
+    def _record_obituary(self, item: dict) -> CombatResult:
+        """One recent_combat entry -> the generic tracker. Engine bookkeeping deaths (team switch) count nothing."""
+        tracker = self._tracker()
+        cause = describe_death(item.get("cause_code"))
+        if not cause.fight:
+            return CombatResult((), tracker.bits())
+        died = item.get("event") == "died"
+        ms = item.get("match_time_ms")
+        return tracker.record(Obituary(
+            cause=cause.cause, cause_category=cause.category,
+            killer=item.get("killer"), victim=item.get("victim"),
+            killer_team=item.get("killer_team"), victim_team=item.get("victim_team"),
+            timestamp=ms / 1000 if isinstance(ms, (int, float)) and ms > 0 else None,
+            killer_is_player=not died or bool(item.get("self_inflicted")), victim_is_player=died,
+            notable=cause.notable, repeats=cause.repeats))
+
+    def _nudge_combat_mood(self, kind: str, triggers: tuple[str, ...], item: dict, match: dict) -> None:
+        """Big combat moments move her mood harder than an ordinary death or kill."""
+        cause = describe_death(item.get("cause_code"))
+        if kind == "died":
+            if "self_kill" in triggers:
+                self._nudge_mood("nervous", 2.0, "she took herself out")
+            elif "nemesis" in triggers:
+                self._nudge_mood("angry", 3.0, "the same opponent keeps killing her")
+            elif "notable_cause" in triggers and cause.category == "fire":
+                self._nudge_mood("angry", 3.0, f"got roasted by a {cause.cause}")
+            else:
+                tac = self._build_tactical_context(match, dict(match.get("options") or {}), time.monotonic())
+                spot = tac.get("repeated_death_sector") or tac.get("approximate_death_sector") or {}
+                deaths = int(spot.get("deaths") or 0) if isinstance(spot, dict) else 0
+                if deaths >= 2:
+                    self._nudge_mood("angry", 2.0, f"died {deaths} times in the same spot")
+                else:
+                    self._nudge_mood("pout", 1.0, "just died")
+        elif "revenge_kill" in triggers:
+            self._nudge_mood("smug", 3.0, "got revenge on her nemesis")
+        else:
+            self._nudge_mood("excited", 1.0, "got a kill")
+
+    def _note_role_request(self, target_class: str, *, viewer: bool, controller: str | None) -> str | None:
+        """Remember why she queued a role switch; returns the reason when it is worth narrating."""
+        reason = None
+        if viewer:
+            reason = "viewers asked for it"
+        elif (controller == "decider" and self.settings.get("playstyle", "auto") not in PLAYSTYLES
+              and self._mood_style != "normal"):
+            reason = f"her mood has her playing {self._mood_style}"
+        self._role_note = {"target": _role_token(target_class), "reason": reason}
+        return reason
+
+    def _role_reason(self, class_name: str, *, consume: bool = False) -> str | None:
+        note = self._role_note
+        if not note or note.get("target") != _role_token(class_name):
+            return None
+        if consume:
+            self._role_note = None
+        return note.get("reason")
 
     def _record_tactical_telemetry(self, prev: dict, curr: dict, now: float) -> None:
         """Track bounded, verified tactical history from real Lua/GM snapshots (Decider-only)."""
@@ -1304,9 +1429,12 @@ class EtLegacyGamePlugin(StudioPlugin):
                         detail["viewer_votes"] = viewer_hint.get("votes", 1)
                     print(f"[Hikari Studio] ET objective accepted ({controller}): {goal}", flush=True)
                     if is_role:
+                        target = goal.removeprefix("ROLE_")
+                        reason = self._note_role_request(target, viewer="viewer_votes" in detail, controller=controller)
                         self._emit_entertain_event(
                             "role_queued", "queued", current,
-                            detail={**detail, "target_class": goal.removeprefix("ROLE_")},
+                            detail={**detail, "target_class": target, **({"reason": reason} if reason else {})},
+                            speak="maybe" if reason else "silent",
                         )
                     elif goal != "stock":
                         self._emit_entertain_event(
@@ -1412,7 +1540,9 @@ class EtLegacyGamePlugin(StudioPlugin):
             self.selected = None if goal == "stock" else goal
             self._viewer_votes.clear()
             if goal.startswith("ROLE_"):
-                self._emit_entertain_event("role_queued", "queued", current, detail={"target_class": goal.removeprefix("ROLE_")})
+                self._note_role_request(goal.removeprefix("ROLE_"), viewer=False, controller=None)
+                self._emit_entertain_event("role_queued", "queued", current,
+                                           detail={"target_class": goal.removeprefix("ROLE_")}, speak="silent")
             elif goal != "stock":
                 self._emit_entertain_event("goal_planned", "planned", current,
                                            detail={"objective": objective_label(goal, options)}, goal_id=goal)

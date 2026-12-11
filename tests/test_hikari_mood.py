@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import re
 import sys
@@ -13,6 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from core.game_events import effective_speak, effective_urgency
 from modules import etlegacy_game as game_mod
 from modules.decision_engine import DecisionEngine
 from plugins import etlegacy_game as plugin_mod
@@ -224,6 +226,234 @@ class PluginMoodTests(unittest.TestCase):
         with patch.object(plugin_mod, "run_typed_decision", fake_decision):
             asyncio.run(plugin.choose({"map": "Gold Rush"}, {"stock": "x"}, "decider"))
         self.assertNotIn("mood", seen["state"])
+
+
+_BASE = {"map_id": "goldrush", "map": "Gold Rush", "game_state": "Playing", "alive": True, "health": 90,
+         "class": "Engineer", "team": "Allies", "recent_combat": []}
+_RAW_KEYS = {"cause_code", "means", "slot", "victim_slot", "killer_slot", "position", "x", "y", "z", "recent_combat"}
+
+
+def _obit(ms, means, *, died=True, killer="[BOT]Morgan", victim="Hikari", killer_team="Axis", victim_team="Allies"):
+    if not died:
+        killer, victim = "Hikari", (victim if victim != "Hikari" else "[BOT]Morgan")
+        killer_team, victim_team = "Allies", "Axis"
+    return {"match_time_ms": ms, "event": "died" if died else "eliminated an opponent", "cause_code": means,
+            "killer": killer, "victim": victim, "killer_team": killer_team, "victim_team": victim_team,
+            "self_inflicted": killer == victim, "by_world": killer is None}
+
+
+def _walk_keys(value):
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            yield key
+            yield from _walk_keys(inner)
+    elif isinstance(value, (list, tuple)):
+        for inner in value:
+            yield from _walk_keys(inner)
+
+
+class CombatFactsPluginTests(unittest.TestCase):
+    def setUp(self):
+        self.decisions = _Decisions()
+        self.plugin = _plugin(self.decisions)
+        self.prev = dict(_BASE)
+
+    def feed(self, *items, **curr):
+        snap = {**_BASE, "match_time_ms": max([i["match_time_ms"] for i in items] or [0]), **curr,
+                "recent_combat": list(items)}
+        with patch.object(self.plugin, "_build_tactical_context", return_value={}):
+            self.plugin._detect_match_events(self.prev, snap)
+        return self.plugin.events[-1] if self.plugin.events else None
+
+    def test_roasted_by_a_flamethrower(self):
+        kind, status, kw = self.feed(_obit(1000, 17), alive=False)
+        self.assertEqual((kind, status), ("died", "confirmed"))
+        detail = kw["detail"]
+        self.assertEqual((detail["cause"], detail["killer"], detail["victim"], detail["trigger"]),
+                         ("flamethrower", "[BOT]Morgan", "Hikari", "notable_cause"))
+        self.assertEqual(detail["bits"]["deaths_by_cause"], {"flamethrower": 1})
+        self.assertEqual(kw["urgency"], "high")
+        self.assertEqual(kw.get("speak", "maybe"), "maybe")
+        self.assertEqual(self.decisions.nudges[-1], ("angry", 3.0))
+        self.assertFalse(_RAW_KEYS & set(_walk_keys(kw["detail"])))
+
+    def test_backstab_is_notable_but_not_a_fire_rage(self):
+        _, _, kw = self.feed(_obit(1000, 65), alive=False)
+        self.assertEqual((kw["detail"]["trigger"], kw["urgency"]), ("notable_cause", "high"))
+        self.assertEqual(self.decisions.nudges[-1], ("pout", 1.0))
+
+    def test_artillery_again_is_medium(self):
+        _, _, first = self.feed(_obit(1000, 26, killer="[BOT]A"), alive=False)
+        self.assertNotIn("trigger", first["detail"])
+        self.assertEqual(first["urgency"], "low")
+        _, _, again = self.feed(_obit(9000, 26, killer="[BOT]B"), alive=False)
+        self.assertEqual((again["detail"]["cause"], again["detail"]["trigger"], again["urgency"]),
+                         ("artillery", "repeat_cause", "medium"))
+
+    def test_nemesis_then_revenge(self):
+        for i in range(3):
+            _, _, kw = self.feed(_obit(1000 + i * 9000, 8), alive=False)
+        self.assertEqual((kw["detail"]["trigger"], kw["urgency"]), ("nemesis", "high"))
+        self.assertEqual(kw["detail"]["bits"]["nemesis"], "[BOT]Morgan")
+        self.assertEqual(self.decisions.nudges[-1], ("angry", 3.0))
+        kind, _, kw = self.feed(_obit(40000, 9, died=False, victim="[BOT]Morgan"))
+        self.assertEqual((kind, kw["detail"]["trigger"], kw["urgency"]), ("elimination", "revenge_kill", "high"))
+        self.assertEqual(self.decisions.nudges[-1], ("smug", 3.0))
+        self.assertEqual(self.plugin._mood_why, "got revenge on her nemesis")
+
+    def test_self_kill_and_teamkill(self):
+        _, _, kw = self.feed(_obit(1000, 4, killer="Hikari", killer_team="Allies"), alive=False)
+        self.assertEqual((kw["detail"]["trigger"], kw["urgency"]), ("self_kill", "high"))
+        self.assertEqual(self.decisions.nudges[-1], ("nervous", 2.0))
+        _, _, kw = self.feed(_obit(9000, 8, killer="[BOT]Pal", killer_team="Allies"), alive=False)
+        self.assertEqual((kw["detail"]["trigger"], kw["urgency"]), ("teamkilled", "high"))
+
+    def test_two_kills_in_one_server_frame_are_a_multi_kill(self):
+        kind, _, kw = self.feed(_obit(5000, 4, died=False, victim="[BOT]A"), _obit(5000, 4, died=False, victim="[BOT]B"))
+        self.assertEqual(kind, "elimination")
+        self.assertEqual((kw["detail"]["trigger"], kw["urgency"]), ("multi_kill", "high"))
+        self.assertEqual(kw["detail"]["bits"]["kills"], 2)
+        self.assertEqual(len(self.plugin.events), 1)
+
+    def test_most_notable_obituary_of_the_newest_kind_is_narrated(self):
+        kind, _, kw = self.feed(_obit(1000, 17, died=False, victim="[BOT]A"), _obit(9000, 8, died=False, victim="[BOT]B"))
+        self.assertEqual(kind, "elimination")
+        self.assertEqual((kw["detail"]["victim"], kw["detail"]["cause"], kw["detail"]["trigger"]),
+                         ("[BOT]A", "flamethrower", "notable_cause"))
+
+    def test_team_switch_is_not_a_combat_death(self):
+        _, _, kw = self.feed(_obit(1000, 59, killer="Hikari", killer_team="Allies"), alive=False)
+        self.assertEqual(kw["detail"]["cause"], "team switch")
+        self.assertNotIn("trigger", kw["detail"])
+        self.assertEqual(kw["detail"]["bits"]["deaths"], 0)
+
+    def test_legacy_entries_without_names_still_narrate_plainly(self):
+        kind, _, kw = self.feed({"match_time_ms": 1000, "event": "died", "cause_code": 8}, alive=False)
+        self.assertEqual(kind, "died")
+        self.assertEqual(kw["detail"]["cause"], "MP40")
+        self.assertNotIn("killer", kw["detail"])
+        self.assertEqual(kw["urgency"], "low")
+
+    def test_map_change_resets_the_tally(self):
+        for i in range(2):
+            self.feed(_obit(1000 + i * 9000, 8), alive=False)
+        self.plugin._detect_match_events(self.prev, {**_BASE, "map_id": "oasis"})
+        self.prev = {**_BASE, "map_id": "oasis"}
+        _, _, kw = self.feed(_obit(500, 8), map_id="oasis", alive=False)
+        self.assertEqual(kw["detail"]["bits"]["deaths"], 1)
+        self.assertNotIn("trigger", kw["detail"])
+
+    def test_round_reset_resets_the_tally(self):
+        self.plugin._tracker().record(plugin_mod.Obituary(victim_is_player=True))
+        self.plugin._reset_tactical_state()
+        self.assertEqual(self.plugin._tracker().bits()["deaths"], 0)
+
+    def test_clutch_survival_from_real_health_samples(self):
+        self.assertIsNone(self.feed(health=12, match_time_ms=10000))
+        kind, _, kw = self.feed(health=75, match_time_ms=15000)
+        self.assertEqual((kind, kw["detail"]["trigger"], kw["urgency"]), ("survived", "clutch_survival", "medium"))
+        self.assertEqual(len(self.plugin.events), 1)
+
+    def test_role_bookkeeping_is_silent_unless_notable(self):
+        self.prev = {**_BASE, "class": "Engineer"}
+        self.feed(**{"class": "Medic"})
+        kind, _, kw = self.plugin.events[-1]
+        self.assertEqual((kind, kw["speak"]), ("class_changed", "silent"))
+        self.plugin._note_role_request("Medic", viewer=True, controller="decider")
+        self.feed(latched_role="Medic")
+        kind, _, kw = self.plugin.events[-1]
+        self.assertEqual((kind, kw["speak"], kw["detail"]["reason"]), ("role_latched", "maybe", "viewers asked for it"))
+        self.feed(**{"class": "Medic"})
+        kind, _, kw = self.plugin.events[-1]
+        self.assertEqual((kind, kw["speak"]), ("class_changed", "maybe"))
+        self.feed(**{"class": "Medic"})                  # the request was used up by that switch
+        self.prev = {**_BASE, "class": "Medic"}
+        self.feed(**{"class": "Engineer"})
+        self.assertEqual(self.plugin.events[-1][2]["speak"], "silent")
+
+    def test_mood_driven_role_switch_is_notable(self):
+        self.plugin._mood_style = "careful"
+        self.assertEqual(self.plugin._note_role_request("FieldOps", viewer=False, controller="decider"),
+                         "her mood has her playing careful")
+        self.prev = {**_BASE, "class": "Engineer"}
+        self.feed(**{"class": "Field Ops"})
+        self.assertEqual(self.plugin.events[-1][2]["speak"], "maybe")
+        self.plugin.on_settings_changed({"playstyle": "careful"})       # pinned style: not her mood any more
+        self.assertIsNone(self.plugin._note_role_request("Medic", viewer=False, controller="decider"))
+        self.plugin.on_settings_changed({"playstyle": "auto"})
+        self.plugin._mood_style = "normal"
+        self.assertIsNone(self.plugin._note_role_request("Medic", viewer=False, controller="decider"))
+
+    def test_decider_role_queue_lanes(self):
+        plugin = self.plugin
+
+        class _Game(_FakeGame):
+            def snapshot(self):
+                return {**_BASE, "steering_ready": True, "options": {"ROLE_Medic": "Medic"}}
+
+            def apply_with_ack(self, goal, map_id):
+                return game_mod.GameActionResult(goal=goal, accepted=True, nonce="n")
+
+        plugin.game = _Game()
+        plugin.enabled = True
+        plugin.settings["controller"] = "decider"
+
+        async def pick(*_a, **_k):
+            return "ROLE_Medic"
+
+        with patch.object(plugin, "choose", pick):
+            asyncio.run(plugin._run_decision(dict(_BASE), {"ROLE_Medic": "Medic"}, "decider", ("k",), None))
+            kind, _, kw = plugin.events[-1]
+            self.assertEqual((kind, kw["speak"]), ("role_queued", "silent"))
+            hint = {"suggested_objective": "ROLE_Medic", "label": "Medic", "votes": 2}
+            asyncio.run(plugin._run_decision(dict(_BASE), {"ROLE_Medic": "Medic"}, "decider", ("k",), hint))
+            kind, _, kw = plugin.events[-1]
+            self.assertEqual((kind, kw["speak"], kw["detail"]["reason"]), ("role_queued", "maybe", "viewers asked for it"))
+
+
+class CombatEventContractTests(unittest.TestCase):
+    """The real _emit_entertain_event: events are built with core.game_events and stay public-safe."""
+
+    def setUp(self):
+        self.queued = []
+        self.plugin = _plugin()
+        del self.plugin._emit_entertain_event                     # use the real method
+        self.plugin.studio.enqueue_commentary = lambda event: self.queued.append(event) or True
+        self.plugin.enabled = True
+        self.plugin.live = True
+        self.plugin.settings.update(entertainEnabled=True, commentaryFishModel="s1")
+        self.plugin._operator_narrator = "on"
+
+    def test_died_event_uses_the_contract_and_hides_engine_data(self):
+        snap = {**_BASE, "alive": False, "health": 0, "position": [1.0, 2.0, 3.0], "match_time_ms": 1000,
+                "recent_combat": [_obit(1000, 17)]}
+        self.plugin.match = snap
+        with patch.object(self.plugin, "_build_tactical_context", return_value={}):
+            self.plugin._detect_match_events(dict(_BASE), snap)
+        (event,) = self.queued
+        self.assertEqual((event["kind"], event["source"], event["speak"], event["urgency"]),
+                         ("died", "etlegacy", "maybe", "high"))
+        self.assertEqual(event["priority"], plugin_mod._EVENT_PRIORITY["died"])
+        self.assertEqual(effective_urgency(event), "high")
+        facts = event["facts"]
+        self.assertEqual((facts["cause"], facts["killer"], facts["trigger"]), ("flamethrower", "[BOT]Morgan", "notable_cause"))
+        self.assertFalse(_RAW_KEYS & set(_walk_keys(facts)), facts)
+        self.assertNotIn("17", json.dumps(facts))                  # no MOD number anywhere in the facts
+        self.assertNotIn('"position"', event["public_context"])
+        for key in ("status", "expires_at", "audience_check", "state_check", "time_sensitive"):
+            self.assertIn(key, event)
+
+    def test_silent_role_record_is_queued_but_is_not_a_spoken_cue(self):
+        self.plugin._last_entertain_emit = 5.0
+        self.plugin._detect_match_events({**_BASE, "class": "Engineer"}, {**_BASE, "class": "Medic"})
+        (event,) = self.queued
+        self.assertEqual((event["kind"], effective_speak(event)), ("class_changed", "silent"))
+        self.assertEqual(self.plugin._last_entertain_emit, 5.0)
+
+    def test_sanitized_public_facts_still_drop_raw_state(self):
+        facts = plugin_mod._sanitized_public_facts({**_BASE, "position": [1, 2, 3], "recent_combat": [_obit(1, 17)]},
+                                                   True, "chan")
+        self.assertFalse(_RAW_KEYS & set(facts))
 
 
 if __name__ == "__main__":

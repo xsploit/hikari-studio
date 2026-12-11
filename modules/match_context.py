@@ -6,6 +6,9 @@ from pathlib import Path
 import re
 import time
 from collections import deque
+from urllib.parse import unquote
+
+from modules.et_means_of_death import is_world
 
 
 CLASSES = {0: "Soldier", 1: "Medic", 2: "Engineer", 3: "Field Ops", 4: "Covert Ops"}
@@ -40,6 +43,10 @@ MAP_LABELS = {
     "battery": "Seawall Battery",
 }
 MAP_TOKEN = re.compile(r"\bmap=([A-Za-z0-9_\-]{1,64})(?=\s|$)")
+# Combat lines from newer telemetry end in percent-encoded display names (empty for the world).
+NAME_TOKEN = re.compile(r"\b(victim_name|killer_name)=(\S*)")
+_COLOR_CODE = re.compile(r"\^[^\^\x00-\x20\x7f]")   # Q_IsColorString: "^" + a graphic char that is not "^"
+NAME_MAX = 36
 
 
 def format_map_name(map_id: str | None) -> str:
@@ -50,6 +57,26 @@ def format_map_name(map_id: str | None) -> str:
 def _map_of(fields: str) -> str | None:
     found = MAP_TOKEN.search(fields)
     return found.group(1).lower() if found else None
+
+
+def clean_player_name(raw: str) -> str:
+    """A display name fit to show: decoded, without ET color codes, printable ASCII only, bounded."""
+    text = _COLOR_CODE.sub("", unquote(str(raw or ""), errors="replace"))
+    return "".join(ch for ch in text if " " <= ch <= "~").strip()[:NAME_MAX]
+
+
+def _combat_people(values: dict, fields: str) -> dict:
+    """Who was involved, from the optional fields newer telemetry adds; nothing for older lines."""
+    names = dict(NAME_TOKEN.findall(fields))
+    out: dict = {"self_inflicted": values["killer"] == values["victim"], "by_world": is_world(values["killer"])}
+    for side in ("victim", "killer"):
+        if f"{side}_name" in names:
+            out[side] = clean_player_name(names[f"{side}_name"]) or None
+        if f"{side}_team" in values:
+            out[f"{side}_team"] = TEAMS.get(values[f"{side}_team"]) if values[f"{side}_team"] in (1, 2) else None
+    if out["by_world"]:
+        out["killer"] = None
+    return out
 
 
 def match_state(log: Path | str | None = None, *, map_name: str | None = None) -> dict:
@@ -96,6 +123,7 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
             recent.append((int(timestamp), {
                 "event": "died" if died else "eliminated an opponent",
                 "cause_code": values["means"],
+                **_combat_people(values, fields),
             }))
             if died:
                 died_at = int(timestamp)
