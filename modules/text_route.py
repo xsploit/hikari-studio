@@ -29,7 +29,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from modules import basalt_client, http_pool
+from modules import basalt_client, http_pool, server_keys
 from modules.vercel_gateway import completion_token_limit
 
 ROUTES = ("hosted", "local")
@@ -41,6 +41,7 @@ DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:18304/v1"
 DEFAULT_LOCAL_MODEL = "Qwen4-35B-A3B"
 BREAKER_FAILURES = 3
 BREAKER_COOLDOWN_SEC = 60.0
+BASALT_PROBE_TTL_SEC = 2.0
 THINK_PROBE_CHARS = 7                      # len("<think>")
 
 LOCAL_ROUTE_DEFAULTS: dict[str, Any] = {
@@ -64,7 +65,7 @@ def sanitize_local_route_patch(out: dict[str, Any]) -> dict[str, Any]:
         out["spokenTextRoute"] = v if v in ROUTES else "hosted"
     if "localTextBaseUrl" in out:
         v = str(out["localTextBaseUrl"] or "").strip().rstrip("/")[:200]
-        out["localTextBaseUrl"] = v if basalt_client.is_loopback_base(v) else DEFAULT_LOCAL_BASE_URL
+        out["localTextBaseUrl"] = v if server_keys.is_loopback_base(v) else DEFAULT_LOCAL_BASE_URL
     if "localTextModel" in out:
         out["localTextModel"] = str(out["localTextModel"] or "").strip()[:120] or DEFAULT_LOCAL_MODEL
     if "localThinkingOff" in out:
@@ -103,6 +104,8 @@ class LocalTextRoute:
         self.cfg = cfg
         self._slot: asyncio.Semaphore | None = None
         self._slot_loop: Any = None
+        self._basalt_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self._basalt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self.latched = ""                  # why the route switched itself off ("" = not latched)
         self._fails = 0
         self._paused_until = 0.0
@@ -158,7 +161,7 @@ class LocalTextRoute:
         lanes = self.cfg.get("localTextLanes")
         if isinstance(lanes, (list, tuple)) and lane not in lanes:
             return "lane_off"
-        if not basalt_client.is_loopback_base(self.base_url):
+        if not server_keys.is_loopback_base(self.base_url):
             return "not_loopback"
         if self.latched:
             return f"latched:{self.latched}"
@@ -374,10 +377,33 @@ class LocalTextRoute:
             route = "hosted_fallback" if self.fallback else "blocked"
         return {"route": route, "reason": why, "session": self.session_id(lane)}
 
+    async def _refresh_basalt(self, base_url: str) -> dict[str, Any]:
+        try:
+            result = await basalt_client.probe(base_url)
+            self._basalt_cache[base_url] = (time.monotonic() + BASALT_PROBE_TTL_SEC, result)
+            return result
+        finally:
+            self._basalt_tasks.pop(base_url, None)
+
+    async def _cached_basalt(self, base_url: str) -> dict[str, Any]:
+        now = time.monotonic()
+        for key, (expires, _) in list(self._basalt_cache.items()):
+            if expires <= now:
+                del self._basalt_cache[key]
+        cached = self._basalt_cache.get(base_url)
+        if cached is not None:
+            return cached[1]
+        task = self._basalt_tasks.get(base_url)
+        if task is None:
+            task = asyncio.create_task(self._refresh_basalt(base_url))
+            self._basalt_tasks[base_url] = task
+        # A disconnected dashboard must not cancel a probe another dashboard is waiting on.
+        return await asyncio.shield(task)
+
     async def status_with_basalt(self) -> dict[str, Any]:
         """Add an on-demand probe to the usual snapshot while the local brain is selected."""
         base_url = self.base_url
-        basalt = await basalt_client.probe(base_url) if self.selected else None
+        basalt = await self._cached_basalt(base_url) if self.selected else None
         status = self.status()
         if basalt is not None and self.selected and base_url == self.base_url:
             status["basalt"] = basalt

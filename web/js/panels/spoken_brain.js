@@ -1,4 +1,5 @@
 import { btn, el, group, row, selectRow, switchEl, textIn, toggle } from '../ui.js';
+import { jsonFetch } from './voice_design.js';
 
 const LANES = [['chat', 'Chat'], ['twitch', 'Twitch'], ['commentary', 'Game commentary']];
 const ROUTES = { local: 'Basalt', hosted: 'Hosted gateway', hosted_fallback: 'Hosted fallback', blocked: 'Blocked' };
@@ -62,7 +63,10 @@ export function renderSpokenBrain(store) {
   const details = el('div', { class: 's-desc' });
   const models = el('datalist', { id: 'basalt-models' });
   const laneRows = el('div');
+  const endpoint = textIn({ value: ai.localTextBaseUrl, 'aria-label': 'Local text endpoint', onchange: saveEndpoint });
+  const endpointNotice = el('div', { class: 's-desc', role: 'status' });
   let snapshot = null;
+  let pendingLane = 'Checking…';
   let revision = 0;
   let timer;
 
@@ -72,7 +76,7 @@ export function renderSpokenBrain(store) {
     laneRows.replaceChildren(...LANES.map(([lane, title]) => {
       const enabled = selected.includes(lane);
       const status = snapshot?.laneStatus?.[lane];
-      const route = enabled ? ROUTES[status?.route] || ROUTES.local : ROUTES.hosted;
+      const route = enabled ? ROUTES[status?.route] || pendingLane : ROUTES.hosted;
       const session = status?.session || `${config.localSessionPrefix || 'hikari'}-${lane}`;
       const reason = status?.reason && !['not_selected', 'lane_off'].includes(status.reason) ? status.reason : '';
       const attempt = snapshot?.last?.[lane];
@@ -94,18 +98,19 @@ export function renderSpokenBrain(store) {
 
   async function refresh() {
     clearTimeout(timer);
-    if (!health.isConnected) return;
+    if (!health.isConnected || endpoint.disabled) return;
     const started = ++revision;
     health.textContent = 'Checking Basalt…';
     try {
-      const response = await fetch(STATUS_URL, { cache: 'no-store' });
-      if (!response.ok) throw new Error('Spoken brain status unavailable');
-      const status = (await response.json()).brain?.textRoute;
-      if (revision !== started) return;
+      const { brain } = await jsonFetch(STATUS_URL);
+      if (revision !== started || !health.isConnected) return;
+      const status = brain?.textRoute;
       if (!status) throw new Error('Spoken brain status unavailable');
-      const baseUrl = store.config.ai.localTextBaseUrl?.replace(/\/+$/, '');
-      snapshot = status.selected === 'local' && (!baseUrl || status.baseUrl === baseUrl) ? status : null;
-      const data = snapshot?.basalt;
+      snapshot = status;
+      if (status.selected === 'local' && status.baseUrl && status.baseUrl !== store.config.ai.localTextBaseUrl) {
+        endpoint.value = store.config.ai.localTextBaseUrl = status.baseUrl;
+      }
+      const data = status.basalt;
       health.textContent = data ? joined(HEALTH[data.state] || 'Status unavailable',
         Number.isFinite(data.loadPercent) && `${fmt(data.loadPercent, 0)}% loaded`, data.authRequired && 'Basalt requires an API key') :
         'Settings are syncing. Refresh to check this endpoint.';
@@ -113,8 +118,9 @@ export function renderSpokenBrain(store) {
       models.replaceChildren(...(data?.models || []).map(({ id, loaded }) =>
         el('option', { value: id, label: loaded ? 'Loaded' : undefined })));
     } catch {
-      if (revision !== started) return;
+      if (revision !== started || !health.isConnected) return;
       snapshot = null;
+      pendingLane = 'Status unavailable';
       health.textContent = 'Basalt status unavailable';
       details.replaceChildren();
       models.replaceChildren();
@@ -122,10 +128,42 @@ export function renderSpokenBrain(store) {
     paintLanes();
   }
 
+  async function saveEndpoint() {
+    const requested = endpoint.value.trim().replace(/\/+$/, '');
+    clearTimeout(timer);
+    revision += 1;
+    snapshot = null;
+    pendingLane = 'Checking…';
+    paintLanes();
+    details.replaceChildren();
+    models.replaceChildren();
+    health.textContent = 'Checking new endpoint…';
+    endpointNotice.textContent = '';
+    endpoint.disabled = true;
+    try {
+      // Wait for sanitization before accepting the next probe. Settings Save still controls disk persistence.
+      const { config } = await jsonFetch('/api/config', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ai: { localTextBaseUrl: requested }, save: false }),
+      });
+      const effective = config?.ai?.localTextBaseUrl;
+      if (!effective) throw new Error('Endpoint setting unavailable');
+      endpoint.value = store.config.ai.localTextBaseUrl = effective;
+      endpointNotice.textContent = requested === effective ? '' : `Invalid loopback URL — using ${effective}`;
+    } catch {
+      endpoint.value = store.config.ai.localTextBaseUrl || '';
+      endpointNotice.textContent = 'Could not update the local endpoint.';
+    } finally {
+      endpoint.disabled = false;
+    }
+    await refresh();
+  }
+
   function update(values) {
     patch(values);
     revision += 1;
     snapshot = null;
+    pendingLane = 'Checking…';
     paintLanes();
     clearTimeout(timer);
     // The patch travels over the settings socket before the separate status request.
@@ -139,13 +177,7 @@ export function renderSpokenBrain(store) {
     choice,
     row({ title: 'Basalt engine', stack: true, control: [health, details] }),
     row({ title: 'Local endpoint', desc: 'Loopback OpenAI-compatible base URL', stack: true,
-      control: textIn({ value: ai.localTextBaseUrl, 'aria-label': 'Local text endpoint',
-        onchange: (e) => {
-          details.replaceChildren();
-          models.replaceChildren();
-          health.textContent = 'Checking new endpoint…';
-          update({ localTextBaseUrl: e.target.value.trim() });
-        } }),
+      control: [endpoint, endpointNotice],
     }),
     row({ title: 'Local model', desc: 'Choose a discovered model or enter its ID.', stack: true,
       control: [textIn({ value: ai.localTextModel, 'aria-label': 'Local text model', list: models.id,

@@ -5,9 +5,12 @@ import { runInNewContext } from 'node:vm';
 
 const ui = readFileSync(new URL('../../web/js/ui.js', import.meta.url), 'utf8').replaceAll('export ', '');
 const panel = readFileSync(new URL('../../web/js/panels/spoken_brain.js', import.meta.url), 'utf8')
-  .replace(/^import .*\r?\n/, '').replace('export function', 'function');
+  .replace(/^import .*\r?\n/gm, '').replace('export function', 'function');
 
-function fixture(config, status) {
+const voice = readFileSync(new URL('../../web/js/panels/voice_design.js', import.meta.url), 'utf8')
+  .replace(/^import .*\r?\n/gm, '').replaceAll('export ', '');
+
+function fixture(config, status, saveEndpoint) {
   class Node {
     constructor(tagName) {
       this.tagName = tagName;
@@ -29,10 +32,18 @@ function fixture(config, status) {
     patch(section, values) { patches.push(values); Object.assign(this.config[section], values); },
     rerenderPanel() {},
   };
-  const render = runInNewContext(ui + '\n(() => {\n' + panel + '\nreturn renderSpokenBrain;\n})()', {
+  const helper = '\nconst jsonFetch = (() => {\n' + voice + '\nreturn jsonFetch;\n})();';
+  const render = runInNewContext(ui + helper + '\n(() => {\n' + panel + '\nreturn renderSpokenBrain;\n})()', {
     document: { createElement: (tag) => new Node(tag) },
-    fetch: async (url) => {
+    fetch: async (url, options) => {
       urls.push(url);
+      assert.equal(options.cache, 'no-store');
+      if (url === '/api/config') {
+        assert.equal(options.method, 'POST');
+        const result = await saveEndpoint(JSON.parse(options.body));
+        return { ok: true, json: async () => result };
+      }
+      assert.equal(url, '/api/state?view=spoken-brain');
       return { ok: true, json: async () => ({ brain: { textRoute: status } }) };
     },
     setTimeout, clearTimeout,
@@ -72,6 +83,7 @@ test('Basalt health, discovered models and lane metrics render in the existing c
     last: { chat: { ok: true, model: 'Qwen4', session: 'test-chat', firstTextMs: 400 } },
   });
   const refresh = view.nodes().find((node) => node.textContent === 'Refresh Basalt status');
+  assert.match(view.text(), /Checking… · Basalt session test-chat/);
   await refresh.events.click();
   assert.deepEqual(view.urls, ['/api/state?view=spoken-brain']);
   assert.match(view.text(), /Ready/);
@@ -93,4 +105,35 @@ test('Basalt health, discovered models and lane metrics render in the existing c
   twitch.events.change({ target: { checked: true } });
   assert.ok(view.patches.at(-1).localTextLanes.includes('twitch'));
   await refresh.events.click();
+});
+
+test('a rejected endpoint is corrected from the server acknowledgement before probing', async () => {
+  const previous = 'http://127.0.0.1:18000/v1';
+  const invalid = 'http://192.168.1.5:18304/v1';
+  const baseUrl = 'http://127.0.0.1:18304/v1';
+  const config = { spokenTextRoute: 'local', localTextBaseUrl: previous };
+  let acknowledge;
+  const ack = new Promise((resolve) => { acknowledge = resolve; });
+  const view = fixture(config, {
+    selected: 'local', baseUrl, basalt: { state: 'ready' },
+    laneStatus: { chat: { route: 'local', session: 'hikari-chat' } },
+  }, (body) => {
+    assert.deepEqual(body, { ai: { localTextBaseUrl: invalid }, save: false });
+    return ack;
+  });
+  const input = view.nodes().find((node) => node.attrs['aria-label'] === 'Local text endpoint');
+  const refresh = view.nodes().find((node) => node.textContent === 'Refresh Basalt status');
+  input.value = invalid;
+  const saving = input.events.change({ target: input });
+  await refresh.events.click();
+  assert.deepEqual(view.urls, ['/api/config']);
+  acknowledge({ config: { ai: { localTextBaseUrl: baseUrl } } });
+  await saving;
+  assert.deepEqual(view.urls, ['/api/config', '/api/state?view=spoken-brain']);
+  assert.equal(input.value, baseUrl);
+  assert.equal(config.localTextBaseUrl, baseUrl);
+  assert.ok(view.text().includes(`Invalid loopback URL — using ${baseUrl}`));
+  assert.match(view.text(), /Ready/);
+  assert.match(view.text(), /Basalt · Basalt session hikari-chat/);
+  assert.doesNotMatch(view.text(), /Settings are syncing/);
 });

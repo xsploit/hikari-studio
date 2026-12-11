@@ -6,7 +6,9 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +17,8 @@ from aiohttp.test_utils import TestServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from modules import basalt_client, http_pool
+from modules import basalt_client, http_pool, text_route
+from test_studio_wiring import FakeRuntime, with_client
 from modules.text_route import LANES, LocalTextRoute, RouteFailure, sanitize_local_route_patch
 
 MODEL = "Qwen4-35B-A3B"
@@ -115,17 +118,71 @@ class BasaltTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private fixture", json.dumps(status))
         self.assertNotIn(ANSWER, json.dumps(status))
 
-    async def test_older_build_and_loading_connection(self):
+    async def test_older_build_without_diagnostics(self):
         self.fake.documents = {"/v1/models": {"data": [{"id": "older-model"}]}}
         health = (await self.route.status_with_basalt())["basalt"]
         self.assertEqual(health["state"], "reachable")
         self.assertEqual(health["models"], [{"id": "older-model", "loaded": False}])
         self.assertIsNone(health["loadedModel"])
         self.assertIsNone(health["slotCount"])
-        self.fake.documents["/health"] = {"status": "starting", "loaded": False, "load": {"percent": 44}}
-        self.fake.status["/health"] = 503
-        health = (await self.route.status_with_basalt())["basalt"]
-        self.assertEqual((health["state"], health["loadPercent"]), ("loading", 44))
+
+    async def test_native_loading_responses(self):
+        cases = [
+            (503, {"status": "starting", "service": "basalt", "api_key": True,
+                   "startup": {"state": "registering"}}, None, True),
+            (200, {"status": "ok", "service": "basalt", "loaded": False, "loading": True,
+                   "model": MODEL, "percent": 44}, 44, False),
+            (503, {"status": "starting", "loaded": False, "load": {"percent": 44}}, 44, False),
+        ]
+        for code, body, percent, auth_required in cases:
+            with self.subTest(code=code, body=body):
+                self.fake.documents = {"/health": body}
+                self.fake.status["/health"] = code
+                health = await basalt_client.probe(self.cfg["localTextBaseUrl"])
+                self.assertTrue(health["reachable"])
+                self.assertEqual((health["state"], health["loadPercent"], health["authRequired"]),
+                                 ("loading", percent, auth_required))
+                self.assertIsNone(health["loadedModel"])
+
+    async def test_spoken_brain_requests_share_probe_and_cache_by_endpoint(self):
+        paths = ["/health", "/v1/models", "/metrics", "/slots"]
+        self.fake.delays["/health"] = 0.05
+        other = FakeBasalt()
+        other.documents["/health"]["model"] = "second-model"
+
+        async def read_status(client):
+            async with client.get("/api/state?view=spoken-brain") as response:
+                self.assertEqual(response.status, 200)
+                return (await response.json())["brain"]["textRoute"]
+
+        async def exercise(client):
+            snapshots = await asyncio.gather(*(read_status(client) for _ in range(8)))
+            self.assertTrue(all(status["basalt"]["loadedModel"] == MODEL for status in snapshots))
+            self.assertCountEqual(self.fake.calls, paths)
+
+            self.route.latched = "thinking_tag"
+            cached = await read_status(client)
+            self.assertEqual(cached["basalt"], snapshots[0]["basalt"])
+            self.assertEqual(cached["laneStatus"]["chat"]["route"], "hosted_fallback")
+            self.assertCountEqual(self.fake.calls, paths)
+
+            async with TestServer(other.app, host="127.0.0.1", port=0) as server:
+                self.route.update_config({**self.cfg, "localTextBaseUrl": str(server.make_url("/v1"))})
+                self.assertEqual((await read_status(client))["basalt"]["loadedModel"], "second-model")
+                self.assertCountEqual(other.calls, paths)
+
+            self.route.update_config(self.cfg)
+            self.assertEqual((await read_status(client))["basalt"]["loadedModel"], MODEL)
+            self.assertCountEqual(self.fake.calls, paths)
+            clock.monotonic.return_value += text_route.BASALT_PROBE_TTL_SEC + 0.01
+            self.fake.documents["/health"]["model"] = "reloaded-model"
+            self.assertEqual((await read_status(client))["basalt"]["loadedModel"], "reloaded-model")
+            self.assertCountEqual(self.fake.calls, paths * 2)
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(text_route, "time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic()
+            runtime = FakeRuntime(Path(directory), ai=SimpleNamespace(text_route=self.route))
+            await with_client(runtime, exercise)
 
     async def test_timeouts_are_bounded_and_diagnostics_do_not_trip_breaker(self):
         self.fake.delays = {path: 0.5 for path in self.fake.documents}

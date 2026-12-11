@@ -6,7 +6,6 @@ import asyncio
 import json
 import math
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -14,18 +13,6 @@ from modules import server_keys
 
 PROBE_TIMEOUT_SEC = 1.25
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-
-
-def is_loopback_base(url: str) -> bool:
-    """An HTTP loopback base without URL credentials or query parameters."""
-    try:
-        parsed = urlsplit(url)
-        port = parsed.port
-    except ValueError:
-        return False
-    return (server_keys.is_local_url(url) and parsed.scheme in ("http", "https")
-            and port != 0 and parsed.username is None and parsed.password is None
-            and not (parsed.query or parsed.fragment or "\\" in url or any(c.isspace() for c in url)))
 
 
 def _object(value: Any) -> dict:
@@ -61,7 +48,7 @@ async def _get(client: httpx.AsyncClient, url: str, *, allow_loading: bool = Fal
 
 async def probe(base_url: str) -> dict[str, Any]:
     """Probe the configured endpoint without loading a model or taking a generation slot."""
-    if not is_loopback_base(base_url):
+    if not server_keys.is_loopback_base(base_url):
         return {"reachable": False, "state": "invalid_endpoint", "models": []}
 
     base = base_url.rstrip("/")
