@@ -37,7 +37,8 @@ from aiohttp.web_runner import GracefulExit
 from core.config import (
     FRAME_SECTIONS, ConfigStore, EXPRESSION_PRESETS, EYE_STYLE_PRESETS, ROOM_AMBIENT_MAP, SHADER_PRESETS, default_config,
     mask_secrets, public_config, sanitize_ai_brain_patch, sanitize_ambient_patch, sanitize_lipsync_patch,
-    sanitize_memory_patch, sanitize_narrator_patch, sanitize_section, sanitize_vision_patch, secrets_set,
+    sanitize_memory_patch, sanitize_narrator_patch, sanitize_section, sanitize_studio_patch, sanitize_vision_patch,
+    secrets_set, studio_mode,
 )
 from core.customizer import (
     DEFAULT_CUSTOMIZER_CFG,
@@ -90,6 +91,7 @@ from modules.memory_store import PromptContext
 from modules import context_notes
 from modules.onair_ledger import OnAirLedger, stored_form
 from modules.public_voice import PublicVoicePolicy
+from modules.voice_admission import ChatTurn, VoiceAdmission
 from modules.game_viewer_votes import HELP_COMMANDS, ViewerCommandHelp
 from modules.match_context import match_state
 from modules.turn_context import (
@@ -118,7 +120,7 @@ HIKARI_MODEL = MODELS_DIR / "Hikari-v28-Custom.inp"
 MINT_CLI = DEFAULT_MINT_CLI
 HIKARI_LABEL = "Hikari (Custom)"
 CONFIG_SECTIONS = ("stage", "camera", "shader", "rig", "lipsync", "visemes", "ai", "memory", "vision", "ambient",
-                   "narrator")
+                   "narrator", "studio")
 CHAT_MOOD_WEIGHT = 0.3                # one reviewed chat line nudges her mood a little; a hyped chat moves it a lot
 PROBE_VIEWER_COOLDOWN_SEC = 600.0     # she calls out the same viewer's injection attempt at most every 10 min
 PROBE_GLOBAL_COOLDOWN_SEC = 120.0     # and any injection attempt at most every 2 min
@@ -245,38 +247,6 @@ def _death_since_speech_start(before: dict, current: dict) -> bool:
     )
 
 
-class ChatTurn:
-    """One /api/chat request's ownership of the conversation, from admission to the end of delivery.
-
-    Exactly one turn is the owner (runtime._chat_turn). Admission is one synchronous step - the previous owner is
-    barged and the new one installed with no await in between - so two requests can never both believe nothing is
-    in flight. A barge-in cancels whatever stage the owner is running (preparation, generation or delivery); an
-    owner that is between stages, or still waiting for the chat lock, sees `barged` before it starts the next one.
-    `settled` fires when the request has finished all of its bookkeeping: the replacement waits for it."""
-
-    def __init__(self) -> None:
-        self.turn_id: int | None = None          # AICompanion turn id once the viewer's line is in history
-        self.stage: asyncio.Task | None = None   # the cancellable stage running right now
-        self.barged = False
-        self.active = True
-        self.settled = asyncio.Event()
-
-    def barge(self) -> None:
-        self.barged = True
-        if self.stage is not None and not self.stage.done():
-            self.stage.cancel()
-
-    def finish(self) -> None:
-        self.active = False
-        self.settled.set()
-
-    async def wait_settled(self, timeout: float) -> bool:
-        if not self.settled.is_set():
-            try:
-                await asyncio.wait_for(self.settled.wait(), timeout)
-            except asyncio.TimeoutError:
-                return False
-        return True
 FRAME_TEMPLATES = {sec: copy.deepcopy(default_config().get(sec) or {}) for sec in FRAME_SECTIONS if sec != "visemes"}
 
 ENGINE_EXE = HERE / "engine" / "hikari-live-engine.exe"
@@ -2599,7 +2569,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     twitch_inflight_msgs: list[TwitchMessage] = []
     twitch_inflight_purged_ids: set[int] = set()
     twitch_worker: asyncio.Task | None = None
-    twitch_turn: ChatTurn | None = None
     commentary_worker: asyncio.Task | None = None
     commentary_turn: ChatTurn | None = None
     commentary_phase = "idle"                     # idle | preparing | playing
@@ -2619,7 +2588,9 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     last_probe_reaction = float("-inf")
     chat_screen_task: asyncio.Task | None = None
     last_chat_screen = float("-inf")
-    host_mics: set[web.WebSocketResponse] = set()
+    # Voice admission (modules/voice_admission.py): host vs public lanes, the Studio mode, host input sources.
+    voice = VoiceAdmission(runtime, mode=lambda: studio_mode(runtime.config.data))
+    runtime.voice = voice
     aux_sockets: set[web.WebSocketResponse] = set()      # open /ws/asr + /ws/fish-pcm sockets (see on_shutdown)
 
     async def capture_screen(source: str | None = None, image_data_url: Any = None):
@@ -2682,25 +2653,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         return task.result()
 
     async def _barge_guard(turn: ChatTurn, coro: Any) -> tuple[bool, Any]:
-        """Run one cancellable stage (preparation + generation, then delivery) of the chat turn `turn`.
-        (True, result), or (False, None) when a barge-in cut the turn off - before the stage started (`barged`
-        is checked first, so a turn barged between stages or while it waited for the chat lock never starts the
-        next one) or while it ran (ChatTurn.barge cancels it). The handler's own cancellation still propagates."""
-        if turn.barged:
-            coro.close()
-            return False, None
-        task = asyncio.ensure_future(coro)
-        turn.stage = task
-        try:
-            return True, await task
-        except asyncio.CancelledError:
-            me = asyncio.current_task()
-            if not turn.barged or (me is not None and me.cancelling()):
-                raise
-            return False, None
-        finally:
-            if turn.stage is task:
-                turn.stage = None
+        """One cancellable stage of `turn` (ChatTurn.run_stage)."""
+        return await turn.run_stage(coro)
 
     def _closing() -> web.Response | None:
         """Shutdown stops admission first: no new turn is started (or acknowledged) once it has begun."""
@@ -2708,35 +2662,10 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             return web.json_response({"ok": False, "error": "Hikari Studio is shutting down"}, status=503)
         return None
 
-    def host_voice_busy() -> bool:
-        fish = getattr(runtime, "fish_duplex", None)
-        interaction = getattr(getattr(runtime, "rig", None), "get_interaction_state", lambda: "idle")()
-        return bool(host_mics or getattr(fish, "active_session_id", None)
-                    or getattr(runtime, "_fish_start_tasks", None)
-                    or interaction in ("thinking", "listening"))
-
-    def twitch_busy() -> bool:
-        turn = getattr(runtime, "_chat_turn", None)
-        lip = getattr(runtime, "lipsync", None)
-        return bool(host_voice_busy() or (turn and turn.active) or (lip and lip.is_speaking()))
-
-    async def stop_twitch_voice() -> None:
-        current = getattr(runtime, "_chat_turn", None)
-        speech = getattr(runtime, "_active_speech", None) or {}
-        queued_twitch = twitch_turn is not None and twitch_turn.active and current is twitch_turn
-        queued_comm = commentary_turn is not None and commentary_turn.active
-        player = getattr(runtime, "_segment_player", None)
-        public_stream = (player is not None and getattr(player, "public", False)
-                         and (player.remaining() > 0.05 or not player.task.done()))
-        playing = ((speech.get("source") in ("twitch", "commentary") or public_stream)
-                   and (current is None or current is twitch_turn or current is commentary_turn)
-                   and runtime.lipsync.is_speaking())
-        if queued_comm and current is not commentary_turn:
-            commentary_turn.barge()
-            queued_comm = False
-        if queued_twitch or queued_comm or playing:
-            info = runtime.handle_interrupt()
-            await runtime.broadcast_json({"type": "interrupt", "interrupted": info["interrupted"], "spoken": info["spoken"]})
+    # forwarders: the lanes below still call these names until they move to their own owners
+    host_voice_busy = voice.host_voice_busy
+    twitch_busy = voice.public_voice_busy
+    stop_twitch_voice = voice.stop_public_voice
 
     def _count_outbound_blocked() -> None:
         twitch_stats["outboundBlocked"] += 1
@@ -3336,6 +3265,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             pending_commentary = None
             owner = ChatTurn()
             commentary_turn = owner
+            voice.reserve_public(owner, lane="commentary")
             commentary_phase = "preparing"
             commentary_time_sensitive = bool(event.get("time_sensitive"))
             narrator.note_prompted(event)                # Narrator reactor: starts this kind's cooldown
@@ -3350,12 +3280,11 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 commentary_time_sensitive = False
                 owner.finish()
                 commentary_turn = None
-                if runtime._chat_turn is owner:
-                    runtime._chat_turn = None
+                voice.release_turn(owner)
 
     def enqueue_commentary(event: dict[str, Any]) -> bool:
         nonlocal pending_commentary, commentary_worker
-        if _closing() is not None or not isinstance(event, dict):
+        if _closing() is not None or not isinstance(event, dict) or not voice.public_lanes_open():
             return False
         incoming = dict(event)
         if not narrator.gate(incoming).prompt:           # Narrator reactor: speak lane, kind cooldown, status-only
@@ -3421,7 +3350,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     }
 
     async def drain_twitch_replies() -> None:
-        nonlocal last_twitch_reply_at, twitch_turn, last_probe_reaction
+        nonlocal last_twitch_reply_at, last_probe_reaction
         while twitch_replies.has_pending() and _closing() is None:
             cfg = runtime.config.data["ai"]
             twitch_replies.configure(
@@ -3451,10 +3380,12 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 await asyncio.sleep(0.25)
                 continue
             candidates = [item.message for item in queued_items]
-            # Reserve the regular cancellable voice lane without barging in on the host.
+            # Reserve the regular cancellable voice lane without barging in on the host (the busy check above ran
+            # in this same tick, so the claim succeeds; a refusal puts the batch back untouched).
             owner = ChatTurn()
-            twitch_turn = owner
-            runtime._chat_turn = owner
+            if not voice.try_claim_public(owner, lane="twitch"):
+                twitch_replies.requeue_front(queued_items, backoff_sec=0.3, count_attempt=False, stats=twitch_stats)
+                continue
             twitch_inflight_msgs[:] = candidates
             twitch_inflight_purged_ids.clear()
             turn_state: dict[str, Any] = {"audio_started": False, "preempted_before_audio": False, "voiced": False}
@@ -3546,9 +3477,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 twitch_inflight_msgs.clear()
                 twitch_inflight_purged_ids.clear()
                 owner.finish()
-                twitch_turn = None
-                if runtime._chat_turn is owner:
-                    runtime._chat_turn = None
+                voice.release_turn(owner)
 
     def _operator_plugin():
         plug = _et_plugin()
@@ -3667,8 +3596,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             return
         if _game_steering_options(message.channel):
             _schedule_chat_screen(message.channel)
-        if not operator_session.replies_enabled:        # `!hikari replies off`: context only, no spoken reply
-            twitch_stats["contextOnly"] += 1
+        if not operator_session.replies_enabled or not voice.public_lanes_open():
+            twitch_stats["contextOnly"] += 1             # `!hikari replies off` / personal mode: context only
             return
         queued = twitch_replies.add(
             message, cfg.get("twitchPickQuestions") is True, cfg.get("twitchViewerCutoff", 10),
@@ -3720,6 +3649,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         matched = [m for m in twitch_inflight_msgs if _matches_clear(m, event)]
         if matched:
             twitch_inflight_purged_ids.update(id(m) for m in matched)
+            twitch_turn = voice.lane_turn("twitch")
             if twitch_turn is not None and twitch_turn.active:
                 twitch_turn.barge()
         if commentary_turn is not None and commentary_turn.active and commentary_phase == "preparing":
@@ -3793,27 +3723,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             if tasks is not None:
                 tasks.discard(me)
 
-    def _admit_turn() -> tuple[ChatTurn, ChatTurn | None, dict[str, Any] | None]:
-        """Make this request the owner of the conversation. ONE synchronous step (no await between reading the
-        previous owner and installing the new one): if she is speaking, or a previous request is anywhere between
-        admission and the end of its delivery, that is barged first. Returns (turn, previous owner, interrupt
-        info to broadcast). Two requests arriving together can therefore never both see "nothing in flight"."""
-        prev = getattr(runtime, "_chat_turn", None)
-        sp_active = getattr(runtime, "_segment_player", None)
-        info = None
-        if (sp_active is not None and sp_active.remaining() > 0.05) or (
-            getattr(runtime, "_active_speech", None) is not None
-            and getattr(runtime.lipsync, "is_speaking", lambda: False)()
-        ) or (prev is not None and prev.active):
-            fn = getattr(runtime, "handle_interrupt", None)
-            if callable(fn):
-                info = fn()
-            elif prev is not None:
-                prev.barge()
-        turn = ChatTurn()
-        runtime._chat_turn = turn
-        return turn, prev, info
-
     def _reset_vision_watch(stop: bool) -> None:
         """Eye Watch Stop / Screen Vision disabled / source changed: forget the cached observation and bump the
         generation, so an observation still in flight for the old state is discarded when it returns."""
@@ -3856,6 +3765,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             vals = sanitize_ambient_patch(raw)            # off by default: local window category & idle reactions
         elif sec == "narrator":
             vals = sanitize_narrator_patch(raw)           # Studio-wide Auto Yapper reactor (every game / source)
+        elif sec == "studio":
+            vals = sanitize_studio_patch(raw)             # Studio mode: auto | personal | stream
         elif sec in FRAME_SECTIONS:
             # rig / camera / shader / stage / visemes feed the 60 FPS loop: type-checked against the defaults,
             # NaN / Inf / non-numeric dropped, numbers clamped, rig.overrides finite [x, y] pairs only.
@@ -3893,6 +3804,12 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 amb.update_config(vals)
         elif sec == "narrator":
             narrator.update_config(vals)
+        elif sec == "studio":
+            if not voice.public_lanes_open():
+                # personal mode: nothing already queued for the public lanes is spoken, and they go quiet now
+                twitch_replies.pending.clear()
+                clear_commentary()
+                await voice.stop_public_voice()
         elif sec == "rig":
             runtime.sync_rig_flags()
             if "idlePhraseSec" in vals and runtime.config.data["rig"].get("idleClip"):
@@ -4287,7 +4204,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             # If the viewer sends a new message while Hikari is still mid-speech - or a previous request is anywhere
             # between its admission and the end of its delivery (nothing heard yet) - that is barged first, and
             # THIS request becomes the owner of the conversation in the same synchronous step.
-            owner, prev, info = _admit_turn()
+            owner, prev, info = voice.admit_private_turn()
             try:
                 if info is not None:
                     await runtime.broadcast_json({"type": "interrupt", "interrupted": info["interrupted"],
@@ -5824,11 +5741,9 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                     if t == "stage_visibility" and isinstance(data.get("visible"), bool):
                         runtime.set_preview_visible(ws, data["visible"])
                     elif t == "host_mic" and isinstance(data.get("active"), bool):
+                        voice.studio_mic.set_active(ws, data["active"])
                         if data["active"]:
-                            host_mics.add(ws)
-                            await stop_twitch_voice()
-                        else:
-                            host_mics.discard(ws)
+                            await voice.stop_public_voice()
                     elif t == "pointer":
                         runtime.rig.set_pointer(_finite(data.get("x", 0.0), 0.0, -4.0, 4.0),
                                                 _finite(data.get("y", 0.0), 0.0, -4.0, 4.0))
@@ -5861,7 +5776,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                     print(f"[Hikari Studio] WS message error ({str(data.get('type'))[:24]}): {exc.__class__.__name__}", flush=True)
                     await ws_error(f"could not handle message: {exc.__class__.__name__}")
         finally:
-            host_mics.discard(ws)
+            voice.studio_mic.set_active(ws, False)
             runtime.detach_viewer(ws)                # leaves ws_clients + cancels the writer task
         return ws
 

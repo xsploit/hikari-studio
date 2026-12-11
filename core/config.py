@@ -404,6 +404,30 @@ def sanitize_ambient_patch(values: Any) -> dict[str, Any]:
     return out
 
 
+STUDIO_MODES = ("auto", "personal", "stream")
+DEFAULT_STUDIO_CFG: dict[str, Any] = {
+    # auto     = the long-standing behaviour (the public lanes follow their own Twitch / narrator settings)
+    # personal = one-on-one with Hikari: Twitch replies and the narrator never speak
+    # stream   = live on Twitch: the public lanes speak and the host talks to her as a co-host on stream
+    "mode": "auto",
+}
+
+
+def sanitize_studio_patch(values: Any) -> dict[str, Any]:
+    """`studio` section: mode is one of STUDIO_MODES (anything else is dropped)."""
+    if not isinstance(values, dict):
+        return {}
+    mode = values.get("mode")
+    return {"mode": mode} if isinstance(mode, str) and mode in STUDIO_MODES else {}
+
+
+def studio_mode(data: Any) -> str:
+    """The configured Studio mode; "auto" when the section or the value is missing or unknown."""
+    sec = data.get("studio") if isinstance(data, dict) else None
+    mode = sec.get("mode") if isinstance(sec, dict) else None
+    return mode if isinstance(mode, str) and mode in STUDIO_MODES else "auto"
+
+
 NARRATOR_MAX_BANNED = 40
 NARRATOR_PHRASE_MAX = 80
 
@@ -746,6 +770,7 @@ def default_config() -> dict[str, Any]:
         "vision": copy.deepcopy(DEFAULT_VISION_CFG),
         "ambient": copy.deepcopy(DEFAULT_AMBIENT_CFG),
         "narrator": copy.deepcopy(DEFAULT_NARRATOR_CFG),
+        "studio": copy.deepcopy(DEFAULT_STUDIO_CFG),
         "customizer": copy.deepcopy(DEFAULT_CUSTOMIZER_CFG),
         "memory": copy.deepcopy(DEFAULT_MEMORY_CFG),
         "plugins": {},
@@ -830,6 +855,8 @@ class ConfigStore:
                         saved["ambient"] = sanitize_ambient_patch(saved["ambient"])
                     if "narrator" in saved:
                         saved["narrator"] = sanitize_narrator_patch(saved["narrator"])
+                    if "studio" in saved:
+                        saved["studio"] = sanitize_studio_patch(saved["studio"])
                     _deep_merge(self.data, saved)
             except Exception as exc:
                 self._preserve_corrupt(exc)
