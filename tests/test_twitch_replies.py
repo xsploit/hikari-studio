@@ -111,6 +111,8 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             ai = AICompanion(Path(directory))
             ai.update_config({"brainMode": "fish_duplex", "provider": "offline"})
+            # The completion is mocked below. A loopback Gateway URL also keeps request construction key-free.
+            ai.gateway.base_url = "http://127.0.0.1:1/v1"
             ctx = PromptContext(history_override=[{"role": "user", "content": "Hello, Hikari."}])
             approve = AsyncMock(return_value="Hosted reply.")
             with patch("modules.ai_companion.complete_openai_compat",
@@ -118,6 +120,9 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
                 reply = await ai.generate_reply("Hello, Hikari.", ctx, reply_guard=approve, ephemeral=True)
             self.assertEqual(reply, "Hosted reply.")
             model.assert_awaited_once()
+            endpoint, headers, _body = model.call_args.args
+            self.assertEqual(endpoint, f"{ai.gateway.base_url}/chat/completions")
+            self.assertNotIn("Authorization", headers)
             approve.assert_awaited_once_with("Hosted reply.")
             self.assertFalse(ai.history)
 

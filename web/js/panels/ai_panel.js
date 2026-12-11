@@ -2,6 +2,7 @@
  *  live gateway model + provider pickers, live Fish voice picker + voice designer, live call, speech & ASR, custom LLM, decision engine, body language, personality. */
 import { btn, choiceRows, el, group, more, row, selectEl, segmented, selectRow, slider, textIn, toggle, withCurrent } from '../ui.js';
 import { jsonFetch, renderVoiceDesigner, softRerender, tagged } from './voice_design.js';
+import { renderSpokenBrain } from './spoken_brain.js';
 
 const BRAIN_MODES = [
   ['fish_duplex', 'Fish Real-Time Duplex', 'Fish LLM + live full-duplex voice — lowest latency'],
@@ -857,25 +858,7 @@ export function renderAiPanel(store) {
     group('Voice Designer (Fish Audio)', [renderVoiceDesigner(store, { onSaved: onVoiceSaved })],
       { desc: 'Design a brand-new voice from a description and save it to your Fish account' }),
 
-    group('Spoken reply model', [
-      selectRow({ label: 'Reply route', desc: 'Used for typed and push-to-talk replies, Twitch, and game commentary.',
-        items: [['hosted', 'Hosted (AI Gateway)'], ['local', 'Local (Basalt / OpenAI-compatible)']],
-        value: ai.spokenTextRoute || 'hosted',
-        onChange: (v) => { set({ spokenTextRoute: v }); store.rerenderPanel(); } }),
-      ...(ai.spokenTextRoute === 'local' ? [
-        row({ title: 'Local endpoint', desc: 'Loopback OpenAI-compatible base URL',
-          control: textIn({ value: ai.localTextBaseUrl, 'aria-label': 'Local text endpoint',
-            onchange: (e) => set({ localTextBaseUrl: e.target.value.trim() }) }), cls: 'wide-ctrl' }),
-        row({ title: 'Local model', desc: 'Model ID reported by the local server',
-          control: textIn({ value: ai.localTextModel, 'aria-label': 'Local text model',
-            onchange: (e) => set({ localTextModel: e.target.value.trim() }) }), cls: 'wide-ctrl' }),
-        selectRow({ label: 'Thinking off value', desc: 'Use the value supported by your local server.',
-          items: [['off', 'off'], ['none', 'none']], value: ai.localThinkingOff || 'off',
-          onChange: (v) => set({ localThinkingOff: v }) }),
-        toggle({ label: 'Hosted fallback', desc: 'Use AI Gateway if the local model fails before replying.',
-          checked: ai.localTextFallback ?? true, onChange: (v) => set({ localTextFallback: v }) }),
-      ] : []),
-    ]),
+    renderSpokenBrain(store),
 
     group('Custom LLM Brain', [
       selectRow({
