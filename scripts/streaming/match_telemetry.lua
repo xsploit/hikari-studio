@@ -133,13 +133,18 @@ local function cleanName(name)
     return table.concat(out)
 end
 
--- A name field that can never break the space-separated key=value line: "%", whitespace and "=" are
--- percent-encoded (the Python reader decodes them). Empty when the world did it.
+-- A text field that can never break the space-separated key=value line: "%", whitespace and "=" are
+-- percent-encoded (the Python reader decodes them).
+local function encodeField(text, maxLen)
+    local name = cleanName(tostring(text or "")):sub(1, maxLen or 120)
+    return (name:gsub("[%%%s=]", function(ch) return ("%%%02X"):format(ch:byte()) end))
+end
+
+-- Empty when the world did it.
 local function nameField(slot)
     local maxClients = tonumber(et.trap_Cvar_Get("sv_maxclients")) or 64
     if slot == nil or slot < 0 or slot >= maxClients then return "" end
-    local name = cleanName(slotName(slot)):sub(1, 36)
-    return (name:gsub("[%%%s=]", function(ch) return ("%%%02X"):format(ch:byte()) end))
+    return encodeField(slotName(slot), 36)
 end
 
 local function teamOf(slot)
@@ -156,6 +161,77 @@ function et_Obituary(victim, killer, meansOfDeath)
         fact("combat", ("slot=%d victim=%d killer=%d means=%d victim_team=%d killer_team=%d victim_name=%s killer_name=%s")
             :format(tracked, victim, killer, meansOfDeath, teamOf(victim), teamOf(killer),
                 nameField(victim), nameField(killer)))
+    end
+end
+
+-- Voice chat macros (vsay / vsay_team / vsay_buddy). Verified against etlegacy src/game/g_cmds.c
+-- G_Voice_f (optional numeric vsayNum before macro id; vsay_buddy adds class + index offset) and
+-- src/game/g_lua.c G_LuaHook_ClientCommand. Always returns 0 so engine and Omni-Bot handle it normally.
+function et_ClientCommand(clientNum, command)
+    local cmd = string.lower(tostring(command or et.trap_Argv(0) or ""))
+    local scope = nil
+    if cmd == "vsay" then
+        scope = "global"
+    elseif cmd == "vsay_team" then
+        scope = "team"
+    elseif cmd == "vsay_buddy" then
+        scope = "buddy"
+    else
+        return 0
+    end
+
+    local muted = et.gentity_get(clientNum, "sess.muted")
+    if muted and muted ~= 0 then return 0 end
+
+    local idx = 1
+    if scope == "buddy" then
+        local offset = tonumber(et.trap_Argv(2)) or 0
+        if offset < 0 then offset = 0 end
+        idx = 3 + offset
+    end
+    local macro = tostring(et.trap_Argv(idx) or "")
+    if macro:match("^%d") then
+        idx = idx + 1
+        macro = tostring(et.trap_Argv(idx) or "")
+    end
+    if macro == "" then return 0 end
+
+    local team = teamOf(clientNum)
+    if scope ~= "global" and tracked ~= nil and roundTeam > 0 and team > 0 and team ~= roundTeam then
+        return 0
+    end
+    local isSelf = (tracked ~= nil and clientNum == tracked) and 1 or 0
+    local custom = et.ConcatArgs(idx + 1) or ""
+    fact("voice", ("slot=%d team=%d self=%d scope=%s macro=%s speaker=%s text=%s")
+        :format(clientNum, team, isSelf, scope, encodeField(macro, 40), nameField(clientNum), encodeField(custom, 120)))
+    return 0
+end
+
+-- Map script announcements (wm_announce / wm_announce_icon) and round exit prints.
+-- Verified against etlegacy src/game/g_script_actions.c (G_LogPrintf("%s announce: \"^7%s\"\n", MODNAME, token)),
+-- src/game/g_main.c (G_LogExit -> G_LogPrintf("Exit: %s\n", string); G_LogPrintf -> G_Printf -> G_LuaHook_Print),
+-- and src/game/g_lua.c (_et_G_Print calls trap_Printf directly so fact() never recurses into et_Print).
+function et_Print(text)
+    if type(text) ~= "string" or text == "" or text:find("HIKARI_EVENT ", 1, true) then
+        return
+    end
+    local mod, msg = text:match('^([%w_%-]+) announce: "([^\r\n]*)"[\r\n]*$')
+    if mod and msg and msg ~= "" then
+        local gameMod = tostring(et.trap_Cvar_Get("gamename") or "")
+        if mod == "legacy" or mod == "etmain" or (gameMod ~= "" and mod == gameMod) then
+            local enc = encodeField(msg, 160)
+            if enc ~= "" then
+                fact("announce", ("kind=objective text=%s"):format(enc))
+            end
+        end
+        return
+    end
+    local exitMsg = text:match("^Exit: ([^\r\n]+)[\r\n]*$")
+    if exitMsg and not exitMsg:find("(already triggered)", 1, true) then
+        local enc = encodeField(exitMsg, 140)
+        if enc ~= "" then
+            fact("announce", ("kind=exit text=%s"):format(enc))
+        end
     end
 end
 

@@ -45,8 +45,14 @@ MAP_LABELS = {
 MAP_TOKEN = re.compile(r"\bmap=([A-Za-z0-9_\-]{1,64})(?=\s|$)")
 # Combat lines from newer telemetry end in percent-encoded display names (empty for the world).
 NAME_TOKEN = re.compile(r"\b(victim_name|killer_name)=(\S*)")
+VOICE_TEXT_TOKEN = re.compile(r"\b(scope|macro|speaker|text)=(\S*)")
+ANNOUNCE_TOKEN = re.compile(r"\b(kind|text)=(\S*)")
+_VOICE_SCOPES = frozenset({"global", "team", "buddy"})
+_ANNOUNCE_KINDS = frozenset({"objective", "exit"})
 _COLOR_CODE = re.compile(r"\^[^\^\x00-\x20\x7f]")   # Q_IsColorString: "^" + a graphic char that is not "^"
 NAME_MAX = 36
+VOICE_TEXT_MAX = 160
+VOICE_MACRO_MAX = 40
 
 
 def format_map_name(map_id: str | None) -> str:
@@ -59,10 +65,49 @@ def _map_of(fields: str) -> str | None:
     return found.group(1).lower() if found else None
 
 
+def clean_encoded_text(raw: str, *, max_len: int = VOICE_TEXT_MAX) -> str:
+    """Decode percent-encoded telemetry text, strip ET color codes, keep printable ASCII only, bounded."""
+    text = _COLOR_CODE.sub("", unquote(str(raw or ""), errors="replace"))
+    return "".join(ch for ch in text if " " <= ch <= "~").strip()[:max_len]
+
+
 def clean_player_name(raw: str) -> str:
     """A display name fit to show: decoded, without ET color codes, printable ASCII only, bounded."""
-    text = _COLOR_CODE.sub("", unquote(str(raw or ""), errors="replace"))
-    return "".join(ch for ch in text if " " <= ch <= "~").strip()[:NAME_MAX]
+    return clean_encoded_text(raw, max_len=NAME_MAX)
+
+
+def _voice_entry(values: dict, fields: str) -> dict | None:
+    """Parse one `HIKARI_EVENT voice ...` line into a clean, bounded dict (None if malformed)."""
+    tokens = dict(VOICE_TEXT_TOKEN.findall(fields))
+    scope = tokens.get("scope", "")
+    macro = clean_encoded_text(tokens.get("macro", ""), max_len=VOICE_MACRO_MAX)
+    if scope not in _VOICE_SCOPES or not macro:
+        return None
+    speaker = clean_player_name(tokens.get("speaker", ""))
+    if not speaker:
+        return None
+    team_num = values.get("team")
+    out: dict = {
+        "scope": scope,
+        "macro": macro,
+        "speaker": speaker,
+        "team": TEAMS.get(team_num) if team_num in (1, 2) else None,
+        "self": bool(values.get("self")),
+    }
+    custom = clean_encoded_text(tokens.get("text", ""), max_len=VOICE_TEXT_MAX)
+    if custom:
+        out["text"] = custom
+    return out
+
+
+def _announce_entry(fields: str) -> dict | None:
+    """Parse one `HIKARI_EVENT announce ...` line into a clean, bounded dict (None if malformed)."""
+    tokens = dict(ANNOUNCE_TOKEN.findall(fields))
+    kind = tokens.get("kind", "")
+    text = clean_encoded_text(tokens.get("text", ""), max_len=VOICE_TEXT_MAX)
+    if kind not in _ANNOUNCE_KINDS or not text:
+        return None
+    return {"kind": kind, "text": text}
 
 
 def _combat_people(values: dict, fields: str) -> dict:
@@ -99,6 +144,8 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
     died_at = None         # authoritative death of the tracked slot newer than `latest`
     tick = None            # newest map_state fields (levelTime + gamestate) on this map
     recent = deque(maxlen=6)
+    recent_voice = deque(maxlen=12)
+    recent_announces = deque(maxlen=8)
     for match in re.finditer(r"(?m)^\s*(\d+) HIKARI_EVENT (\w+) ([^\r\n]+)", tail):
         timestamp, kind, fields = match.groups()
         values = {key: float(value) if "." in value else int(value)
@@ -114,6 +161,8 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
             latest = None
             latest_map = None
             recent.clear()
+            recent_voice.clear()
+            recent_announces.clear()
         elif kind == "player_position" and {"x", "y", "z", "health", "slot"} <= values.keys():
             latest = int(timestamp), values
             latest_map = line_map
@@ -127,6 +176,14 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
             }))
             if died:
                 died_at = int(timestamp)
+        elif kind == "voice":
+            parsed = _voice_entry(values, fields)
+            if parsed is not None:
+                recent_voice.append((int(timestamp), parsed))
+        elif kind == "announce":
+            parsed = _announce_entry(fields)
+            if parsed is not None:
+                recent_announces.append((int(timestamp), parsed))
     if latest is None:
         return {}
     # Never describe a sample from another map: the server's current map (caller), the newest
@@ -162,6 +219,12 @@ def match_state(log: Path | str | None = None, *, map_name: str | None = None) -
     latch = pos.get("latch")
     if latch in CLASSES and CLASSES[latch] != active_class:
         state["latched_class"] = CLASSES[latch]
+    voice_items = [{**item, "match_time_ms": when} for when, item in recent_voice if newest - when <= 45000]
+    if voice_items:
+        state["recent_voice"] = voice_items
+    announce_items = [{**item, "match_time_ms": when} for when, item in recent_announces if newest - when <= 45000]
+    if announce_items:
+        state["recent_announces"] = announce_items
     return state
 
 
