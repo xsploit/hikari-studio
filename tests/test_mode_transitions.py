@@ -13,6 +13,7 @@ import base64
 import io
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from typing import Any
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -20,6 +21,7 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from modules.memory_store import PromptContext  # noqa: E402
 import server  # noqa: E402
 from test_voice_admission import AppCase, mention, wait_for  # noqa: E402
 
@@ -202,6 +204,41 @@ class PersonalDropsViewerMentionsTests(ModeCase):
         self.assertEqual(self.viewer_generations(), 0)
         self.assertEqual(self.rt.speeches(), [])
         self.assertFalse(self.rt.twitch_replies.has_pending())
+
+
+class FishCallStaysPrivateTests(ModeCase):
+    """Decision for now: a Fish call (Live 3 / Drama 3) is private in every mode. Started in Stream mode, it still
+    gets the private call prompt - never the on-air co-host prompt or the on-air ledger - and nothing of it is
+    voiced to OBS or recorded on air."""
+
+    async def test_a_call_started_in_stream_mode_gets_the_private_prompt(self):
+        await self.set_mode("stream")
+        personas: list[str] = []
+
+        async def start_session(*, mode, persona, override_persona):
+            personas.append(persona)
+            return {"ok": True, "sessionId": "call-1"}
+        self.rt.fish_duplex = SimpleNamespace(start_session=start_session, set_persona=lambda _p: None,
+                                              persona_synced=True, end_session=AsyncMock())
+        self.rt.memory.continuity_recap = AsyncMock(return_value="")
+        self.rt.decisions.note_activity = lambda: None
+        self.rt.ai.history = [{"role": "user", "content": "earlier private chat"}]
+        recalls: list[str] = []
+
+        async def prompt_context(query, **_k):
+            recalls.append(query)
+            return PromptContext(pinned="PRIVATE-RECALL: only for the host")
+        self.rt.prompt_context = prompt_context
+        self.rt.onair_block = lambda skip=(), kinds=None: "ON-AIR-LEDGER: what she said on stream"
+        resp = await self.client.post("/api/fish/session", json={"mode": "live-3"})
+        self.assertEqual(resp.status, 200, await resp.text())
+        self.assertEqual(len(personas), 1)
+        self.assertIn("PRIVATE-RECALL: only for the host", personas[0])     # the private call prompt
+        self.assertEqual(recalls, ["earlier private chat"])
+        self.assertNotIn(server.COHOST_ON_AIR_INSTRUCTION, personas[0])
+        self.assertNotIn("ON-AIR-LEDGER", personas[0])
+        self.assertEqual(self.obs_speech(), [])
+        self.assertEqual(self.rt.onair_lines, [])
 
 
 class ScreenVisionModeTests(ModeCase):

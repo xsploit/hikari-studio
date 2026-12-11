@@ -89,6 +89,7 @@ test('picking Stream posts the studio mode and shows what the server confirmed',
   assert.equal(view.badge().textContent, 'Stream');
   assert.match(view.badge().className, /\bon\b/);
   assert.match(view.indicator().textContent, /^Stream mode is on\. Her replies to you go out on stream/);
+  assert.match(view.indicator().textContent, /Calls stay private\./);   // Fish calls are not routed on air yet
 });
 
 test('the indicator follows the server, not the button pressed', async () => {
@@ -103,6 +104,7 @@ test('the indicator follows the server, not the button pressed', async () => {
   assert.equal(view.badge().textContent, 'Auto');
   assert.doesNotMatch(view.badge().className, /\bon\b/);
   assert.match(view.indicator().textContent, /^Auto mode is on\. Her replies to you stay private\./);
+  assert.doesNotMatch(view.indicator().textContent, /Calls stay private/);
 });
 
 test('a failed switch keeps the previous mode and says why', async () => {

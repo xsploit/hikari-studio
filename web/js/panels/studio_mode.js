@@ -15,7 +15,9 @@ export function studioModeOf(config) {
 export function describeStudioMode(mode) {
   return [
     `${LABELS[mode]} mode is on.`,
-    mode === 'stream' ? 'Her replies to you go out on stream, without private memories.' : 'Her replies to you stay private.',
+    mode === 'stream'
+      ? 'Her replies to you go out on stream, without private memories. Calls stay private.'
+      : 'Her replies to you stay private.',
     mode !== 'personal' ? 'Twitch replies and the narrator follow their own settings.'
       : 'Twitch replies and the narrator stay silent.',
   ].join(' ');
@@ -57,7 +59,7 @@ export function renderStudioMode(store) {
 
   draw(describeStudioMode(mode));
   return group('Studio mode', [
-    row({ title: 'Mode', desc: 'Personal: just you and her. Stream: live on Twitch. Auto: as before.', control }),
+    row({ title: 'Mode', desc: 'Personal: just you and her. Stream: live on Twitch (typed and mic chat; calls stay private). Auto: as before.', control }),
     el('div', { class: 's-row note' }, [indicator]),
   ], { desc: 'Who hears her: you alone, or the stream', right: badge });
 }
