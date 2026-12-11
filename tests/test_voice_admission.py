@@ -263,6 +263,9 @@ class Rt(server.StudioRuntime):
     def commit_context(self, *_a: Any, **_k: Any) -> None:
         pass
 
+    def apply_ai_config(self, values: Any) -> None:
+        pass
+
     def onair_block(self, skip: Any = (), kinds: Any = None) -> str:
         return ""
 
@@ -280,8 +283,12 @@ class Rt(server.StudioRuntime):
 
 
 class Intake:
-    def __init__(self, on_message: Any, **_k: Any) -> None:
+    last: "Intake | None" = None
+
+    def __init__(self, on_message: Any, **kw: Any) -> None:
+        Intake.last = self
         self.on_message = on_message
+        self.on_clear = kw.get("on_clear")
         self.set_channel = AsyncMock()
         self.send_chat = AsyncMock()
         self.can_write = lambda *_a, **_k: False
@@ -330,6 +337,7 @@ class AppCase(unittest.IsolatedAsyncioTestCase):
                 patch.object(server, "UPLOADS_DIR", tmp / "uploads"):
             self.app = server.build_app(self.rt)
         self.callback = factory.call_args.args[0]
+        self.intake = Intake.last
         self.client = TestClient(TestServer(self.app, host="127.0.0.1"))
         await self.client.start_server()
         await self.client.get("/api/twitch/status")

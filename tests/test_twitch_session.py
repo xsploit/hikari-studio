@@ -1,0 +1,218 @@
+"""The Twitch session across a suspended turn: moderation clears, channel changes and shutdown.
+
+Characterization first (written against the code before the session moved out of build_app): a Twitch reply is
+held at a known point (its review, its synthesis, or the on-air ledger purge) while the moderation / channel /
+shutdown event lands. Same in-process fixture as test_voice_admission (real build_app lanes and StudioRuntime
+speech methods; fake LLM, Fish and Twitch; no network).
+
+Tests marked "CURRENT BEHAVIOUR" pin a race the native-streaming review predicted; they are not fixed here.
+
+    py -3.13 -B tests/test_twitch_session.py
+"""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import sys
+import threading
+from types import SimpleNamespace
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from modules.twitch_chat import TwitchClearEvent, TwitchMessage  # noqa: E402
+from test_voice_admission import CH, AppCase, chatter, mention, wait_for  # noqa: E402
+
+
+def other(text: str, n: int, channel: str) -> TwitchMessage:
+    return TwitchMessage(id=f"o{n}", login="erin", text=f"@hikari {text}", channel=channel, mention=True,
+                         viewer_count=3)
+
+
+class SuspendedTurnCase(AppCase):
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.review_gate = asyncio.Event()
+        self.review_gate.set()
+        orig = self.ai.gateway.complete.side_effect
+
+        async def complete(messages, **kw):
+            await self.review_gate.wait()
+            return await orig(messages, **kw)
+        self.ai.gateway.complete.side_effect = complete
+        self.synth_gate = asyncio.Event()
+        self.synth_gate.set()
+        orig_synth = self.ai.synthesize_tts
+
+        async def synth(text, emotion=None, **kw):
+            if "Viewer reply" in text:
+                await self.synth_gate.wait()
+            return await orig_synth(text, emotion=emotion, **kw)
+        self.ai.synthesize_tts = synth
+
+    async def clear(self, event: TwitchClearEvent) -> None:
+        await self.intake.on_clear(event)
+
+    def twitch_generations(self) -> int:
+        return len([g for g in self.ai.generations if g[0] == "twitch"])
+
+    async def set_channel(self, channel: str) -> None:
+        resp = await self.client.post("/api/config", json={"ai": {"twitchChannel": channel}, "save": False})
+        self.assertEqual(resp.status, 200)
+
+
+class ModerationClearTests(SuspendedTurnCase):
+    async def test_targeted_clear_during_review(self):
+        self.review_gate.clear()
+        await self.callback(chatter("nice", 1))
+        await self.callback(mention("say this", 2, login="mallory"))
+        self.assertTrue(await wait_for(lambda: self.rt._chat_turn is not None))
+        await self.clear(TwitchClearEvent(channel=CH, msg_id="m2"))
+        self.review_gate.set()
+        self.assertTrue(await self.idle())
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.twitch_generations(), 0)
+        self.assertEqual(self.rt.speeches(), [])
+        self.assertFalse(self.rt.twitch_replies.has_pending())                  # not retried
+        self.assertEqual([e.text for e in self.rt.twitch_context.new_human_chat(CH)
+                          if e.id == "m2"], [])
+        self.assertEqual(list(self.rt.twitch_public_history), [])
+
+    async def test_full_clear_before_first_audio(self):
+        self.synth_gate.clear()
+        await self.callback(mention("say this", 3, login="mallory"))
+        self.assertTrue(await wait_for(lambda: self.twitch_generations() == 1))
+        await asyncio.sleep(0.05)
+        await self.clear(TwitchClearEvent(channel=CH, full_clear=True))
+        self.synth_gate.set()
+        self.assertTrue(await self.idle())
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.rt.speeches(), [])
+        self.assertEqual(self.rt.onair_lines, [])
+        self.assertFalse(self.rt.twitch_replies.has_pending())
+        self.assertEqual(self.twitch_generations(), 1)                          # no retry
+        self.assertFalse(self.rt.twitch_context.has_entries(CH))
+
+    async def test_reply_voiced_while_the_ledger_purge_is_running(self):
+        """CURRENT BEHAVIOUR (review section 5: "the ledger purge await precedes in-flight invalidation"): the
+        clear awaits the on-air ledger purge (worker thread) BEFORE it marks the in-flight reply as purged. A
+        reply to the removed message that reaches audio inside that window is spoken and recorded to the ledger
+        after the purge already ran, so the removed message's answer survives in the ledger. (The in-memory public
+        history is filtered after the purge, so it does drop the pair.)"""
+        purge_gate = threading.Event()
+        purged: list[dict] = []
+
+        def purge(channel, *, msg_id="", login="", full_clear=False):
+            purge_gate.wait(5.0)
+            purged.append({"channel": channel, "msg_id": msg_id})
+        self.rt.onair = SimpleNamespace(purge=purge)
+        self.synth_gate.clear()
+        await self.callback(mention("say this", 4, login="mallory"))
+        self.assertTrue(await wait_for(lambda: self.twitch_generations() == 1))
+        clear = asyncio.ensure_future(self.clear(TwitchClearEvent(channel=CH, msg_id="m4")))
+        await asyncio.sleep(0.05)
+        self.synth_gate.set()                                   # the reply reaches audio inside the purge window
+        self.assertTrue(await wait_for(lambda: ("twitch", "Viewer reply here.") in self.rt.speeches()))
+        self.assertTrue(await wait_for(lambda: bool(self.rt.onair_lines)))
+        purge_gate.set()
+        await clear
+        self.assertEqual(purged, [{"channel": CH, "msg_id": "m4"}])
+        self.assertEqual(self.rt.onair_lines, [("reply", "Viewer reply here.")])   # recorded after the purge
+        self.assertEqual(list(self.rt.twitch_public_history), [])
+        self.assertFalse(self.rt.twitch_replies.has_pending())
+
+
+    async def test_clear_by_login_drops_that_viewers_queued_mentions(self):
+        ws = await self.client.ws_connect("/ws")
+        await ws.send_json({"type": "host_mic", "active": True})      # the lanes are held: both stay queued
+        await asyncio.sleep(0.05)
+        await self.callback(mention("say this", 11, login="mallory"))
+        await self.callback(mention("hi there", 12, login="alice"))
+        self.assertEqual(len(self.rt.twitch_replies.pending), 2)
+        await self.clear(TwitchClearEvent(channel=CH, login="Mallory"))
+        await ws.send_json({"type": "host_mic", "active": False})
+        self.assertTrue(await wait_for(lambda: self.twitch_generations() >= 1))
+        self.assertTrue(await self.idle())
+        await asyncio.sleep(0.3)
+        prompts = [text for lane, text in self.ai.generations if lane == "twitch"]
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("@alice", prompts[0])
+        await ws.close()
+
+
+class ChannelChangeTests(SuspendedTurnCase):
+    async def test_channel_change_during_review_drops_the_old_mention(self):
+        """The channel change clears the queue and context, stops public voice (barging the reply in its review)
+        and cancels the reply worker before the barged drain can put the old mention back: nothing from the old
+        channel is pending, voiced or kept as context on the new one."""
+        self.review_gate.clear()
+        await self.callback(mention("still there?", 5))
+        self.assertTrue(await wait_for(lambda: self.rt._chat_turn is not None))
+        await self.set_channel("otherchannel")
+        self.review_gate.set()
+        await asyncio.sleep(0.3)
+        self.assertEqual(list(self.rt.twitch_replies.pending), [])
+        self.assertIsNone(self.rt._chat_turn)
+        self.assertEqual(self.rt.speeches(), [])
+        self.assertFalse(self.rt.twitch_context.has_entries(CH))
+        self.assertEqual(self.intake.set_channel.await_args_list[-1].args, ("otherchannel",))
+
+    async def test_channel_change_drops_queued_mentions(self):
+        ws = await self.client.ws_connect("/ws")
+        await ws.send_json({"type": "host_mic", "active": True})
+        await asyncio.sleep(0.05)
+        await self.callback(mention("queued", 13))
+        self.assertTrue(self.rt.twitch_replies.has_pending())
+        await self.set_channel("otherchannel")
+        await self.set_channel(CH)
+        await ws.send_json({"type": "host_mic", "active": False})
+        await asyncio.sleep(0.6)
+        self.assertEqual(self.twitch_generations(), 0)
+        self.assertFalse(self.rt.twitch_replies.has_pending())
+        await ws.close()
+
+    async def test_a_to_b_to_a_during_synthesis(self):
+        self.synth_gate.clear()
+        await self.callback(mention("hello", 6))
+        self.assertTrue(await wait_for(lambda: self.twitch_generations() == 1))
+        await self.set_channel("otherchannel")
+        await self.callback(other("hi from b", 7, "otherchannel"))
+        await self.set_channel(CH)
+        self.synth_gate.set()
+        self.assertTrue(await self.idle())
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.rt.speeches(), [])                 # neither the A reply nor B's mention is voiced
+        self.assertEqual(self.rt.onair_lines, [])
+        self.assertEqual(list(self.rt.twitch_public_history), [])
+        self.assertFalse(self.rt.twitch_context.has_entries(CH))
+        self.assertFalse(self.rt.twitch_replies.has_pending())
+
+    async def test_message_for_another_channel_is_ignored(self):
+        await self.callback(other("wrong room", 8, "otherchannel"))
+        await asyncio.sleep(0.2)
+        self.assertFalse(self.rt.twitch_context.has_entries("otherchannel"))
+        self.assertFalse(self.rt.twitch_replies.has_pending())
+
+
+class ShutdownTests(SuspendedTurnCase):
+    async def test_shutdown_with_a_suspended_reply_and_late_callbacks(self):
+        self.synth_gate.clear()
+        await self.callback(mention("bye?", 9))
+        self.assertTrue(await wait_for(lambda: self.twitch_generations() == 1))
+        for handler in self.app.on_shutdown:
+            await handler(self.app)
+        self.intake.close.assert_awaited()
+        self.synth_gate.set()
+        await self.callback(mention("late message", 10))                # a callback after the transport closed
+        await self.intake.on_clear(TwitchClearEvent(channel=CH, full_clear=True))
+        await asyncio.sleep(0.4)
+        self.assertEqual(self.rt.speeches(), [])
+        self.assertEqual(self.rt.onair_lines, [])
+        self.assertFalse(self.rt.twitch_replies.has_pending())
+        self.assertFalse(self.rt.twitch_context.has_entries(CH))
+        self.assertEqual(self.twitch_generations(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
