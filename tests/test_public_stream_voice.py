@@ -81,6 +81,7 @@ class Cloud:
         self.token_gap = 0.09
         self.tts_pause = 0.35                        # first block, then the rest of the body after this pause
         self.review_delay = 0.08
+        self.commentary_audio_gate: asyncio.Event | None = None
         self.runner: web.AppRunner | None = None
         self.port = 0
 
@@ -165,6 +166,8 @@ class Cloud:
         resp = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
         await resp.prepare(req)
         try:
+            if self.commentary_audio_gate is not None and rec["model"] == "s3-pro-free":
+                await self.commentary_audio_gate.wait()
             await resp.write(pcm[:4800])
             rec["first"] = time.monotonic()
             await asyncio.sleep(self.tts_pause)
@@ -494,6 +497,33 @@ async def rehearsal(tmp: Path) -> None:
                   and not rt.obs.kinds("pcm_chunk"), f"tts {len(cloud.tts) - n_tts}")
             rt.config.data["ai"]["twitchOutputReview"] = True
             await wait_for(lambda: rt._chat_turn is None and not rt.lipsync.is_speaking(), 6.0)
+
+            # A tagged viewer gets the next turn while Yapper is still waiting for its first audio.
+            rt.reset()
+            cloud.scripts = {"priority tag": ["I heard your tag. "]}
+            cloud.commentary_audio_gate = asyncio.Event()
+            n_tts = len(cloud.tts)
+            n_lines = len(rt.onair_lines)
+            try:
+                queued = rt.enqueue_commentary({
+                    "kind": "goal_started", "status": "confirmed", "priority": 3,
+                    "facts": {"event": "goal_started", "objective": "Escort the tank"},
+                    "fish_model": "s3-pro-free", "expires_at": time.monotonic() + 30,
+                    "public_context": GAME, "audience_check": lambda: True,
+                })
+                started = await wait_for(
+                    lambda: any(rec["model"] == "s3-pro-free" for rec in cloud.tts[n_tts:]), 5.0)
+                check("5c. Yapper is waiting for its first Fish audio",
+                      queued and started and not rt.obs.kinds("pcm_chunk"))
+                await callback(make_message("@hikari priority tag", 18))
+                replied = await wait_for(lambda: len(rt.onair_lines) > n_lines, 5.0)
+                chunks = rt.obs.kinds("pcm_chunk")
+                check("5c. tag plays before the stalled Yapper audio",
+                      replied and rt.onair_lines[n_lines:] == [("reply", "I heard your tag.")]
+                      and chunks and all(chunk.get("source") == "twitch" for chunk in chunks))
+            finally:
+                cloud.commentary_audio_gate.set()
+                cloud.commentary_audio_gate = None
 
             # ---------------------------------------------------------------- 6. Auto Yapper
             rt.reset()

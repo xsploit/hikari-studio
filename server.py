@@ -3643,10 +3643,15 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             twitch_stats["eligibleQueued"] += 1
         else:
             twitch_stats["contextOnly"] += 1
-        if (twitch_replies.pending and commentary_turn is not None and commentary_turn.active
-                and commentary_phase == "preparing" and commentary_time_sensitive):
-            # Barge stale time-sensitive combat prep immediately; non-time-sensitive prep never blocks viewers.
-            commentary_turn.barge()
+        if twitch_replies.pending and commentary_turn is not None and commentary_turn.active:
+            preparing = commentary_phase == "preparing"
+            player = getattr(runtime, "_segment_player", None)
+            waiting_for_audio = (commentary_phase == "playing" and runtime._chat_turn is commentary_turn
+                                 and player is not None and player.source == "commentary" and not player._audible)
+            tag_goes_first = queued and message.mention and (preparing or waiting_for_audio)
+            if tag_goes_first or (preparing and commentary_time_sensitive):
+                # Let tagged viewers speak next if commentary has not reached the audience.
+                commentary_turn.barge()
         if twitch_replies.pending and (twitch_worker is None or twitch_worker.done()):
             twitch_worker = asyncio.create_task(drain_twitch_replies())
 
