@@ -332,7 +332,11 @@ class TwitchSession:
         return None
 
     def clear_pending_replies(self) -> None:
+        """The public lanes closed (Personal mode): everything they had is removed - the queue, and the mentions in
+        flight right now (in review or synthesis), which are marked like moderator-removed ones so no preemption
+        path re-queues them for when the lanes open again."""
         self.replies.pending.clear()
+        self._inflight_purged_ids.update(id(m) for m in self._inflight_msgs)
 
     def _apply_operator_command(self, command: OperatorCommand) -> str:
         """Apply one parsed command. Only parser enum values reach here; the result string is built from enum values

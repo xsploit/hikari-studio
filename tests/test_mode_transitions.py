@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import server  # noqa: E402
-from test_voice_admission import AppCase, wait_for  # noqa: E402
+from test_voice_admission import AppCase, mention, wait_for  # noqa: E402
 
 
 def frame(shade: int) -> str:
@@ -160,6 +160,48 @@ class LeavingStreamTests(ModeCase):
             await self.set_mode(target)
             self.assertTrue(self.rt.lipsync.is_speaking(), target)
         self.assertEqual([m for m in self.rt.studio.got if m.get("type") == "interrupt"], [])
+
+
+class PersonalDropsViewerMentionsTests(ModeCase):
+    """A switch to Personal removes what the public lanes had: a mention already in flight (in its review, or held
+    in synthesis) is never re-queued, so it does not play when the Studio returns to Auto."""
+
+    def viewer_generations(self) -> int:
+        return len([g for g in self.ai.generations if g[0] == "twitch"])
+
+    async def back_to_auto_and_settle(self) -> None:
+        await self.set_mode("auto")
+        await asyncio.sleep(2.5)                          # longer than every requeue backoff (<= 2 s)
+
+    async def test_a_mention_held_in_synthesis_is_not_requeued(self):
+        await self.set_mode("auto")
+        gate = asyncio.Event()
+        self.ai.hold_synth = {"Viewer reply": gate}
+        await self.callback(mention("are you there?", 21))
+        self.assertTrue(await wait_for(lambda: "Viewer reply here." in self.ai.synth))
+        await self.set_mode("personal")
+        gate.set()
+        self.assertTrue(await wait_for(lambda: self.rt._chat_turn is None))
+        self.assertFalse(self.rt.twitch_replies.has_pending())
+        await self.back_to_auto_and_settle()
+        self.assertEqual(self.viewer_generations(), 1)
+        self.assertNotIn(("twitch", "Viewer reply here."), self.rt.speeches())
+        self.assertFalse(self.rt.twitch_replies.has_pending())
+        await self.callback(mention("back again?", 23))       # control: a new mention in Auto is answered
+        self.assertTrue(await wait_for(lambda: ("twitch", "Viewer reply here.") in self.rt.speeches()))
+
+    async def test_a_mention_in_its_review_is_not_requeued(self):
+        await self.set_mode("auto")
+        self.ai.review_delay = 0.6
+        await self.callback(mention("are you there?", 22))
+        self.assertTrue(await wait_for(lambda: self.ai.gateway.complete.await_count >= 1))
+        await self.set_mode("personal")
+        self.ai.review_delay = 0.0
+        await asyncio.sleep(0.8)
+        await self.back_to_auto_and_settle()
+        self.assertEqual(self.viewer_generations(), 0)
+        self.assertEqual(self.rt.speeches(), [])
+        self.assertFalse(self.rt.twitch_replies.has_pending())
 
 
 class ScreenVisionModeTests(ModeCase):
