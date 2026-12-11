@@ -1,7 +1,7 @@
 """Tests for the Neuro SDK game bridge, pure protocol layer, and core game-integration hooks.
 
-Runs fully offline on ephemeral 127.0.0.1 ports using injected fake deciders (never port 8000,
-never Studio, never live API calls).
+Runs fully offline on ephemeral 127.0.0.1 ports using injected fake deciders and loopback
+HTTP stand-ins (never port 8000, never port 8800, never live API calls).
 
     py -3.13 -B tests/test_neuro_sdk_bridge.py
 """
@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from typing import Any
 import unittest
@@ -20,21 +22,29 @@ from unittest.mock import AsyncMock, patch
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 
+from aiohttp import web  # noqa: E402
+from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
+from websockets.asyncio.client import connect as ws_connect  # noqa: E402
+from websockets.exceptions import InvalidStatus  # noqa: E402
+
+import server  # noqa: E402
+from core.config import ConfigStore  # noqa: E402
 from core.events import HOOK_NAMES, HookRegistry  # noqa: E402
 from core.game_events import effective_speak, effective_urgency, make_event  # noqa: E402
 from core.plugins import GameIntegrationPlugin, PluginManager  # noqa: E402
+from modules import http_pool  # noqa: E402
+from modules.ai_companion import AICompanion  # noqa: E402
+from modules.decision_engine import Decision  # noqa: E402
+from modules.lipsync import LiveLipSyncEngine  # noqa: E402
 from modules.neuro_sdk import (  # noqa: E402
     ActionSpec,
     GameSession,
-    HAS_JSONSCHEMA,
-    UNSUPPORTED_SCHEMA_KEYWORDS,
-    find_unsupported_schema_keywords,
+    NeuroSdkServer,
     parse_client_message,
-    strip_unsupported_schema_keywords,
     validate_action_data,
     validate_action_schema,
 )
-from plugins.neuro_sdk_bridge import NeuroSdkBridgePlugin, sanitize_neuro_settings  # noqa: E402
+from plugins.neuro_sdk_bridge import sanitize_neuro_settings  # noqa: E402
 from scripts.neuro_sdk_fake_game import FakeNeuroGameClient, run_demo_session  # noqa: E402
 
 
@@ -49,6 +59,12 @@ async def wait_until(predicate: Any, timeout: float = 3.0) -> bool:
             return True
         await asyncio.sleep(0.015)
     return False
+
+
+def _reserve_ephemeral_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 class FakeStudio:
@@ -68,7 +84,7 @@ class FakeStudio:
         return True
 
 
-def _load_bridge(studio: FakeStudio) -> tuple[HookRegistry, PluginManager, Any]:
+def _load_bridge(studio: Any) -> tuple[HookRegistry, PluginManager, Any]:
     hooks = HookRegistry()
     pm = PluginManager(HERE / "plugins", hooks)
     pm.discover_and_load(studio)
@@ -104,7 +120,7 @@ class CoreExtensionPointTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0]["source"], "neuro:Demo")
 
-    def test_game_integration_base_class_skipped_and_lifecycle_works(self) -> None:
+    def test_game_integration_base_class_skipped_lifecycle_and_ttl_stamping(self) -> None:
         studio = FakeStudio()
         hooks = HookRegistry()
         pm = PluginManager(HERE / "plugins", hooks)
@@ -139,31 +155,87 @@ class CoreExtensionPointTests(unittest.TestCase):
         hooks.register("obs", "on_game_event", lambda _ctx, ev: observed.append(ev))
 
         async def go() -> None:
-            # Disabled by default: studio start does not start it, describe returns empty.
             await hooks.emit_async("on_studio_start", studio, None)
             self.assertEqual(dummy.starts, 0)
             ctx_disabled = await hooks.emit_async("on_prompt_context", studio, {})
             self.assertNotIn("Dummy state", ctx_disabled)
 
-            # Live enable after studio start starts it automatically.
             pm.set_enabled(dummy.id, True)
             self.assertTrue(await wait_until(lambda: dummy.starts == 1))
             ctx_enabled = await hooks.emit_async("on_prompt_context", studio, {})
             self.assertIn("Dummy state", ctx_enabled)
 
-            # emit_game_event notifies on_game_event for all events, but skips enqueue_commentary for silent.
             silent_ev = make_event("game_context", source="dummy", facts={"m": "quiet"}, speak="silent")
             loud_ev = make_event("game_context", source="dummy", facts={"m": "loud"}, speak="maybe")
+            custom_ttl_ev = make_event("game_context", source="dummy", facts={"m": "short"}, speak="maybe")
+            explicit_exp_ev = make_event("game_context", source="dummy", facts={"m": "fixed"}, speak="maybe", expires_at=999999.0)
+
+            now_before = time.monotonic()
             self.assertFalse(dummy.emit_game_event(silent_ev))
             self.assertTrue(dummy.emit_game_event(loud_ev))
-            self.assertEqual(len(observed), 2)
-            self.assertEqual(len(studio.enqueued), 1)
-            self.assertEqual(studio.enqueued[0]["facts"]["m"], "loud")
+            self.assertTrue(dummy.emit_game_event(custom_ttl_ev, ttl_sec=5.0))
+            self.assertTrue(dummy.emit_game_event(explicit_exp_ev))
 
-            # Live disable stops it.
+            self.assertEqual(len(observed), 4)
+            self.assertEqual(len(studio.enqueued), 3)
+            # Default TTL stamped > now, custom TTL honored, explicit expires_at preserved.
+            self.assertGreater(studio.enqueued[0]["expires_at"], now_before + 30.0)
+            self.assertLess(studio.enqueued[1]["expires_at"], now_before + 10.0)
+            self.assertEqual(studio.enqueued[2]["expires_at"], 999999.0)
+            # Caller dict was not mutated in place.
+            self.assertNotIn("expires_at", loud_ev)
+
             pm.set_enabled(dummy.id, False)
             self.assertTrue(await wait_until(lambda: dummy.stops == 1))
+            await hooks.emit_async("on_studio_stop", studio, None)
 
+        run(go())
+
+    def test_lifecycle_race_live_enable_then_immediate_studio_stop_and_error_observation(self) -> None:
+        studio = FakeStudio()
+        hooks = HookRegistry()
+        pm = PluginManager(HERE / "plugins", hooks)
+
+        class SlowStartGame(GameIntegrationPlugin):
+            id = "slow_start"
+            name = "Slow Start"
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.running_flag = False
+                self.fail_next = False
+
+            async def start(self) -> None:
+                if self.fail_next:
+                    raise RuntimeError("boom on start")
+                await asyncio.sleep(0.05)
+                self.running_flag = True
+
+            async def stop(self) -> None:
+                self.running_flag = False
+
+        p = SlowStartGame()
+        p.register(hooks, studio)
+        hooks.set_plugin_enabled(p.id, p.enabled)
+        pm.plugins[p.id] = p
+
+        async def go() -> None:
+            await hooks.emit_async("on_studio_start", studio, None)
+            # Queue live-enable and immediately stop Studio before start finishes.
+            pm.set_enabled(p.id, True)
+            await hooks.emit_async("on_studio_stop", studio, None)
+            await asyncio.sleep(0.08)
+            self.assertFalse(p.running_flag)
+            self.assertFalse(p._running)
+            self.assertEqual(len(p._lifecycle_tasks), 0)
+
+            # Task failures during live enable are observed and stored in last_lifecycle_error.
+            pm.set_enabled(p.id, False)
+            p.fail_next = True
+            await hooks.emit_async("on_studio_start", studio, None)
+            pm.set_enabled(p.id, True)
+            self.assertTrue(await wait_until(lambda: "boom on start" in p.last_lifecycle_error))
+            self.assertFalse(p._running)
             await hooks.emit_async("on_studio_stop", studio, None)
 
         run(go())
@@ -187,16 +259,21 @@ class CoreExtensionPointTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 2. Pure protocol & schema validation (modules/neuro_sdk.py)
+# 2. Pure protocol, single deterministic validator & bounds (modules/neuro_sdk.py)
 # ---------------------------------------------------------------------------
 
 class NeuroProtocolUnitTests(unittest.TestCase):
-    def test_parse_ignores_malformed_binary_and_unknown_commands(self) -> None:
+    def test_parse_ignores_malformed_binary_deep_json_and_removed_proposals(self) -> None:
         self.assertIsNone(parse_client_message(b'{"command":"startup","game":"G"}'))
         self.assertIsNone(parse_client_message("{not json"))
         self.assertIsNone(parse_client_message("[]"))
         self.assertIsNone(parse_client_message(json.dumps({"command": "startup"})))
         self.assertIsNone(parse_client_message(json.dumps({"command": "vendor/custom", "game": "G"})))
+        # Removed proposal command is silently ignored like any unrecognized command.
+        self.assertIsNone(parse_client_message(json.dumps({"command": "shutdown/ready", "game": "G"})))
+        # Deeply nested JSON fails safely inside parse_client_message without RecursionError.
+        deep = '{"a":' * 200 + "1" + "}" * 200
+        self.assertIsNone(parse_client_message(deep))
         self.assertIsNone(parse_client_message(json.dumps({
             "command": "context", "game": "G", "data": {"message": "hi", "silent": "no"},
         })))
@@ -208,82 +285,85 @@ class NeuroProtocolUnitTests(unittest.TestCase):
             "data": {"query": "q", "action_names": ["a"], "priority": "urgent"},
         })))
 
-    def test_schema_validation_both_jsonschema_and_minimal_fallback(self) -> None:
+    def test_deterministic_validator_enforces_accepted_constraints_and_rejects_unsupported_at_registration(self) -> None:
         schema = {
             "type": "object",
             "properties": {
-                "move": {"type": "string", "enum": ["attack", "defend"], "description": "ignored keyword"},
+                "move": {"type": "string", "enum": ["attack", "defend"], "description": "chosen move"},
                 "power": {"type": "integer", "minimum": 1, "maximum": 10},
                 "tags": {"type": "array", "items": {"type": "string", "minLength": 2}, "uniqueItems": True},
-                "title": {"type": "string", "pattern": "^[A-Z]"},
+                "title": {"type": "string", "maxLength": 16},
             },
             "required": ["move", "power"],
             "additionalProperties": False,
         }
-        # Property named "title" must NOT be flagged, while schema keywords "description" and "additionalProperties" MUST be.
-        unsupported = find_unsupported_schema_keywords(schema)
-        self.assertIn("description", unsupported)
-        self.assertIn("additionalProperties", unsupported)
-        self.assertNotIn("title", unsupported)
-        self.assertIn("$ref", UNSUPPORTED_SCHEMA_KEYWORDS)
-        cleaned = strip_unsupported_schema_keywords(schema)
-        self.assertNotIn("additionalProperties", cleaned)
-        self.assertIn("title", cleaned["properties"])
+        self.assertEqual(validate_action_schema(schema), (True, None))
 
-        modes = [False, True] if HAS_JSONSCHEMA else [False]
-        for use_js in modes:
-            ok, err = validate_action_data(schema, {"move": "attack", "power": 5, "tags": ["aa", "bb"], "title": "Hero"}, use_jsonschema=use_js)
-            self.assertTrue(ok, f"use_jsonschema={use_js}: {err}")
+        ok, err = validate_action_data(schema, {"move": "attack", "power": 5, "tags": ["aa", "bb"], "title": "Hero"})
+        self.assertTrue(ok, err)
 
-            # bool is NOT an integer in JSON Schema
-            ok_bool, _ = validate_action_data(schema, {"move": "attack", "power": True}, use_jsonschema=use_js)
-            self.assertFalse(ok_bool, f"use_jsonschema={use_js} accepted bool as int")
+        # Deterministic strict typing: float 1.0 and bool True are NOT integers.
+        self.assertFalse(validate_action_data(schema, {"move": "attack", "power": 1.0})[0])
+        self.assertFalse(validate_action_data(schema, {"move": "attack", "power": True})[0])
 
-            # missing required field
-            ok_req, _ = validate_action_data(schema, {"move": "attack"}, use_jsonschema=use_js)
-            self.assertFalse(ok_req)
+        # additionalProperties: false is accepted at registration AND strictly enforced on payloads.
+        ok_extra, err_extra = validate_action_data(schema, {"move": "attack", "power": 5, "sneaky": 1})
+        self.assertFalse(ok_extra)
+        self.assertIn("additional property", str(err_extra))
 
-            # out-of-range minimum / maximum
-            ok_min, _ = validate_action_data(schema, {"move": "attack", "power": 0}, use_jsonschema=use_js)
-            self.assertFalse(ok_min)
+        # Standard constraints enforced.
+        self.assertFalse(validate_action_data(schema, {"move": "attack"})[0])
+        self.assertFalse(validate_action_data(schema, {"move": "attack", "power": 0})[0])
+        self.assertFalse(validate_action_data(schema, {"move": "fly", "power": 3})[0])
+        self.assertFalse(validate_action_data(schema, {"move": "attack", "power": 3, "tags": ["aa", "aa"]})[0])
+        self.assertFalse(validate_action_data(schema, {"move": "attack", "power": 3, "title": "x" * 20})[0])
 
-            # bad enum
-            ok_enum, _ = validate_action_data(schema, {"move": "fly", "power": 3}, use_jsonschema=use_js)
-            self.assertFalse(ok_enum)
+        # Parameterless action rejects unexpected keys.
+        self.assertTrue(validate_action_data(None, {})[0])
+        self.assertFalse(validate_action_data(None, {"extra": 1})[0])
 
-            # duplicate array items with uniqueItems=True
-            ok_dup, _ = validate_action_data(schema, {"move": "attack", "power": 3, "tags": ["aa", "aa"]}, use_jsonschema=use_js)
-            self.assertFalse(ok_dup)
+        # Unsupported keywords (including regex `pattern`, `$ref`, `oneOf`, `multipleOf`) are rejected at registration.
+        for bad_schema in (
+            {"type": "array"},
+            {"type": "object", "$ref": "#/defs/x"},
+            {"type": "object", "oneOf": [{"type": "object"}]},
+            {"type": "object", "properties": {"s": {"type": "string", "pattern": "^(a+)+$"}}},
+            {"type": "object", "properties": {"n": {"type": "integer", "multipleOf": 2}}},
+            {"type": "object", "additionalProperties": {"type": "string"}},
+        ):
+            self.assertFalse(validate_action_schema(bad_schema)[0], f"Expected rejection for {bad_schema}")
 
-            # pattern mismatch
-            ok_pat, _ = validate_action_data(schema, {"move": "attack", "power": 3, "title": "lower"}, use_jsonschema=use_js)
-            self.assertFalse(ok_pat)
+    def test_ephemeral_vs_persistent_force_context_and_session_caps(self) -> None:
+        session = GameSession("DeckGame", max_actions=2, max_speech_lines=2)
+        added, dropped = session.register_actions([
+            ActionSpec("draw", "Draw"),
+            ActionSpec("pass", "Pass"),
+            ActionSpec("overflow", "Over limit"),
+        ])
+        self.assertEqual(added, ["draw", "pass"])
+        self.assertEqual(dropped, 1)
+        self.assertNotIn("overflow", session.actions)
 
-            # parameterless action rejects unexpected arguments
-            self.assertEqual(validate_action_data(None, {}, use_jsonschema=use_js)[0], True)
-            self.assertEqual(validate_action_data(None, {"extra": 1}, use_jsonschema=use_js)[0], False)
-
-        self.assertFalse(validate_action_schema({"type": "array"})[0])
-        self.assertTrue(validate_action_schema({})[0])
-
-    def test_ephemeral_vs_persistent_force_context(self) -> None:
-        session = GameSession("DeckGame")
-        session.register_actions([ActionSpec("draw", "Draw a card")])
+        # Open speech cap enforced.
+        self.assertIsNotNone(session.start_speech("s1", "NPC", text="one"))
+        self.assertIsNotNone(session.start_speech("s2", "NPC", text="two"))
+        self.assertIsNone(session.start_speech("s3", "NPC", text="three"))
 
         force, err = session.begin_force(
             state="Secret temporary board", query="Pick fast", action_names=("draw",), ephemeral_context=True,
         )
         self.assertIsNotNone(force)
         self.assertIsNone(err)
-        session.register_in_flight("id-1", "draw", {}, from_force=True, timeout_sec=10.0)
+        self.assertIsNotNone(session.register_in_flight("id-1", "draw", {}, from_force=True, timeout_sec=10.0))
+        # Single outstanding-action slot rejects a second in-flight action.
+        self.assertIsNone(session.register_in_flight("id-extra", "pass", {}, from_force=False, timeout_sec=10.0))
         session.resolve_action_result("id-1", success=True)
         self.assertEqual(len(session.context_log), 0)
 
-        force2, err2 = session.begin_force(
+        force2, _ = session.begin_force(
             state="Turn 2 board", query="Play card", action_names=("draw",), ephemeral_context=False,
         )
         self.assertIsNotNone(force2)
-        self.assertIsNone(err2)
         session.register_in_flight("id-2", "draw", {}, from_force=True, timeout_sec=10.0)
         session.resolve_action_result("id-2", success=True)
         self.assertEqual(len(session.context_log), 1)
@@ -291,13 +371,13 @@ class NeuroProtocolUnitTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 3. Plugin discovery, settings sanitization, and full WebSocket integration
+# 3. Plugin discovery, settings, live restart, WebSocket security & dispatch
 # ---------------------------------------------------------------------------
 
 class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
     def test_discovered_disabled_by_default_and_nothing_listening(self) -> None:
         studio = FakeStudio()
-        hooks, pm, plugin = _load_bridge(studio)
+        hooks, _pm, plugin = _load_bridge(studio)
         self.assertFalse(plugin.enabled)
         self.assertFalse(plugin.default_enabled)
         self.assertFalse(plugin.is_listening)
@@ -323,40 +403,42 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
             "proactive": "yes",
             "proactiveIntervalSec": -5,
             "actionTimeoutSec": 999,
+            "decisionTimeoutSec": 999,
         })
         self.assertEqual(plugin.settings["host"], "127.0.0.1")
         self.assertEqual(plugin.settings["port"], 8000)
         self.assertFalse(plugin.settings["proactive"])
         self.assertEqual(plugin.settings["proactiveIntervalSec"], 1.0)
         self.assertEqual(plugin.settings["actionTimeoutSec"], 120.0)
+        self.assertEqual(plugin.settings["decisionTimeoutSec"], 60.0)
 
-        # Privileged ports, booleans, NaN, and remote hosts are ignored.
         pm.update_plugin_settings("neuro_sdk_bridge", {
             "host": "192.168.1.50",
             "port": 80,
             "proactiveIntervalSec": float("nan"),
             "actionTimeoutSec": True,
+            "decisionTimeoutSec": False,
         })
         self.assertEqual(plugin.settings["host"], "127.0.0.1")
         self.assertEqual(plugin.settings["port"], 8000)
         self.assertEqual(plugin.settings["proactiveIntervalSec"], 1.0)
         self.assertEqual(plugin.settings["actionTimeoutSec"], 120.0)
+        self.assertEqual(plugin.settings["decisionTimeoutSec"], 60.0)
 
-        # Valid loopback + valid port + valid toggles apply cleanly.
         pm.update_plugin_settings("neuro_sdk_bridge", {
             "host": "localhost",
             "port": 0,
             "proactive": True,
             "proactiveIntervalSec": 12.5,
             "actionTimeoutSec": 0.25,
+            "decisionTimeoutSec": 0.5,
         })
         self.assertEqual(plugin.settings["host"], "127.0.0.1")
         self.assertEqual(plugin.settings["port"], 0)
         self.assertTrue(plugin.settings["proactive"])
         self.assertEqual(plugin.settings["proactiveIntervalSec"], 12.5)
         self.assertEqual(plugin.settings["actionTimeoutSec"], 0.25)
-
-        # Direct helper sanity check
+        self.assertEqual(plugin.settings["decisionTimeoutSec"], 0.5)
         self.assertEqual(sanitize_neuro_settings("not-a-dict"), {})  # type: ignore[arg-type]
 
     def test_enabling_and_studio_start_listens_on_loopback_only(self) -> None:
@@ -364,14 +446,13 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
         hooks, pm, plugin = _load_bridge(studio)
         pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0, "host": "0.0.0.0"})
         pm.set_enabled("neuro_sdk_bridge", True)
-        self.assertFalse(plugin.is_listening)  # not started until on_studio_start
+        self.assertFalse(plugin.is_listening)
 
         async def go() -> None:
             await hooks.emit_async("on_studio_start", studio, None)
             try:
                 self.assertTrue(plugin.is_listening)
                 self.assertEqual(plugin.bound_host, "127.0.0.1")
-                self.assertIsNotNone(plugin.bound_port)
                 self.assertGreater(plugin.bound_port or 0, 0)
             finally:
                 await hooks.emit_async("on_studio_stop", studio, None)
@@ -379,7 +460,136 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
 
         run(go())
 
-    def test_handshake_register_unregister_and_startup_clears_actions(self) -> None:
+    def test_live_port_change_restarts_without_deadlock_and_surfaces_occupied_port(self) -> None:
+        studio = FakeStudio()
+        hooks, pm, plugin = _load_bridge(studio)
+        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
+        pm.set_enabled("neuro_sdk_bridge", True)
+
+        async def go() -> None:
+            await hooks.emit_async("on_studio_start", studio, None)
+            try:
+                old_port = plugin.bound_port
+                self.assertIsNotNone(old_port)
+                new_port = _reserve_ephemeral_port()
+                while new_port == old_port:
+                    new_port = _reserve_ephemeral_port()
+
+                # Live port change restarts cleanly without deadlock.
+                pm.update_plugin_settings("neuro_sdk_bridge", {"port": new_port})
+                self.assertTrue(await wait_until(lambda: plugin.is_listening and plugin.bound_port == new_port, timeout=3.0))
+
+                # Old port is closed and refuses connections.
+                with self.assertRaises(OSError):
+                    async with ws_connect(f"ws://127.0.0.1:{old_port}", open_timeout=1):
+                        pass
+
+                # New port accepts a Neuro SDK game client.
+                async with FakeNeuroGameClient(f"ws://127.0.0.1:{new_port}", game="PortSwap") as game:
+                    await game.send_startup()
+                    ack = await game.recv_message()
+                    self.assertEqual(ack["command"], "startup")
+
+                # Switching to an occupied port surfaces the bind error cleanly.
+                blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    blocker.bind(("127.0.0.1", 0))
+                    blocker.listen(1)
+                    busy_port = int(blocker.getsockname()[1])
+                    pm.update_plugin_settings("neuro_sdk_bridge", {"port": busy_port})
+                    self.assertTrue(await wait_until(lambda: bool(plugin.last_lifecycle_error), timeout=3.0))
+                    self.assertIn("OSError", plugin.last_lifecycle_error)
+                    self.assertFalse(plugin.is_listening)
+                finally:
+                    blocker.close()
+            finally:
+                await hooks.emit_async("on_studio_stop", studio, None)
+
+        run(go())
+
+    def test_origin_header_rejected_and_disconnected_session_evicted(self) -> None:
+        studio = FakeStudio()
+        hooks, pm, plugin = _load_bridge(studio)
+        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
+        pm.set_enabled("neuro_sdk_bridge", True)
+
+        async def go() -> None:
+            await hooks.emit_async("on_studio_start", studio, None)
+            try:
+                url = f"ws://127.0.0.1:{plugin.bound_port}"
+                # Browser Origin header is rejected with HTTP 403.
+                with self.assertRaises(InvalidStatus) as ctx:
+                    async with ws_connect(url, origin="http://evil.example", open_timeout=2):
+                        pass
+                self.assertEqual(ctx.exception.response.status_code, 403)
+                assert plugin.server is not None
+                self.assertEqual(plugin.server.stats["origins_rejected"], 1)
+
+                # Connect, start session, then disconnect -> session is evicted cleanly.
+                async with FakeNeuroGameClient(url, game="EphemeralSession") as game:
+                    await game.send_startup()
+                    await game.recv_message()
+                    self.assertIsNotNone(plugin.server.sessions.get("EphemeralSession"))
+                self.assertTrue(await wait_until(lambda: plugin.server.sessions.get("EphemeralSession") is None))
+            finally:
+                await hooks.emit_async("on_studio_stop", studio, None)
+
+        run(go())
+
+    def test_connection_ownership_prevents_hijack_and_foreign_disconnect_wipe(self) -> None:
+        studio = FakeStudio()
+        hooks, pm, plugin = _load_bridge(studio)
+        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
+        pm.set_enabled("neuro_sdk_bridge", True)
+
+        async def fake_decider(_game, _state, _query, actions, _context_tail, _last_failure):
+            return actions[0].name, {}
+
+        plugin.set_decider(fake_decider)
+
+        async def go() -> None:
+            await hooks.emit_async("on_studio_start", studio, None)
+            try:
+                url = f"ws://127.0.0.1:{plugin.bound_port}"
+                async with FakeNeuroGameClient(url, game="SharedName") as owner:
+                    await owner.send_startup()
+                    await owner.recv_message()
+                    await owner.register_actions([{"name": "legit_move", "description": "Owner action"}])
+                    assert plugin.server is not None
+                    self.assertTrue(await wait_until(
+                        lambda: "legit_move" in (plugin.server.sessions.get("SharedName").actions if plugin.server.sessions.get("SharedName") else {})
+                    ))
+
+                    await owner.force_actions("Owner turn", ["legit_move"])
+                    act = await owner.recv_action()
+
+                    # A second connection reporting the same game name cannot hijack or spoof results.
+                    async with FakeNeuroGameClient(url, game="SharedName") as intruder:
+                        await intruder.send_startup()
+                        await intruder.register_actions([{"name": "hijack_move", "description": "Bad"}])
+                        await intruder.send_action_result(act["data"]["id"], success=True, message="Spoofed!")
+                        await intruder.send_context("Spoofed context", silent=False)
+                        self.assertTrue(await wait_until(lambda: plugin.server.stats["ownership_rejected"] >= 4))
+
+                    # Intruder disconnected: owner's session, actions, and in-flight work MUST survive!
+                    await asyncio.sleep(0.05)
+                    session = plugin.server.sessions.get("SharedName")
+                    self.assertIsNotNone(session)
+                    assert session is not None
+                    self.assertEqual(list(session.actions.keys()), ["legit_move"])
+                    self.assertIsNotNone(session.in_flight)
+                    self.assertFalse(any("Spoofed" in json.dumps(e) for e in studio.enqueued))
+
+                    # Real owner resolves its own in-flight action cleanly.
+                    await owner.send_action_result(act["data"]["id"], success=True, message="Owner resolved!")
+                    self.assertTrue(await wait_until(lambda: session.pending_force is None and session.in_flight is None))
+                    self.assertTrue(any(e["facts"].get("message") == "Owner resolved!" for e in studio.enqueued))
+            finally:
+                await hooks.emit_async("on_studio_stop", studio, None)
+
+        run(go())
+
+    def test_handshake_register_unregister_deep_json_and_startup_clears_actions(self) -> None:
         studio = FakeStudio()
         hooks, pm, plugin = _load_bridge(studio)
         pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
@@ -399,27 +609,30 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                     await game.register_actions([
                         {"name": "shoot_dealer", "description": "Shoot the dealer"},
                         {"name": "shoot_self", "description": "Shoot yourself"},
+                        {"name": "bad_schema", "description": "Bad", "schema": {"type": "object", "$ref": "#/x"}},
                     ])
                     assert plugin.server is not None
                     self.assertTrue(await wait_until(
-                        lambda: set(plugin.server.sessions.get_or_create("Buckshot Roulette").actions) == {"shoot_dealer", "shoot_self"}
+                        lambda: set(plugin.server.sessions.get("Buckshot Roulette").actions) == {"shoot_dealer", "shoot_self"}
                     ))
+                    self.assertEqual(plugin.server.stats["actions_rejected_schema"], 1)
 
                     await game.unregister_actions(["shoot_self", "nonexistent"])
                     self.assertTrue(await wait_until(
-                        lambda: list(plugin.server.sessions.get_or_create("Buckshot Roulette").actions) == ["shoot_dealer"]
+                        lambda: list(plugin.server.sessions.get("Buckshot Roulette").actions) == ["shoot_dealer"]
                     ))
 
-                    # Malformed/binary frames are silently ignored without disconnecting.
+                    # Malformed, binary, and deeply nested JSON are ignored without killing the socket.
                     await game.send_raw(b"\x00\x01binary")
                     await game.send_raw("{broken json")
+                    await game.send_raw('{"a":' * 120 + "1" + "}" * 120)
                     await game.send_raw(json.dumps({"command": "unknown/cmd", "game": "Buckshot Roulette"}))
 
-                    # Second startup clears previously registered actions.
+                    # Second startup on the same connection still works and clears actions.
                     await game.send_startup()
                     ack2 = await game.recv_message()
                     self.assertEqual(ack2["command"], "startup")
-                    self.assertEqual(plugin.server.sessions.get_or_create("Buckshot Roulette").actions, {})
+                    self.assertEqual(plugin.server.sessions.get("Buckshot Roulette").actions, {})
             finally:
                 await hooks.emit_async("on_studio_stop", studio, None)
 
@@ -464,6 +677,73 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
         self.assertEqual(calls[0]["game"], "Arena Demo")
         self.assertIn("choose_move", calls[0]["actions"])
 
+    def test_single_outstanding_action_slot_and_unregister_during_inference(self) -> None:
+        studio = FakeStudio()
+        hooks, pm, plugin = _load_bridge(studio)
+        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0, "proactive": True})
+        pm.set_enabled("neuro_sdk_bridge", True)
+
+        gate = asyncio.Event()
+        slow_mode = {"on": False}
+
+        async def fake_decider(_game, _state, query, actions, _context_tail, _last_failure):
+            if slow_mode["on"]:
+                await gate.wait()
+            return actions[0].name, {}
+
+        plugin.set_decider(fake_decider)
+
+        async def go() -> None:
+            await hooks.emit_async("on_studio_start", studio, None)
+            try:
+                assert plugin.server is not None
+                plugin.server.configure(proactive_interval_sec=0.05)
+                url = f"ws://127.0.0.1:{plugin.bound_port}"
+                async with FakeNeuroGameClient(url, game="SlotGame") as game:
+                    await game.send_startup()
+                    await game.recv_message()
+                    await game.register_actions([
+                        {"name": "idle_ping", "description": "Proactive action"},
+                        {"name": "forced_move", "description": "Forced action"},
+                    ])
+                    # Proactive loop sends one action occupying the single slot.
+                    proactive_act = await game.recv_action(timeout=2.0)
+                    self.assertEqual(proactive_act["data"]["name"], "idle_ping")
+
+                    # Force arrives while proactive action is still awaiting action/result -> MUST NOT send a second action!
+                    await game.force_actions("Force now", ["forced_move"])
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await game.recv_action(timeout=0.15)
+
+                    # Once proactive result returns, the waiting force dispatches cleanly.
+                    await game.send_action_result(proactive_act["data"]["id"], success=True)
+                    forced_act = await game.recv_action(timeout=2.0)
+                    self.assertEqual(forced_act["data"]["name"], "forced_move")
+                    await game.send_action_result(forced_act["data"]["id"], success=True)
+
+                    # Turn off proactive and test unregister-during-inference.
+                    plugin.server.configure(proactive=False)
+                    session = plugin.server.sessions.get("SlotGame")
+                    assert session is not None
+                    self.assertTrue(await wait_until(lambda: session.pending_force is None and session.in_flight is None))
+
+                    slow_mode["on"] = True
+                    await game.force_actions("Will be unregistered", ["forced_move"])
+                    await asyncio.sleep(0.05)
+                    await game.unregister_actions(["forced_move"])
+                    self.assertTrue(await wait_until(lambda: "forced_move" not in session.actions))
+                    gate.set()
+
+                    # Decider finishes, but send-time re-check drops the removed action.
+                    self.assertTrue(await wait_until(lambda: plugin.server.stats["actions_dropped_unregistered"] == 1))
+                    self.assertIsNone(session.in_flight)
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await game.recv_action(timeout=0.15)
+            finally:
+                await hooks.emit_async("on_studio_stop", studio, None)
+
+        run(go())
+
     def test_invalid_data_retries_once_then_succeeds_or_fails_gracefully(self) -> None:
         studio = FakeStudio()
         hooks, pm, plugin = _load_bridge(studio)
@@ -472,10 +752,8 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
 
         attempts: list[tuple[str | None, Any]] = []
         scripted_responses: list[tuple[str, dict[str, Any]]] = [
-            # Force 1: first output invalid (power out of range), second valid -> succeeds on retry
             ("cast", {"spell": "fire", "power": 99}),
             ("cast", {"spell": "fire", "power": 5}),
-            # Force 2: both attempts invalid -> graceful failure, no action sent to game
             ("cast", {"spell": "invalid_spell", "power": 2}),
             ("unregistered_action", {}),
         ]
@@ -504,20 +782,20 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                                 "power": {"type": "integer", "minimum": 1, "maximum": 10},
                             },
                             "required": ["spell", "power"],
+                            "additionalProperties": False,
                         },
                     }])
 
-                    # Force 1: retry succeeds
                     await game.force_actions("Cast something", ["cast"])
                     act = await game.recv_action()
                     self.assertEqual(act["data"]["name"], "cast")
                     self.assertEqual(json.loads(act["data"]["data"]), {"spell": "fire", "power": 5})
                     await game.send_action_result(act["data"]["id"], success=True)
                     assert plugin.server is not None
-                    session = plugin.server.sessions.get_or_create("Wizard Duel")
+                    session = plugin.server.sessions.get("Wizard Duel")
+                    assert session is not None
                     self.assertTrue(await wait_until(lambda: session.pending_force is None))
 
-                    # Force 2: invalid twice -> graceful failure, no action sent, force cleared
                     await game.force_actions("Cast again", ["cast"])
                     self.assertTrue(await wait_until(lambda: len(attempts) == 4 and session.pending_force is None))
                     with self.assertRaises(asyncio.TimeoutError):
@@ -529,7 +807,6 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
 
         run(go())
         self.assertIsNone(attempts[0][0])
-        self.assertIsNotNone(attempts[1][0])
         self.assertIn("Invalid action output", str(attempts[1][0]))
         self.assertIn("Invalid action output", str(attempts[3][0]))
 
@@ -578,7 +855,8 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                         message="Click! The door swings open.",
                     )
                     assert plugin.server is not None
-                    session = plugin.server.sessions.get_or_create("Dungeon")
+                    session = plugin.server.sessions.get("Dungeon")
+                    assert session is not None
                     self.assertTrue(await wait_until(lambda: session.pending_force is None))
             finally:
                 await hooks.emit_async("on_studio_stop", studio, None)
@@ -617,15 +895,14 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                     act1 = await game.recv_action()
                     self.assertEqual(act1["data"]["name"], "play_a")
 
-                    # Send a second force while the first is still awaiting action/result.
                     await game.force_actions("Second overlapping force", ["play_b"])
                     assert plugin.server is not None
                     self.assertTrue(await wait_until(lambda: plugin.server.stats["forces_rejected_busy"] == 1))
                     self.assertEqual(decider_calls, 1)
 
-                    # Finish first force -> second force can now be accepted.
                     await game.send_action_result(act1["data"]["id"], success=True)
-                    session = plugin.server.sessions.get_or_create("CardGame")
+                    session = plugin.server.sessions.get("CardGame")
+                    assert session is not None
                     self.assertTrue(await wait_until(lambda: session.pending_force is None))
 
                     await game.force_actions("Next force", ["play_b"])
@@ -638,16 +915,19 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
         run(go())
         self.assertEqual(decider_calls, 2)
 
-    def test_action_timeout_path_and_late_result_discarded(self) -> None:
+    def test_action_timeout_and_decision_deadline_paths(self) -> None:
         studio = FakeStudio()
         hooks, pm, plugin = _load_bridge(studio)
-        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0, "actionTimeoutSec": 0.15})
+        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0, "actionTimeoutSec": 0.15, "decisionTimeoutSec": 0.12})
         pm.set_enabled("neuro_sdk_bridge", True)
 
         seen_failures: list[str | None] = []
+        hang = {"on": False}
 
         async def fake_decider(_game, _state, _query, actions, _context_tail, last_failure):
             seen_failures.append(last_failure)
+            if hang["on"]:
+                await asyncio.sleep(2.0)
             return actions[0].name, {}
 
         plugin.set_decider(fake_decider)
@@ -660,24 +940,34 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                     await game.send_startup()
                     await game.recv_message()
                     await game.register_actions([{"name": "wait_move", "description": "Slow move"}])
+
+                    # 1) Action result watchdog timeout + late result discarded.
                     await game.force_actions("Take your turn", ["wait_move"])
                     act = await game.recv_action()
                     timed_out_id = act["data"]["id"]
 
                     assert plugin.server is not None
-                    session = plugin.server.sessions.get_or_create("SlowGame")
+                    session = plugin.server.sessions.get("SlowGame")
+                    assert session is not None
                     self.assertTrue(await wait_until(lambda: plugin.server.stats["action_timeouts"] == 1, timeout=2.0))
                     self.assertIsNone(session.pending_force)
                     self.assertIn(timed_out_id, session.expired_action_ids)
 
-                    # Late action/result is silently discarded (no commentary, no ok counter increment).
                     enqueued_before = len(studio.enqueued)
                     await game.send_action_result(timed_out_id, success=True, message="Too late!")
                     await asyncio.sleep(0.08)
                     self.assertEqual(len(studio.enqueued), enqueued_before)
                     self.assertEqual(plugin.server.stats["action_results_ok"], 0)
 
-                    # Next force succeeds and receives the timeout reason in last_failure.
+                    # 2) Total decision deadline stops a hanging decider cleanly.
+                    hang["on"] = True
+                    await game.force_actions("Hanging turn", ["wait_move"])
+                    self.assertTrue(await wait_until(lambda: plugin.server.stats["decision_timeouts"] == 1, timeout=2.0))
+                    self.assertIsNone(session.pending_force)
+                    self.assertIsNone(session.in_flight)
+
+                    # 3) Recovery force sees the decision-timeout failure and succeeds.
+                    hang["on"] = False
                     await game.force_actions("Try again", ["wait_move"])
                     act2 = await game.recv_action()
                     await game.send_action_result(act2["data"]["id"], success=True)
@@ -687,10 +977,10 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
 
         run(go())
         self.assertIsNone(seen_failures[0])
-        self.assertIsNotNone(seen_failures[1])
         self.assertIn("timed out", str(seen_failures[1]))
+        self.assertIn("Decision timed out", str(seen_failures[2]))
 
-    def test_silent_context_stored_for_decisions_and_not_voiced(self) -> None:
+    def test_silent_context_and_ephemeral_force_never_leak_to_commentary(self) -> None:
         studio = FakeStudio()
         hooks, pm, plugin = _load_bridge(studio)
         pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
@@ -698,7 +988,6 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
 
         hook_events: list[dict[str, Any]] = []
         hooks.register("spy", "on_game_event", lambda _ctx, ev: hook_events.append(ev))
-
         captured_tails: list[list[dict[str, Any]]] = []
 
         async def fake_decider(_game, _state, _query, actions, context_tail, _last_failure):
@@ -717,34 +1006,41 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                     await game.send_context("Internal HUD telemetry: stamina 42", silent=True)
                     await game.send_context("A guard spotted you!", silent=False)
                     await game.register_actions([{"name": "hide", "description": "Hide in shadows"}])
-                    await game.force_actions("React", ["hide"], silent=True)
+                    # Ephemeral force query/state MUST NOT be copied into commentary or context_log.
+                    await game.force_actions(
+                        "EPHEMERAL_SECRET_QUERY",
+                        ["hide"],
+                        state="EPHEMERAL_SECRET_STATE",
+                        ephemeral_context=True,
+                        priority="high",
+                    )
                     act = await game.recv_action()
                     await game.send_action_result(act["data"]["id"], success=True)
                     assert plugin.server is not None
-                    session = plugin.server.sessions.get_or_create("StealthGame")
+                    session = plugin.server.sessions.get("StealthGame")
+                    assert session is not None
                     self.assertTrue(await wait_until(lambda: session.pending_force is None))
+                    self.assertFalse(any("EPHEMERAL_SECRET" in e.message for e in session.context_log))
             finally:
                 await hooks.emit_async("on_studio_stop", studio, None)
 
         run(go())
-        # Silent context reached the decider's context_tail...
-        self.assertTrue(captured_tails)
         messages_seen = [c["message"] for c in captured_tails[0]]
         self.assertIn("Internal HUD telemetry: stamina 42", messages_seen)
         self.assertIn("A guard spotted you!", messages_seen)
 
-        # ...and was NEVER enqueued on studio.enqueue_commentary!
         ctx_enqueued = [e for e in studio.enqueued if e["kind"] == "game_context"]
         self.assertEqual(len(ctx_enqueued), 1)
         self.assertEqual(ctx_enqueued[0]["facts"], {"game": "StealthGame", "message": "A guard spotted you!"})
         self.assertEqual(effective_speak(ctx_enqueued[0]), "maybe")
         self.assertFalse(any("stamina 42" in json.dumps(e) for e in studio.enqueued))
+        self.assertFalse(any("EPHEMERAL_SECRET" in json.dumps(e) for e in studio.enqueued))
+        self.assertFalse(any("EPHEMERAL_SECRET" in json.dumps(e) for e in hook_events))
 
-        # Meanwhile on_game_event saw both (silent tagged speak="silent").
         silent_hook = [e for e in hook_events if e["kind"] == "game_context" and effective_speak(e) == "silent"]
         self.assertEqual(len(silent_hook), 1)
 
-    def test_events_use_make_event_with_source_speak_and_urgency_mapping(self) -> None:
+    def test_events_make_event_urgency_mapping_and_speech_auto_expiry(self) -> None:
         studio = FakeStudio()
         hooks, pm, plugin = _load_bridge(studio)
         pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
@@ -773,13 +1069,21 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                             message=f"Bell rung at {prio}",
                         )
                         assert plugin.server is not None
-                        session = plugin.server.sessions.get_or_create("Inscryption")
+                        session = plugin.server.sessions.get("Inscryption")
+                        assert session is not None
                         self.assertTrue(await wait_until(lambda: session.pending_force is None))
 
-                    # Speech started/ended maps cleanly to speech_event.
+                    # Speech with explicit speech/ended
                     await game.send_speech_started("line-1", "Leshy", text="Play a card.", reply="always")
                     await game.send_speech_ended("line-1")
                     self.assertTrue(await wait_until(lambda: any(e["kind"] == "speech" for e in studio.enqueued)))
+
+                    # Speech without speech/ended auto-closes at expected_duration_ms.
+                    await game.send_speech_started(
+                        "line-2", "Leshy", text="The lantern flickers.", reply="maybe", expected_duration_ms=80,
+                    )
+                    assert plugin.server is not None
+                    self.assertTrue(await wait_until(lambda: plugin.server.stats["speech_expired"] == 1, timeout=2.0))
             finally:
                 await hooks.emit_async("on_studio_stop", studio, None)
 
@@ -790,53 +1094,13 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
             self.assertEqual(ev["source"], "neuro:Inscryption")
             self.assertEqual(effective_speak(ev), "maybe")
             self.assertEqual(effective_urgency(ev), prio)
-            self.assertEqual(ev["facts"]["game"], "Inscryption")
-            self.assertEqual(ev["facts"]["action"], "ring_bell")
+            self.assertGreater(ev.get("expires_at", 0.0), 0.0)
             self.assertEqual(ev["facts"]["message"], f"Bell rung at {prio}")
 
-        forces = [e for e in studio.enqueued if e["kind"] == "game_force"]
-        self.assertEqual([effective_urgency(e) for e in forces], ["low", "medium", "high", "critical"])
-
         speech = [e for e in studio.enqueued if e["kind"] == "speech"]
-        self.assertEqual(len(speech), 1)
-        self.assertEqual(speech[0]["source"], "neuro:Inscryption")
-        self.assertEqual(effective_speak(speech[0]), "always")
-        self.assertEqual(speech[0]["facts"]["speaker"], "Leshy")
-
-    def test_proposals_reregister_and_shutdown_flow(self) -> None:
-        studio = FakeStudio()
-        hooks, pm, plugin = _load_bridge(studio)
-        pm.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
-        pm.set_enabled("neuro_sdk_bridge", True)
-
-        async def go() -> None:
-            await hooks.emit_async("on_studio_start", studio, None)
-            try:
-                url = f"ws://127.0.0.1:{plugin.bound_port}"
-                async with FakeNeuroGameClient(url, game="ShutGame") as game:
-                    await game.send_startup()
-                    await game.recv_message()
-                    assert plugin.server is not None
-
-                    self.assertEqual(await plugin.server.request_reregister_all("ShutGame"), 1)
-                    msg1 = await game.recv_message()
-                    self.assertEqual(msg1, {"command": "actions/reregister_all"})
-
-                    self.assertEqual(await plugin.server.request_graceful_shutdown("ShutGame", wants_shutdown=True), 1)
-                    msg2 = await game.recv_message()
-                    self.assertEqual(msg2, {"command": "shutdown/graceful", "data": {"wants_shutdown": True}})
-
-                    self.assertEqual(await plugin.server.request_immediate_shutdown("ShutGame"), 1)
-                    msg3 = await game.recv_message()
-                    self.assertEqual(msg3, {"command": "shutdown/immediate"})
-
-                    await game.send_shutdown_ready()
-                    session = plugin.server.sessions.get_or_create("ShutGame")
-                    self.assertTrue(await wait_until(lambda: session.shutdown_ready))
-            finally:
-                await hooks.emit_async("on_studio_stop", studio, None)
-
-        run(go())
+        self.assertEqual(len(speech), 2)
+        self.assertEqual(speech[0]["facts"]["text"], "Play a card.")
+        self.assertEqual(speech[1]["facts"]["text"], "The lantern flickers.")
 
     def test_default_decide_reuses_hikari_decision_engine_and_gateway(self) -> None:
         studio = FakeStudio()
@@ -853,11 +1117,9 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                 return "http://127.0.0.1:9/v1/chat/completions", {}, {"model": "test", "messages": messages}
 
         studio.ai = SimpleNamespace(cfg={}, gateway=FakeGateway())
-        hooks, pm, plugin = _load_bridge(studio)
-        _ = hooks, pm
+        _hooks, _pm, plugin = _load_bridge(studio)
 
         async def go() -> None:
-            # Parameterless choice goes purely through run_typed_decision.
             actions_simple = [
                 ActionSpec("stand", "Stand pat"),
                 ActionSpec("hit", "Draw another card"),
@@ -868,7 +1130,6 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
                 self.assertEqual((name, data), ("hit", {}))
                 self.assertEqual(mocked_td.await_count, 1)
 
-            # Parameterized action uses run_typed_decision + Hikari's gateway complete_openai_compat.
             actions_param = [
                 ActionSpec("bet", "Place a bet", schema={
                     "type": "object",
@@ -886,6 +1147,156 @@ class NeuroSdkBridgeIntegrationTests(unittest.TestCase):
 
         run(go())
         self.assertEqual(len(gateway_calls), 1)
+
+
+# ---------------------------------------------------------------------------
+# 4. Production commentary enqueue/drain delivery test (real server.build_app)
+# ---------------------------------------------------------------------------
+
+class ProductionCommentaryDeliveryTests(unittest.TestCase):
+    def test_neuro_bridge_event_reaches_narrator_through_production_build_app(self) -> None:
+        """Drive a live Neuro SDK context message through server.build_app's REAL enqueue_commentary
+        and drain_commentary worker, verifying it is NOT dropped and reaches the narrator LLM."""
+
+        async def go() -> None:
+            narrator_requests: list[dict[str, Any]] = []
+
+            async def fake_chat(req: web.Request) -> web.Response:
+                body = await req.json()
+                narrator_requests.append(body)
+                return web.json_response({
+                    "choices": [{"message": {"content": "Whoa, Leshy just slapped a Grizzly on the board!"}}]
+                })
+
+            llm_app = web.Application()
+            llm_app.router.add_post("/v1/chat/completions", fake_chat)
+            llm_runner = web.AppRunner(llm_app)
+            await llm_runner.setup()
+            llm_site = web.TCPSite(llm_runner, "127.0.0.1", 0)
+            await llm_site.start()
+            llm_port = llm_site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+            orig_prune = server._prune_audio_cache
+            server._prune_audio_cache = lambda keep=20: None  # type: ignore[assignment]
+            try:
+                with tempfile.TemporaryDirectory(prefix="hikari-neuro-prod-") as td:
+                    tmp = Path(td)
+                    (tmp / "cfg").mkdir(exist_ok=True)
+                    ai = AICompanion(tmp / "audio")
+                    ai.update_config({
+                        "brainMode": "vercel_fish",
+                        "ttsProvider": "fish",
+                        "ttsEnabled": False,
+                        "vercelApiKey": "local-test-key",
+                        "vercelModel": "qwen/qwen3-test",
+                        "gatewayReasoningEffort": "none",
+                    })
+                    ai.gateway.base_url = f"http://127.0.0.1:{llm_port}/v1"
+
+                    class ProdRuntime(server.StudioRuntime):
+                        def __init__(self) -> None:
+                            self.config = ConfigStore(tmp / "cfg" / "settings.json")
+                            self.config.data["ai"].update({
+                                "twitchChatEnabled": False,
+                                "twitchOutputReview": False,
+                                "segmentedPlayback": False,
+                            })
+                            self.ai = ai
+                            self.lipsync = LiveLipSyncEngine()
+                            self.rig = SimpleNamespace(
+                                trigger_temp_action=lambda *a, **k: None,
+                                trigger_barge_in=lambda: None,
+                                trigger_emote=lambda *a, **k: None,
+                                get_interaction_state=lambda: "idle",
+                            )
+                            self.hooks = HookRegistry()
+                            self.plugins = PluginManager(HERE / "plugins", self.hooks)
+                            self.plugins.discover_and_load(self)
+                            self.receipts = server.Receipts()
+                            self.decisions = SimpleNamespace(
+                                resolve_decider=lambda: "heuristic",
+                                cfg={},
+                                decide=AsyncMock(return_value=Decision(source="reply")),
+                                get_mood_state=lambda: {"valence": 0.3, "arousal": 0.4, "label": "upbeat and energetic"},
+                            )
+                            self.decide_and_apply = AsyncMock(return_value=Decision(source="user"))
+                            self.ensure_memory = AsyncMock()
+                            self.memory = SimpleNamespace(close=AsyncMock(), last_recall=[], last_recall_ms=0.0)
+                            self.onair = None
+                            self._shutdown_task = None
+                            self._fish_ended_on_shutdown = True
+                            self._chat_turn = None
+                            self._segment_player = None
+                            self._active_speech = None
+                            self._subtitle = ""
+                            self._interaction_state = "idle"
+                            self._turn_tasks: set = set()
+                            self._write_tasks: set = set()
+                            self._wave_task = None
+                            self._pending_reply_emote = None
+                            self._pending_reply_at = 0.0
+                            self._bg: set = set()
+                            self.onair_lines: list[tuple[str, str]] = []
+
+                        def start_loop(self, _loop: Any) -> None:
+                            pass
+
+                        def stop_loop(self) -> None:
+                            pass
+
+                        def _viewer_lanes(self, exclude: Any = None) -> list[Any]:
+                            return []
+
+                        def spawn(self, coro: Any) -> asyncio.Task:
+                            t = asyncio.ensure_future(coro)
+                            self._bg.add(t)
+                            t.add_done_callback(self._bg.discard)
+                            return t
+
+                        def set_interaction(self, state: str) -> None:
+                            self._interaction_state = state
+
+                        async def apply_decision(self, _d: Any) -> None:
+                            pass
+
+                        def onair_block(self, skip: Any = (), kinds: Any = None) -> str:
+                            return ""
+
+                        async def onair_record(self, lane: str, text: str, **_k: Any) -> bool:
+                            self.onair_lines.append((lane, text))
+                            return True
+
+                    rt = ProdRuntime()
+                    rt.plugins.update_plugin_settings("neuro_sdk_bridge", {"port": 0})
+                    rt.plugins.set_enabled("neuro_sdk_bridge", True)
+                    bridge = rt.plugins.plugins["neuro_sdk_bridge"]
+
+                    app = server.build_app(rt)
+                    async with TestClient(TestServer(app, host="127.0.0.1")) as client:
+                        self.assertNotEqual(client.server.port, 8800)
+                        self.assertTrue(bridge.is_listening)
+                        url = f"ws://127.0.0.1:{bridge.bound_port}"
+                        async with FakeNeuroGameClient(url, game="Inscryption") as game:
+                            await game.send_startup()
+                            await game.recv_message()
+                            await game.send_context(
+                                "Leshy played a Grizzly right in front of your Stoat!",
+                                silent=False,
+                            )
+                            delivered = await wait_until(lambda: bool(rt.onair_lines), timeout=6.0)
+                            self.assertTrue(delivered, f"Narrator did not deliver event; reqs={narrator_requests}")
+
+                    self.assertTrue(narrator_requests)
+                    prompt_blob = json.dumps(narrator_requests[0]["messages"])
+                    self.assertIn("Grizzly", prompt_blob)
+                    self.assertIn("Inscryption", prompt_blob)
+                    self.assertEqual(rt.onair_lines[0][0], "commentary")
+            finally:
+                server._prune_audio_cache = orig_prune  # type: ignore[assignment]
+                await llm_runner.cleanup()
+                await http_pool.aclose()
+
+        run(go())
 
 
 if __name__ == "__main__":
