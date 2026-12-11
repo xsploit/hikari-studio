@@ -14,12 +14,15 @@ Event shape (all keys except ``kind`` are optional, so legacy events stay valid 
         "priority": 2,                  # legacy ordering for the single-slot commentary queue
         "speak": "maybe",               # SPEAK_LANES
         "urgency": "high",              # URGENCY_LEVELS
+        "cadence_sec": 90,              # optional: the producer already paces this kind to once per N seconds;
+                                        # the narrator's per-kind cooldown never exceeds it (0 = no kind cooldown)
         "facts": {                      # public-safe facts only; shown to the language model
             "trigger": "nemesis",       # GENERIC_TRIGGERS (integrations may add documented ids)
             "cause": "flamethrower",    # plain language, never an engine code
             "killer": "[BOT]Morgan",
             "victim": "Hikari",
             "bits": {...},              # session tallies for callbacks (see BITS_KEYS)
+            "reset_bits": True,         # optional: a new map / round / level began; forget running bits
         },
     }
 
@@ -37,7 +40,10 @@ always: she should react, subject only to urgency timing."""
 
 URGENCY_LEVELS = ("low", "medium", "high", "critical")
 """low: wait for her current line and the normal cooldown (the legacy default). medium: may skip the
-remaining cooldown. high: let the current sentence finish, then react next. critical: interrupt now."""
+remaining cooldown. high: next after the current turn finishes (never mid-sentence), skipping the cooldown.
+critical: next, ahead of high; live interruption is not yet supported, so it never cuts off anything in progress.
+The queue compares urgency first, then the legacy ``priority``: Studio's own ``death_correction`` (urgency high) is a
+fact correction and outranks any legacy event, whatever that event's priority."""
 
 REPLY_MODES = ("never", "maybe", "always")
 _REPLY_TO_SPEAK = {"never": "silent", "maybe": "maybe", "always": "always"}

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import math
 import re
 import shutil
 import threading
@@ -23,6 +24,7 @@ from modules.fish_asr_stream import ASR_MODES
 from modules.twitch_chat import normalize_channel
 from modules.memory_store import DEFAULT_MEMORY_CFG, LEGACY_MEMORY_KEYS
 from modules.ambient_presence import DEFAULT_AMBIENT_CFG
+from modules.narrator_reactor import DEFAULT_NARRATOR_CFG, normalize as normalize_narrator_phrase
 from modules.lipsync import DEFAULT_LIPSYNC_CFG, DEFAULT_PARAM_MAP, DEFAULT_VISEMES, LIPSYNC_ENGINES, MFCC_SCORING
 
 PARAM_MAP_FIELDS = ("inMin", "inMax", "outMin", "outMax", "smooth", "curve")
@@ -402,6 +404,46 @@ def sanitize_ambient_patch(values: Any) -> dict[str, Any]:
     return out
 
 
+NARRATOR_MAX_BANNED = 40
+NARRATOR_PHRASE_MAX = 80
+
+
+def sanitize_narrator_patch(values: Any) -> dict[str, Any]:
+    """`narrator` section (Studio-wide Auto Yapper reactor, on by default): reactorEnabled bool, bannedPhrases
+    (trimmed, bounded list of short strings, de-duplicated by the reactor's own matching - case and punctuation
+    ignored - keeping the first spelling for display; punctuation-only entries dropped), repeatSimilarity in
+    [0.2, 0.95], kindCooldownSec in [0, 600]."""
+    if not isinstance(values, dict):
+        return {}
+    out: dict[str, Any] = {}
+    if isinstance(values.get("reactorEnabled"), bool):
+        out["reactorEnabled"] = values["reactorEnabled"]
+    if isinstance(values.get("bannedPhrases"), list):
+        phrases: list[str] = []
+        seen: set[str] = set()
+        for item in values["bannedPhrases"]:
+            if not isinstance(item, str):
+                continue
+            phrase = " ".join(item.split())[:NARRATOR_PHRASE_MAX]
+            key = normalize_narrator_phrase(phrase)
+            if key and key not in seen:
+                seen.add(key)
+                phrases.append(phrase)
+            if len(phrases) >= NARRATOR_MAX_BANNED:
+                break
+        out["bannedPhrases"] = phrases
+    for key, lo, hi, cast in (("repeatSimilarity", 0.2, 0.95, float), ("kindCooldownSec", 0, 600, int)):
+        raw = values.get(key)
+        if key in values and not isinstance(raw, bool):
+            try:
+                num = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(num):
+                out[key] = cast(max(lo, min(hi, round(num, 2) if cast is float else round(num))))
+    return out
+
+
 def sanitize_memory_patch(values: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if "enabled" in values:
@@ -707,6 +749,7 @@ def default_config() -> dict[str, Any]:
         "ai": {**copy.deepcopy(DEFAULT_AI_CFG), "fishVocalTags": DEFAULT_AI_CFG.get("fishVocalTags", True)},
         "vision": copy.deepcopy(DEFAULT_VISION_CFG),
         "ambient": copy.deepcopy(DEFAULT_AMBIENT_CFG),
+        "narrator": copy.deepcopy(DEFAULT_NARRATOR_CFG),
         "customizer": copy.deepcopy(DEFAULT_CUSTOMIZER_CFG),
         "memory": copy.deepcopy(DEFAULT_MEMORY_CFG),
         "plugins": {},
@@ -789,6 +832,8 @@ class ConfigStore:
                         saved["vision"] = sanitize_vision_patch(saved["vision"])
                     if "ambient" in saved:
                         saved["ambient"] = sanitize_ambient_patch(saved["ambient"])
+                    if "narrator" in saved:
+                        saved["narrator"] = sanitize_narrator_patch(saved["narrator"])
                     _deep_merge(self.data, saved)
             except Exception as exc:
                 self._preserve_corrupt(exc)

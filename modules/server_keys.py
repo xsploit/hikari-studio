@@ -135,6 +135,18 @@ def is_local_url(url: str) -> bool:
     return u.scheme in ("http", "https", "ws", "wss") and (u.hostname or "").lower() in _LOCAL_HOSTS
 
 
+def is_loopback_base(url: str) -> bool:
+    """An HTTP loopback base without URL credentials or query parameters."""
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (is_local_url(url) and parsed.scheme in ("http", "https")
+            and port != 0 and parsed.username is None and parsed.password is None
+            and not (parsed.query or parsed.fragment or "\\" in url or any(c.isspace() for c in url)))
+
+
 def key_for_url(url: str, provider: str, key: str) -> str:
     """`key` if `url` is the provider's official host, else "" (never send a credential elsewhere)."""
     return key if key and is_official_url(url, provider) else ""
