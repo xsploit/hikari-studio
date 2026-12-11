@@ -137,6 +137,7 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
         modes = ModeEpochs("auto")
         runtime = SimpleNamespace(_viewer_lanes=lambda _: [desktop, overlay, silent],
                                   sink=PublicSink(modes, write=AsyncMock()))
+        runtime._public_voice = lambda payload, prov: server.StudioRuntime._public_voice(runtime, payload, prov)
         host, viewer = modes.stamp("cohost"), modes.stamp("twitch")    # Auto: the host private, a viewer public
 
         private = {"type": "speech", "text": "private fixture", "audioUrl": "/uploads/audio/tts_private.wav"}
@@ -215,7 +216,7 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
                 resolve_decider=lambda: "heuristic", decide=AsyncMock(return_value=Decision(source="reply"))),
             decide_and_apply=AsyncMock(return_value=Decision(source="user")), set_interaction=lambda _: None,
             ensure_memory=AsyncMock(), onair_block=lambda *_a, **_k: "", onair_record=AsyncMock(side_effect=record_onair),
-            handle_interrupt=lambda: {"interrupted": False, "spoken": ""}, broadcast_json=AsyncMock(),
+            handle_interrupt=lambda barge=True: {"interrupted": False, "spoken": ""}, broadcast_json=AsyncMock(),
             deliver_reply=AsyncMock(side_effect=deliver), onair_record_fact=AsyncMock(),
             spawn=asyncio.ensure_future,                 # (StudioRuntime.spawn: the ledger write runs as its own task)
             memory=SimpleNamespace(close=AsyncMock(), last_recall=[]),
