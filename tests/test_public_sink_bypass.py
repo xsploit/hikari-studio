@@ -175,6 +175,33 @@ def named_def(tree: ast.AST, name: str) -> ast.AST:
     raise AssertionError(f"{name} not found")
 
 
+def is_honoured_gate(node: ast.If) -> bool:
+    """`if not gate(...): ... return` or `if gate(...) is None: ... return`."""
+    if not node.body or not isinstance(node.body[-1], ast.Return):
+        return False
+    t = node.test
+    if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not) and isinstance(t.operand, ast.Call):
+        return name_of(t.operand) in SINK_GATES
+    return (isinstance(t, ast.Compare) and isinstance(t.left, ast.Call) and name_of(t.left) in SINK_GATES
+            and len(t.ops) == 1 and isinstance(t.ops[0], ast.Is)
+            and isinstance(t.comparators[0], ast.Constant) and t.comparators[0].value is None)
+
+
+def dominated_by_gate(node: ast.AST) -> bool:
+    """An honoured gate is an earlier statement of a block that contains `node` (within its function)."""
+    child, cur = node, getattr(node, "parent", None)
+    while cur is not None:
+        for field in ("body", "orelse", "finalbody"):
+            block = getattr(cur, field, None)
+            if isinstance(block, list) and child in block:
+                if any(isinstance(s, ast.If) and is_honoured_gate(s) for s in block[:block.index(child)]):
+                    return True
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        child, cur = cur, getattr(cur, "parent", None)
+    return False
+
+
 class PromptBypassTests(unittest.TestCase):
     def setUp(self) -> None:
         self.server = parse(ROOT / "server.py")
@@ -206,22 +233,50 @@ class PromptBypassTests(unittest.TestCase):
                     bad.append(f"{path.name}:{node.lineno} {owner(node)} setattr")
         self.assertEqual(bad, [])
 
-    def test_every_reply_generation_comes_after_a_sink_gate(self):
+    def test_every_public_reply_generation_is_behind_an_honoured_sink_gate(self):
+        """A gate counts only as the whole test of an `if` that returns (its refusal is honoured). Every model call
+        sits below one - an earlier statement of its own block or of an enclosing block - except in the turn
+        generator, whose public turns are exactly its `cohost` and `twitch` branches, and each of those passes one
+        before it generates anything."""
+        honoured = set()
+        for node in ast.walk(self.server):
+            if isinstance(node, ast.If) and is_honoured_gate(node):
+                honoured.add(id(node.test.operand if isinstance(node.test, ast.UnaryOp) else node.test.left))
+        loose = [f"server.py:{n.lineno} {owner(n)}" for n in ast.walk(self.server)
+                 if isinstance(n, ast.Call) and name_of(n) in SINK_GATES and id(n) not in honoured
+                 and not (owner(n).split(".")[-1] == "_public_gate" and name_of(n) == "public_prompt")]
+        self.assertEqual(loose, [], "a sink gate whose refusal is not honoured")
+        gate = named_def(self.server, "_public_gate")
+        prompt_checks = [n for n in ast.walk(gate) if isinstance(n, ast.If) and isinstance(n.test, ast.Compare)
+                         and isinstance(n.test.left, ast.Name) and n.test.left.id == "prompt"
+                         and isinstance(n.test.ops[0], ast.Is) and isinstance(n.body[-1], ast.Return)]
+        self.assertTrue(prompt_checks, "_public_gate must refuse when public_prompt does")
+
+        generator = named_def(self.server, "_generate")
         bad, seen = [], 0
         for node in ast.walk(self.server):
             if not (isinstance(node, ast.Call) and name_of(node) in MODEL_CALLS):
                 continue
             seen += 1
-            fn = enclosing_def(node)
-            gates = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and name_of(c) in SINK_GATES
-                     and c.lineno < node.lineno]
-            if not gates:
+            if not dominated_by_gate(node) and enclosing_def(node) is not generator:
                 bad.append(f"server.py:{node.lineno} {owner(node)}")
         self.assertEqual(bad, [])
         self.assertGreaterEqual(seen, 6)
-        gate = named_def(self.server, "_public_gate")
-        self.assertTrue([c for c in calls(gate, "public_prompt")
-                         if isinstance(c.func.value, ast.Name) and c.func.value.id == "sink"])
+        branches = {stmt.test.id: stmt for stmt in generator.body
+                    if isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name)}
+        for lane in ("cohost", "twitch"):
+            self.assertIn(lane, branches)
+            for stmt in branches[lane].body:
+                if isinstance(stmt, ast.If) and is_honoured_gate(stmt):
+                    break
+                self.assertFalse([c for c in ast.walk(stmt) if isinstance(c, ast.Call) and name_of(c) in MODEL_CALLS],
+                                 f"the {lane} branch generates before its sink gate")
+            else:
+                self.fail(f"the {lane} branch has no honoured sink gate")
+        turn = named_def(self.server, "_chat_turn")
+        self.assertTrue([n for n in ast.walk(turn) if isinstance(n, ast.Assign) and len(n.targets) == 1
+                         and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "public"
+                         and ast.unparse(n.value) == "twitch or cohost"], "public turns are not just those two")
 
     def test_a_turn_context_is_the_private_one_or_the_sinks(self):
         turn = named_def(self.server, "_chat_turn")
