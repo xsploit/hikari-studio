@@ -89,6 +89,7 @@ from modules.ai_companion import strip_vocal_tags
 from modules.memory_store import PromptContext
 from modules import context_notes
 from modules.onair_ledger import OnAirLedger, stored_form
+from modules.public_voice import PublicVoicePolicy
 from modules.game_viewer_votes import HELP_COMMANDS, ViewerCommandHelp
 from modules.match_context import match_state
 from modules.turn_context import (
@@ -2737,44 +2738,18 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             info = runtime.handle_interrupt()
             await runtime.broadcast_json({"type": "interrupt", "interrupted": info["interrupted"], "spoken": info["spoken"]})
 
-    def _public_stream_ready() -> bool:
-        """Public speech can take the streamed path: Fish is the TTS, voice is on, Fish is reachable, and
-        segmented playback is on. Otherwise public replies keep the whole-reply guard + classic synthesis."""
-        ai = runtime.ai
-        fish = getattr(ai, "fish_tts", None)
-        return bool(getattr(ai, "public_voice_inline", False) and callable(getattr(ai, "generate_reply_with_voice", None))
-                    and fish is not None and getattr(fish, "configured", False)
-                    and ai.cfg.get("ttsEnabled", True) and runtime.config.data["ai"].get("segmentedPlayback", True))
+    def _count_outbound_blocked() -> None:
+        twitch_stats["outboundBlocked"] += 1
 
-    async def _approve_public(text: str, timeout: float) -> bool:
-        """Outbound check of a public line. ai.twitchOutputReview off (the default) = only the instant deterministic
-        prompt-override check, no model call; on = the approve_twitch_reply model review as well."""
-        if runtime.config.data["ai"].get("twitchOutputReview", False) is not True:
-            return bool(text and text.strip()) and not obvious_prompt_override(text)
-        return bool(await asyncio.wait_for(approve_twitch_reply(runtime.ai.gateway, runtime.decisions, text), timeout))
-
-    def _public_phrase_gate(timeout: float, precheck: Any = None) -> Any:
-        """Outbound screen for streamed public speech (FishTtsStreamer.speak_stream `phrase_gate`). Each call asks
-        the existing approve_twitch_reply reviewer about EVERYTHING said so far plus the new phrases, exactly as Fish
-        will receive them (so the final call reviews the whole reply, like the old whole-reply guard). `precheck`
-        (async, (said_so_far, phrases) -> bool) runs first, without a model call (freshness / dedupe). Any False, timeout or error
-        blocks the batch and the rest of the reply."""
-        said: list[str] = []
-
-        async def gate(phrases: list[str]) -> bool:
-            if precheck is not None and not await precheck(list(said), phrases):
-                return False
-            text = " ".join(p.strip() for p in (*said, *phrases) if p and p.strip())
-            try:
-                ok = await _approve_public(text, timeout)
-            except Exception:
-                ok = False
-            if not ok:
-                twitch_stats["outboundBlocked"] += 1
-                return False
-            said.extend(phrases)
-            return True
-        return gate
+    # Public output policy (modules/public_voice.py): streamed-path readiness and the outbound gate for every
+    # public line. The three names below are forwarders until their callers move to their own owners.
+    public_voice = PublicVoicePolicy(
+        ai=lambda: runtime.ai, ai_cfg=lambda: runtime.config.data["ai"],
+        review=lambda text: approve_twitch_reply(runtime.ai.gateway, runtime.decisions, text),
+        on_blocked=_count_outbound_blocked)
+    _public_stream_ready = public_voice.stream_ready
+    _approve_public = public_voice.approve
+    _public_phrase_gate = public_voice.phrase_gate
 
     def _public_twitch_history(limit_messages: int = 6) -> list[dict[str, str]]:
         """Only channel-scoped in-memory public Twitch pairs (never scan global ai.history)."""
