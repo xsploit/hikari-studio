@@ -20,6 +20,22 @@ ExecScript("hikari_map_objectives.gm");
 // Rollback: `bot hikari_skill 5 3` at runtime (aim lands at the next profile load), or set aim = 5 here.
 global HikariSkillPrevious = { aim = 5, move = 3 };
 if (!HikariSkill) { global HikariSkill = { aim = 6, move = 3 }; }
+
+// Hikari-only playstyle: the minimum health fraction at which her chosen objective keeps its 1.5 boost.
+// Below it the objective drops back to its native priority, so stock health/ammo/medic goals (<= 1.2) can win;
+// she resumes the pick once healed. aggressive = old always-boost behavior. Set with `bot hikari_style <name>`.
+global HikariStyleMinHealth = { aggressive = 0.0, normal = 0.5, careful = 0.75 };
+if (!HikariPlay) { global HikariPlay = { style = "normal" }; }
+
+global HikariStyleCommitted = function(bot)
+{
+    need = HikariStyleMinHealth[HikariPlay.style];
+    if (typeId(need) == 0) { need = HikariStyleMinHealth["normal"]; }
+    if (need <= 0.0) { return true; }
+    hp = bot.GetHealthPercent();
+    return IsFloatOrInt(hp) && hp >= need;
+};
+
 global HikariProfileName = "hikari_bot.gm";
 global HikariRegisterProfile = function()
 {
@@ -313,9 +329,9 @@ global HikariGameSwitchRole = function(bot, id, expires)
     }
 };
 
-if (Util.HikariPriorityVersion != 3) {
+if (Util.HikariPriorityVersion != 4) {
     if (!Util.HikariStockPriority) { Util.HikariStockPriority = Util.GetPriority; }
-    Util.HikariPriorityVersion = 3;
+    Util.HikariPriorityVersion = 4;
     Util.GetPriority = function(_this, query, charge, ammo, condition)
     {
         bot = _this.Bot;
@@ -330,12 +346,13 @@ if (Util.HikariPriorityVersion != 3) {
             if (target && (!bot.HikariUntil || bot.HikariUntil <= GetTime() || !HikariGameAvailable(bot, target))) {
                 target = null;
             }
+            committed = HikariStyleCommitted(bot);
             if ((!charge || bot.IsWeaponCharged(charge)) && (!ammo || this.HasAmmoForWeapon(bot, ammo))
                 && _this.QueryGoals(goals, query)) {
                 foreach (goal in goals) {
                     if (!condition || condition(goal, bot, _this)) {
                         priority = goal.GetGoalPriority(bot);
-                        if (priority > 0 && target == goal.GetName() && !HikariGameAvoiding(bot)) {
+                        if (priority > 0 && target == goal.GetName() && !HikariGameAvoiding(bot) && committed) {
                             priority = 1.5;
                             boosted = true;
                             if (bot.HikariAppliedUntil != bot.HikariUntil) {
@@ -352,10 +369,15 @@ if (Util.HikariPriorityVersion != 3) {
                 }
             }
             // re-evaluate every 2s, but give up the boost within 0.25s when the native dodge picks an avoid entity
+            // or her health falls under the current playstyle's floor
             for (i = 0; i < 8; i += 1) {
                 sleep(0.25);
                 if (boosted && HikariGameAvoiding(bot)) {
                     print("HIKARI_GAME_DODGE", target, GetEntClass(bot.AvoidEnt));
+                    break;
+                }
+                if (boosted && !HikariStyleCommitted(bot)) {
+                    print("HIKARI_GAME_YIELD", target, HikariPlay.style);
                     break;
                 }
             }
@@ -443,6 +465,7 @@ Commands["hikari_state"] = {
             if (bot.HikariRoleLatched) { print("HIKARI_GAME_ROLE_LATCHED", bot.HikariRoleLatched); }
             if (bot.HikariControllerReady) { print("HIKARI_GAME_STEERING ready"); }
             HikariGameSkillLine(bot);
+            print("HIKARI_GAME_STYLE", HikariPlay.style);
             if (bot.HasEntityFlag(ENTFLAG.MOUNTED)) { print("HIKARI_GAME_MOUNTED 1"); }
             danger = HikariGameDanger(bot);
             if (danger) { print("HIKARI_GAME_DANGER", ToInt(danger.p.x), ToInt(danger.p.y), danger.n); }
@@ -503,6 +526,21 @@ Commands["hikari_skill"] = {
         }
     },
     Help = { "Hikari-only aim (0-6) and combat movement (0-3) skill." },
+};
+
+Commands["hikari_style"] = {
+    Func = function(params)
+    {
+        // bot hikari_style aggressive|normal|careful: health floor for keeping her chosen objective boosted.
+        style = params[0];
+        if (typeId(style) != 0 && typeId(HikariStyleMinHealth[style]) != 0) {
+            HikariPlay.style = style;
+            print("HIKARI_STYLE_SET", style);
+        } else {
+            print("HIKARI_STYLE_REFUSED", HikariPlay.style);
+        }
+    },
+    Help = { "Hikari-only playstyle: aggressive, normal or careful." },
 };
 
 Commands["hikari_choose"] = {

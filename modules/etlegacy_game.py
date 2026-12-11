@@ -21,8 +21,9 @@ from modules.match_context import format_map_name, match_state
 OBJECTIVE = re.compile(r"^[A-Z][A-Z0-9]*_[A-Za-z0-9_]{1,56}$")
 MAP_NAME = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 MARKER = re.compile(
-    r"HIKARI_GAME_(BEGIN|END|MAPPHASE|MAP|ACTUAL|OPTION|SELECTED|STEERING|TEAM|PHASE|ROLE_PENDING|ROLE_LATCHED|SKILL|DANGER|MOUNTED|DETOUR_DIAG|DETOUR|HAZARD)(?![A-Z0-9_])[ \t]*([^\r\n]*)"
+    r"HIKARI_GAME_(BEGIN|END|MAPPHASE|MAP|ACTUAL|OPTION|SELECTED|STEERING|TEAM|PHASE|ROLE_PENDING|ROLE_LATCHED|SKILL|STYLE|DANGER|MOUNTED|DETOUR_DIAG|DETOUR|HAZARD)(?![A-Z0-9_])[ \t]*([^\r\n]*)"
 )
+PLAYSTYLES = ("aggressive", "normal", "careful")
 VALID_ROLES = frozenset({"ROLE_Soldier", "ROLE_Medic", "ROLE_Engineer", "ROLE_FieldOps", "ROLE_CovertOps"})
 _INT_TOK = re.compile(r"^-?\d{1,3}$")
 _NUM_TOK = re.compile(r"^-?\d{1,5}(?:\.\d{1,4})?$")
@@ -203,6 +204,8 @@ class EtLegacyGame:
                             ) if v is not None}
                             if sp:
                                 facts["skill_profile"] = sp
+                    elif inside and kind == "STYLE" and value in PLAYSTYLES:
+                        facts["playstyle"] = value
                     elif inside and kind == "DANGER" and _DANGER_LINE.fullmatch(value):
                         xs, ys, cnt_s = value.split()
                         sec = coarse_sector((float(xs), float(ys)))
@@ -278,6 +281,16 @@ class EtLegacyGame:
 
     def apply(self, goal: str, map_id: str | None = None) -> bool:
         return self.apply_with_ack(goal, map_id=map_id).accepted
+
+    def set_style(self, style: str) -> bool:
+        """Send Hikari's playstyle (health floor for her boosted objective); the next snapshot confirms it."""
+        if style not in PLAYSTYLES:
+            return False
+        try:
+            self.rcon(f"bot hikari_style {style}")
+            return True
+        except (OSError, ValueError):
+            return False
 
     def fill(self, facts: dict) -> None:
         missing = facts.get("player_slots", 0) - facts.get("bot_count", 0) - 1

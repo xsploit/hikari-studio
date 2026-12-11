@@ -12,8 +12,10 @@ import httpx
 
 from core.plugins import StudioPlugin
 from modules.decision_engine import ChoiceQuestion, run_typed_decision
-from modules.etlegacy_game import EtLegacyGame, GameActionResult, coarse_sector, objective_label, obs_output_live
+from modules.etlegacy_game import (EtLegacyGame, GameActionResult, PLAYSTYLES, coarse_sector, objective_label,
+                                   obs_output_live)
 from modules.fish_tts_stream import FISH_FREE_MODELS
+from modules.game_mood import GameMood
 from modules.game_viewer_votes import ViewerVotes, resolve_suggestion, suggestion_command
 from modules.match_context import match_state
 from modules.match_result import RoundResult, RoundResultFeed, result_commentary_facts, result_context
@@ -61,6 +63,7 @@ _EVENT_PRIORITY: dict[str, int] = {
     "round_result": 6,
     "map_changed": 5,
     "class_changed": 4,
+    "mood_changed": 3,
     "role_latched": 4,
     "role_queued": 3,
     "goal_started": 3,
@@ -247,6 +250,7 @@ class EtLegacyGamePlugin(StudioPlugin):
         "gameModel": "",
         "decisionIntervalSec": 24,
         "tacticalReevalEnabled": True,
+        "playstyle": "auto",
         "keepServerFull": True,
         "channel": "",
         "entertainEnabled": False,
@@ -291,6 +295,8 @@ class EtLegacyGamePlugin(StudioPlugin):
         self._decision_timestamps: deque[float] = deque(maxlen=16)
         self._last_decision_meta: dict | None = None
         self._detour_outcomes: dict[str, dict[str, int]] = {}
+        self.mood = GameMood()
+        self._style_sent_at = float("-inf")
         self._last_action_ack: dict | None = None
         self._last_operator_at = float("-inf")
         self._viewer_votes = ViewerVotes()
@@ -319,6 +325,8 @@ class EtLegacyGamePlugin(StudioPlugin):
             clean["controller"] = patch["controller"]
         if patch.get("entertainAudienceMode") in ("auto", "test_override"):
             clean["entertainAudienceMode"] = patch["entertainAudienceMode"]
+        if patch.get("playstyle") in ("auto", *PLAYSTYLES):
+            clean["playstyle"] = patch["playstyle"]
         for key in ("gameModel", "channel", "commentaryFishModel"):
             if isinstance(patch.get(key), str):
                 clean[key] = patch[key].strip()[:120]
@@ -436,6 +444,7 @@ class EtLegacyGamePlugin(StudioPlugin):
         self.last_state = None
         self._detour_outcomes.clear()
         self._last_action_ack = None
+        self.mood.reset()
 
     async def fresh_context(self, ctx, data):
         match = self.match
@@ -459,6 +468,8 @@ class EtLegacyGamePlugin(StudioPlugin):
             return ""
         facts = _sanitized_public_facts(self.match if match is None else match, self.live, self.channel())
         facts["your_role"] = "You are the Hikari player being followed by the OBS camera."
+        if self.settings.get("playstyle", "auto") == "auto":
+            facts["your_mood"] = self.mood.public()
         if previous:
             facts["previous_map_result"] = previous
         return "Live game observations (data): " + json.dumps(facts, ensure_ascii=False)
@@ -1151,6 +1162,11 @@ class EtLegacyGamePlugin(StudioPlugin):
         decision_state = _sanitized_public_facts(state, self.live, self.channel())
         if tactical:
             decision_state["tactical"] = tactical
+        if self.settings.get("playstyle", "auto") == "auto":
+            decision_state["mood"] = self.mood.public()
+            instruction += (" Hikari's mood and playstyle are in state.mood; let them color the choice: when "
+                            "frustrated or rattled, avoid repeating the push that keeps failing; when confident, "
+                            "press the main objective.")
         if viewer_hint:
             decision_state["viewer_hint"] = viewer_hint
         if controller == "decider":
@@ -1183,6 +1199,26 @@ class EtLegacyGamePlugin(StudioPlugin):
             raw = await complete_openai_compat(endpoint, headers, payload)
         result = json.loads(raw)
         return result.get("objective") if isinstance(result, dict) and set(result) == {"objective"} else None
+
+    async def _update_mood(self, snap: dict) -> None:
+        """Recent play -> mood -> the bot's playstyle, plus one spoken cue when the mood changes.
+
+        playstyle "auto" follows the mood; a fixed playstyle setting pins it and keeps the mood out of prompts.
+        The bot reports its style in every snapshot, so a restarted server is re-synced within ~10 seconds.
+        """
+        now = self.updated
+        fixed = self.settings.get("playstyle", "auto")
+        if fixed in PLAYSTYLES:
+            desired = fixed
+        else:
+            tactical = self._build_tactical_context(snap, dict(snap.get("options") or {}), now)
+            if self.mood.update(tactical, now):
+                print(f"[Hikari Studio] ET mood: {self.mood.mood} ({self.mood.reason}) -> {self.mood.style}", flush=True)
+                self._emit_entertain_event("mood_changed", "confirmed", snap, detail={"mood": self.mood.public()})
+            desired = self.mood.style
+        if snap.get("playstyle") != desired and now - self._style_sent_at >= 10.0:
+            self._style_sent_at = now
+            await asyncio.to_thread(self.game.set_style, desired)
 
     async def _run_decision(self, snap: dict, options: dict, controller: str, key: tuple,
                             viewer_hint: dict | None, tactical: dict | None = None):
@@ -1352,6 +1388,7 @@ class EtLegacyGamePlugin(StudioPlugin):
                 self._prev_match = snap
                 self._seed_current_match_if_needed()
                 self._maybe_quiet_beat()
+                await self._update_mood(snap)
             if self.match and self.settings["keepServerFull"]:
                 await asyncio.to_thread(self.game.fill, self.match)
 

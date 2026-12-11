@@ -34,7 +34,7 @@ export function renderPluginsPanel(store) {
     if (p.id === 'etlegacy_game') {
       const {
         controller, gameModel, decisionIntervalSec, keepServerFull,
-        tacticalReevalEnabled = true,
+        tacticalReevalEnabled = true, playstyle = 'auto',
         entertainEnabled = false, entertainMinIntervalSec = 38,
         commentaryFishModel = 's3-pro-free',
         entertainAudienceMode = 'auto', entertainMinViewers = 4,
@@ -70,6 +70,16 @@ export function renderPluginsPanel(store) {
               onChange: (value) => update({ tacticalReevalEnabled: value }) }),
           }),
         ]),
+        selectRow({
+          label: 'Hikari playstyle', value: playstyle,
+          items: [
+            ['auto', 'Mood-driven (careful after repeated deaths, bold on a streak)'],
+            ['careful', 'Careful (heals first below 75% health)'],
+            ['normal', 'Normal (heals first below 50% health)'],
+            ['aggressive', 'Aggressive (never stops for health)'],
+          ],
+          onChange: (value) => update({ playstyle: value }),
+        }),
         row({
           title: 'Fill open slots with bots',
           control: switchEl({ checked: keepServerFull, label: 'Fill open slots with bots',
