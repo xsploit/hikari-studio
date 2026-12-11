@@ -26,7 +26,7 @@ game code belongs, so each new game reuses the same pieces instead of bolting on
 
 `modules/narrator_reactor.py` decides whether an event prompts Hikari, how urgently, and from which comedic angle.
 It reads only contract keys: the `speak` lane, `urgency` (rank first, then legacy `priority`, for the single queue
-slot; `medium`+ skips the cooldown; `critical` cuts off her own narration but never a viewer reply), triggers,
+slot; `medium`+ skips the cooldown; nothing interrupts live speech yet), triggers,
 `bits` and `reset_bits`. Its Studio settings live in the `narrator` config section (`reactorEnabled`,
 `bannedPhrases`, `repeatSimilarity`, `kindCooldownSec`) and show in the AI panel. With `reactorEnabled` off the
 narrator prompts and checks lines as before; the contract lanes (`silent`, `urgency`) are still honoured.
