@@ -70,3 +70,9 @@ provides three small, game-agnostic extension points:
   task-error observation, `status()` surfaced via `PluginManager.list_metadata()`, `emit_game_event(..., ttl_sec=...)`
   (which stamps a default monotonic `expires_at` deadline when none is provided so Studio's commentary drain
   accepts the event), and uniform `start()`, `stop()`, `describe()`, and `decide(...)` extension points.
+
+## ET: Legacy callout cooldown note
+
+Omni-Bot discards self-originated voice events before script dispatch, and the stock `goal_askforhealth.gm` /
+`goal_askforammo.gm` goals keep their voice counters private. The stock→adapter 25 s callout cooldown is therefore
+enforced in `plugins/etlegacy_game.py` from Hikari's `self=True` voice telemetry on the next poll.
