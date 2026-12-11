@@ -214,5 +214,44 @@ class ShutdownTests(SuspendedTurnCase):
         self.assertEqual(self.twitch_generations(), 1)
 
 
+class PluginGameAdapterTests(unittest.TestCase):
+    """The ET lookups behind the session's game adapter: forwarded unchanged, absent plugin = safe defaults."""
+
+    def test_absent_plugin(self):
+        from modules.twitch_session import PluginGameAdapter
+        game = PluginGameAdapter(lambda: None)
+        self.assertEqual(game.viewer_options(CH), {})
+        self.assertFalse(game.take_suggestion(CH, "a", "m1", "!go A"))
+        self.assertIsNone(game.help_game(CH))
+        self.assertIsNone(game.narrator_operator())
+        game.record_viewer_intent(CH, "a", "m1", "A")
+        game.purge_viewer_votes(full_clear=True)
+
+    def test_forwards_to_the_plugin(self):
+        from modules.twitch_session import PluginGameAdapter
+        calls = []
+        plugin = SimpleNamespace(
+            viewer_options=lambda ch: {"A": "Bridge"} if ch == CH else {},
+            on_twitch_suggestion=lambda *a: calls.append(("suggest", a)) or True,
+            record_viewer_intent=lambda *a: calls.append(("intent", a)),
+            purge_viewer_votes=lambda **kw: calls.append(("purge", kw)),
+            twitch_help_enabled=lambda ch: ch == CH,
+            set_operator_narrator=lambda action: {"override": action},
+            narrator_status=lambda: {"override": "auto"})
+        game = PluginGameAdapter(lambda: plugin)
+        self.assertEqual(game.viewer_options(CH), {"A": "Bridge"})
+        self.assertTrue(game.take_suggestion(CH, "a", "m1", "!go A"))
+        game.record_viewer_intent(CH, "a", "m1", "A")
+        game.purge_viewer_votes(msg_id="m1", login="", full_clear=False)
+        game.purge_viewer_votes(full_clear=True)
+        self.assertIs(game.help_game(CH), plugin)
+        self.assertIsNone(game.help_game("elsewhere"))
+        self.assertIs(game.narrator_operator(), plugin)
+        self.assertEqual(calls, [("suggest", (CH, "a", "m1", "!go A")), ("intent", (CH, "a", "m1", "A")),
+                                 ("purge", {"msg_id": "m1", "login": "", "full_clear": False}),
+                                 ("purge", {"full_clear": True})])
+        self.assertIsNone(PluginGameAdapter(lambda: SimpleNamespace(set_operator_narrator=None)).narrator_operator())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
