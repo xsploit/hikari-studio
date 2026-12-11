@@ -29,11 +29,13 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from modules import http_pool, server_keys
+from modules import basalt_client, http_pool
 from modules.vercel_gateway import completion_token_limit
 
 ROUTES = ("hosted", "local")
 LANES = ("chat", "twitch", "commentary")
+# Basalt's frontend.py maps both spellings to enable_thinking=False; keep the deployed default.
+# https://github.com/jesdga95/basalt/blob/7f065b409ba365db6a44ad12d9b7e2fac203439d/serve/frontend.py
 THINKING_OFF_VALUES = ("off", "none")
 DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:18304/v1"
 DEFAULT_LOCAL_MODEL = "Qwen4-35B-A3B"
@@ -62,7 +64,7 @@ def sanitize_local_route_patch(out: dict[str, Any]) -> dict[str, Any]:
         out["spokenTextRoute"] = v if v in ROUTES else "hosted"
     if "localTextBaseUrl" in out:
         v = str(out["localTextBaseUrl"] or "").strip().rstrip("/")[:200]
-        out["localTextBaseUrl"] = v if server_keys.is_local_url(v) else DEFAULT_LOCAL_BASE_URL
+        out["localTextBaseUrl"] = v if basalt_client.is_loopback_base(v) else DEFAULT_LOCAL_BASE_URL
     if "localTextModel" in out:
         out["localTextModel"] = str(out["localTextModel"] or "").strip()[:120] or DEFAULT_LOCAL_MODEL
     if "localThinkingOff" in out:
@@ -156,7 +158,7 @@ class LocalTextRoute:
         lanes = self.cfg.get("localTextLanes")
         if isinstance(lanes, (list, tuple)) and lane not in lanes:
             return "lane_off"
-        if not server_keys.is_local_url(self.base_url):
+        if not basalt_client.is_loopback_base(self.base_url):
             return "not_loopback"
         if self.latched:
             return f"latched:{self.latched}"
@@ -362,9 +364,30 @@ class LocalTextRoute:
             raise RouteFailure("before_output", "empty_reply")
         return text
 
+    def _lane_status(self, lane: str) -> dict[str, str]:
+        why = self.blocked(lane)
+        if not why:
+            route = "local"
+        elif why in ("not_selected", "lane_off"):
+            route = "hosted"
+        else:
+            route = "hosted_fallback" if self.fallback else "blocked"
+        return {"route": route, "reason": why, "session": self.session_id(lane)}
+
+    async def status_with_basalt(self) -> dict[str, Any]:
+        """Add an on-demand probe to the usual snapshot while the local brain is selected."""
+        base_url = self.base_url
+        basalt = await basalt_client.probe(base_url) if self.selected else None
+        status = self.status()
+        if basalt is not None and self.selected and base_url == self.base_url:
+            status["basalt"] = basalt
+        return status
+
     def status(self) -> dict[str, Any]:
+        lane_status = {lane: self._lane_status(lane) for lane in LANES}
         return {"selected": "local" if self.selected else "hosted", "baseUrl": self.base_url, "model": self.model,
                 "thinkingOff": self.thinking_off, "fallback": self.fallback,
-                "lanes": [l for l in LANES if self.blocked(l) == ""], "latched": self.latched,
+                "lanes": [lane for lane, state in lane_status.items() if state["route"] == "local"],
+                "laneStatus": lane_status, "latched": self.latched,
                 "pausedSec": max(0.0, round(self._paused_until - time.monotonic(), 1)),
                 "counts": dict(self.counts), "last": {k: dict(v) for k, v in self.last.items()}}

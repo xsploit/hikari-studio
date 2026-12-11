@@ -3866,10 +3866,13 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     async def obs_page(_req):
         return web.FileResponse(WEB_DIR / "obs.html")
 
-    async def api_state(_req):
+    async def api_state(req):
         closing = _closing()
         if closing is None:
-            state = await runtime.full_state_async()
+            if req.query.get("view") == "spoken-brain":
+                state = {"brain": {"textRoute": await runtime.ai.text_route.status_with_basalt()}}
+            else:
+                state = await runtime.full_state_async()
             closing = _closing()
             if closing is None:
                 return web.json_response(state)
