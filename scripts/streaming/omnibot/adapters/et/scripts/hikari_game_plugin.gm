@@ -48,6 +48,68 @@ HikariRegisterProfile();
 global HikariDangerRadius = 600.0;
 global HikariDangerWindow = 150.0;
 
+// Hikari-only voice callouts executed through her own Omni-Bot so stock goal_deliversupplies.gm responds natively.
+global HikariCalloutCooldown = 25.0;
+global HikariCalloutLowHealth = 55;
+global HikariCalloutMedicRange = 450.0;
+global HikariCalloutAmmoDesire = 0.5;
+global HikariCallouts = {
+    CALLOUT_Medic = { voice = VOICE.NEED_MEDIC, label = "call_for_medic" },
+    CALLOUT_Ammo = { voice = VOICE.NEED_AMMO, label = "call_for_ammo" },
+};
+
+global HikariSupportInfo = function(bot)
+{
+    info = { medics = 0, nearbyMedic = 0, fieldops = 0 };
+    team = bot.GetTeam();
+    selfId = bot.GetGameId();
+    myPos = bot.GetPosition();
+    for (i = 0; i < 64; i += 1) {
+        if (i == selfId || !EntityIsValid(i) || GetEntTeam(i) != team) { continue; }
+        if (GetEntFlags(i, ENTFLAG.DEAD, ENTFLAG.LIMBO)) { continue; }
+        cls = GetEntClass(i);
+        if (cls == CLASS.MEDIC) {
+            info.medics += 1;
+            pos = GetEntPosition(i);
+            if (myPos && pos && DistanceBetween(myPos, pos) <= HikariCalloutMedicRange) {
+                info.nearbyMedic = 1;
+            }
+        }
+        if (cls == CLASS.FIELDOPS) {
+            info.fieldops += 1;
+        }
+    }
+    return info;
+};
+
+global HikariCalloutReason = function(bot, name, support)
+{
+    if (!HikariCallouts[name]) { return "unknown_callout"; }
+    if (GetGameState() != "Playing") { return "not_playing"; }
+    ent = bot.GetGameEntity();
+    if (!ent || !EntityIsValid(ent) || GetEntFlags(ent, ENTFLAG.DEAD, ENTFLAG.LIMBO)) { return "dead_or_limbo"; }
+    hp = Util.GetEntHealth(ent);
+    if (!IsFloatOrInt(hp) || hp <= 0) { return "dead_or_limbo"; }
+    now = GetTime();
+    if (name == "CALLOUT_Medic") {
+        if (bot.GetClass() == CLASS.MEDIC) { return "already_medic"; }
+        if (bot.HikariCalloutMedicUntil && bot.HikariCalloutMedicUntil > now) { return "callout_cooldown"; }
+        if (hp > HikariCalloutLowHealth) { return "health_ok"; }
+        if (support.nearbyMedic == 1) { return "medic_nearby"; }
+        if (support.medics < 1) { return "no_medic_alive"; }
+        return "ok";
+    }
+    if (name == "CALLOUT_Ammo") {
+        if (bot.GetClass() == CLASS.FIELDOPS) { return "already_fieldops"; }
+        if (bot.HikariCalloutAmmoUntil && bot.HikariCalloutAmmoUntil > now) { return "callout_cooldown"; }
+        bot.GetMostDesiredAmmo(Util.DesireTable);
+        if (!IsFloatOrInt(Util.DesireTable.Desire) || Util.DesireTable.Desire <= HikariCalloutAmmoDesire) { return "ammo_ok"; }
+        if (support.fieldops < 1) { return "no_fieldops_alive"; }
+        return "ok";
+    }
+    return "unknown_callout";
+};
+
 // Hikari-only class actions: exact stock Allied map goals from et/nav/<map>_goals.gm that the shipped nav scripts
 // enable for TEAM.ALLIES and whose stock goal script picks targets through Util.GetPriority (so the Hikari boost
 // applies). SMOKEBOMB_ = goal_smokebomb (Covert Ops smoke, needs a charged smoke grenade); MOBILEMORTAR_ =
@@ -139,6 +201,8 @@ global HikariGameClearStale = function(bot)
         bot.HikariMapDeaths = 0;
         bot.HikariDetourUsed = null;
         bot.HikariDetourStatus = null;
+        bot.HikariCalloutMedicUntil = null;
+        bot.HikariCalloutAmmoUntil = null;
     }
 };
 
@@ -208,6 +272,62 @@ global HikariGameAvailable = function(bot, name)
     }
     if (name.Find("AIRSTRIKE_") == 0 && (bot.GetClass() != CLASS.FIELDOPS || !bot.IsWeaponCharged(WEAPON.SMOKE_MARKER))) { return false; }
     return GetGoal(name).GetGoalPriority(bot) > 0.0;
+};
+
+global HikariGameUnavailableReason = function(bot, name)
+{
+    objs = HikariGameCurrentObjectives();
+    if ((!objs || !objs[name]) && !HikariClassActionLabel(name)) { return "goal_unavailable"; }
+    goal = GetGoal(name);
+    if (!goal || !goal.IsAvailable(bot.GetTeam())) { return "objective_inactive"; }
+    if (name.Find("MOUNT_") == 0) {
+        if (bot.HasEntityFlag(ENTFLAG.MOUNTED)) { return "already_mounted"; }
+        if (!goal.Vehicle) { return "goal_unavailable"; }
+        vehGoal = GetGoal(goal.Vehicle);
+        if (!vehGoal) { return "goal_unavailable"; }
+        vehEnt = vehGoal.GetEntity();
+        if (!vehEnt || !EntityIsValid(vehEnt)) { return "goal_unavailable"; }
+        if (GetEntFlags(vehEnt, ENTFLAG.DEAD) && (!Map.InvVehicle || !Map.InvVehicle[vehEnt])) { return "vehicle_disabled"; }
+        if (GetEntFlags(vehEnt, ENTFLAG.MOUNTED)) { return "seat_taken"; }
+        return "goal_unavailable";
+    }
+    if (name.Find("ESCORT_") == 0 && goal.Vehicle) {
+        veh = GetGoal(goal.Vehicle);
+        if (veh) {
+            vent = veh.GetEntity();
+            if (vent && EntityIsValid(vent) && GetEntFlags(vent, ENTFLAG.DEAD)) { return "vehicle_disabled"; }
+        }
+    }
+    if (!goal.IgnoreEntity && (name.Find("BUILD_") == 0 || name.Find("PLANT_") == 0)) {
+        entity = goal.GetEntity();
+        if (goal.TraceEntity) { entity = goal.TraceEntity; }
+        if (entity && EntityIsValid(entity)) {
+            // Non-positive constructable/destroyable state can also mean invulnerable or inactive;
+            // keep generic unavailable wording instead of claiming completion without direct proof.
+            if (name.Find("BUILD_") == 0 && bot.GetConstructableState(entity) < 1) { return "goal_unavailable"; }
+            if (name.Find("PLANT_") == 0 && bot.GetDestroyableState(entity) < 1) { return "goal_unavailable"; }
+        }
+    }
+    if (name.Find("BUILD_") == 0 && bot.GetClass() != CLASS.ENGINEER) { return "needs_engineer"; }
+    if (name.Find("PLANT_") == 0 && bot.GetClass() != CLASS.ENGINEER) {
+        if (bot.GetClass() == CLASS.COVERTOPS && goal.ExplosiveType && (goal.ExplosiveType & goal.ExplosiveTypeSatchel)) {
+            if (!bot.IsWeaponCharged(WEAPON.SATCHEL)) { return "charge_not_ready"; }
+        }
+        return "needs_engineer";
+    }
+    if (name.Find("SMOKEBOMB_") == 0) {
+        if (bot.GetClass() != CLASS.COVERTOPS || !bot.HasWeapon(WEAPON.SMOKE_GRENADE)) { return "wrong_class"; }
+        if (!bot.IsWeaponCharged(WEAPON.SMOKE_GRENADE)) { return "charge_not_ready"; }
+    }
+    if (name.Find("MOBILEMORTAR_") == 0) {
+        if (!bot.HasWeapon(WEAPON.MORTAR)) { return "wrong_class"; }
+        if (!Util.HasAmmoForWeapon(bot, WEAPON.MORTAR)) { return "no_ammo"; }
+    }
+    if (name.Find("AIRSTRIKE_") == 0) {
+        if (bot.GetClass() != CLASS.FIELDOPS) { return "wrong_class"; }
+        if (!bot.IsWeaponCharged(WEAPON.SMOKE_MARKER)) { return "charge_not_ready"; }
+    }
+    return "goal_unavailable";
 };
 
 global HikariGameTeamNeeds = function(bot)
@@ -460,6 +580,8 @@ Commands["hikari_state"] = {
             print("HIKARI_GAME_ACTUAL", bot.GetMapGoalName());
             needs = HikariGameTeamNeeds(bot);
             print("HIKARI_GAME_TEAM", needs.engineers, needs.wounded, needs.engineering);
+            support = HikariSupportInfo(bot);
+            print("HIKARI_GAME_SUPPORT", support.medics, support.nearbyMedic, support.fieldops);
             print("HIKARI_GAME_PHASE", GetGameState());
             if (bot.HikariRolePending) { print("HIKARI_GAME_ROLE_PENDING", bot.HikariRolePending); }
             if (bot.HikariRoleLatched) { print("HIKARI_GAME_ROLE_LATCHED", bot.HikariRoleLatched); }
@@ -502,6 +624,11 @@ Commands["hikari_state"] = {
                     if (HikariGameRoleAvailable(bot, role.id, needs)) {
                         print("HIKARI_GAME_OPTION", role.id, role.label);
                     }
+                }
+            }
+            foreach (cname and ccfg in HikariCallouts) {
+                if (HikariCalloutReason(bot, cname, support) == "ok") {
+                    print("HIKARI_GAME_OPTION", cname, ccfg.label);
                 }
             }
         }
@@ -599,8 +726,20 @@ Commands["hikari_choose"] = {
             print("HIKARI_GAME_REFUSED", nonce, name, "dead_or_limbo");
             return;
         }
+        if (HikariCallouts[name]) {
+            creason = HikariCalloutReason(bot, name, HikariSupportInfo(bot));
+            if (creason != "ok") {
+                print("HIKARI_GAME_REFUSED", nonce, name, creason);
+                return;
+            }
+            bot.SayVoice(HikariCallouts[name].voice);
+            if (name == "CALLOUT_Medic") { bot.HikariCalloutMedicUntil = GetTime() + HikariCalloutCooldown; }
+            if (name == "CALLOUT_Ammo") { bot.HikariCalloutAmmoUntil = GetTime() + HikariCalloutCooldown; }
+            print("HIKARI_GAME_ACCEPTED", nonce, name);
+            return;
+        }
         if (!HikariGameAvailable(bot, name)) {
-            reason = "goal_unavailable";
+            reason = HikariGameUnavailableReason(bot, name);
             if (HikariDetours && HikariDetours[name] && HikariDetourReason) {
                 reason = "detour_" + HikariDetourReason(bot, name);
             }

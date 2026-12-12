@@ -1,27 +1,22 @@
 """Local ET: Legacy game adapter. Model output can only select an advertised objective."""
 
 import asyncio
-import base64
 from dataclasses import dataclass
-import hashlib
-import json
 import math
-import os
 from pathlib import Path
 import re
 import secrets
 import socket
 import time
 
-from websockets.asyncio.client import connect
-
 from modules.match_context import format_map_name, match_state
+from modules.obs_websocket import obs_connect, obs_request, obs_stream_status
 
 
 OBJECTIVE = re.compile(r"^[A-Z][A-Z0-9]*_[A-Za-z0-9_]{1,56}$")
 MAP_NAME = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 MARKER = re.compile(
-    r"HIKARI_GAME_(BEGIN|END|MAPPHASE|MAP|ACTUAL|OPTION|SELECTED|STEERING|TEAM|PHASE|ROLE_PENDING|ROLE_LATCHED|SKILL|STYLE|DANGER|MOUNTED|DETOUR_DIAG|DETOUR|HAZARD)(?![A-Z0-9_])[ \t]*([^\r\n]*)"
+    r"HIKARI_GAME_(BEGIN|END|MAPPHASE|MAP|ACTUAL|OPTION|SELECTED|STEERING|TEAM|SUPPORT|PHASE|ROLE_PENDING|ROLE_LATCHED|SKILL|STYLE|DANGER|MOUNTED|DETOUR_DIAG|DETOUR|HAZARD)(?![A-Z0-9_])[ \t]*([^\r\n]*)"
 )
 PLAYSTYLES = ("aggressive", "normal", "careful")
 VALID_ROLES = frozenset({"ROLE_Soldier", "ROLE_Medic", "ROLE_Engineer", "ROLE_FieldOps", "ROLE_CovertOps"})
@@ -57,6 +52,8 @@ OBJECTIVE_LABELS: dict[str, str] = {
     "ROLE_Medic": "switch to Medic on next respawn",
     "ROLE_FieldOps": "switch to Field Ops on next respawn",
     "ROLE_CovertOps": "switch to Covert Ops on next respawn",
+    "CALLOUT_Medic": "call for medic",
+    "CALLOUT_Ammo": "call for ammo",
     "stock": "follow the default team objective",
 }
 
@@ -178,6 +175,9 @@ class EtLegacyGame:
                         engineers, wounded, needed = map(int, value.split())
                         facts.update(other_engineers=engineers, teammates_needing_help=wounded,
                                      engineering_needed=bool(needed))
+                    elif inside and kind == "SUPPORT" and re.fullmatch(r"\d+\s+[01]\s+\d+", value):
+                        medics, nearby, fieldops = map(int, value.split())
+                        facts.update(allied_medics=medics, nearby_medic=bool(nearby), allied_fieldops=fieldops)
                     elif inside and kind == "PHASE" and re.fullmatch(r"[A-Za-z ]{1,24}", value):
                         facts["game_state"] = value
                     elif inside and kind == "ROLE_PENDING" and value in VALID_ROLES:
@@ -301,47 +301,10 @@ class EtLegacyGame:
                 pass
 
 
-async def _obs_request(ws, request_type: str, request_id: str, request_data: dict | None = None) -> dict:
-    payload = {"requestType": request_type, "requestId": request_id}
-    if request_data:
-        payload["requestData"] = request_data
-    await ws.send(json.dumps({"op": 6, "d": payload}))
-    while True:
-        msg = json.loads(await ws.recv())
-        if msg.get("op") == 7 and (msg.get("d") or {}).get("requestId") == request_id:
-            return msg.get("d") or {}
-
-
-async def _obs_connect(config_path: Path | None = None):
-    path = config_path or (Path(os.environ["APPDATA"]) / "obs-studio/plugin_config/obs-websocket/config.json")
-    config = json.loads(path.read_text(encoding="utf8"))
-    ws = await connect(f'ws://127.0.0.1:{int(config["server_port"])}')
-    hello = json.loads(await ws.recv())["d"]
-    identify = {"rpcVersion": 1, "eventSubscriptions": 0}
-    if (auth := hello.get("authentication")):
-        digest = hashlib.sha256((config["server_password"] + auth["salt"]).encode()).digest()
-        secret = base64.b64encode(digest).decode()
-        proof = hashlib.sha256((secret + auth["challenge"]).encode()).digest()
-        identify["authentication"] = base64.b64encode(proof).decode()
-    await ws.send(json.dumps({"op": 1, "d": identify}))
-    if json.loads(await ws.recv()).get("op") != 2:
-        await ws.close()
-        return None
-    return ws
-
-
 async def obs_output_live() -> bool | None:
-    try:
-        async with asyncio.timeout(1.5):
-            ws = await _obs_connect()
-            if ws is None:
-                return None
-            async with ws:
-                resp = await _obs_request(ws, "GetStreamStatus", "live")
-                data = resp.get("responseData") or {}
-                return bool(data.get("outputActive") and not data.get("outputReconnecting"))
-    except Exception:
-        return None
+    """The OBS stream is on air and heard (a reconnecting output is not); None when OBS could not be asked."""
+    status = await obs_stream_status()
+    return None if status is None else status["active"] and not status["reconnecting"]
 
 
 async def obs_game_screenshot(*, width: int = 640, height: int = 360, quality: int = 60,
@@ -349,15 +312,15 @@ async def obs_game_screenshot(*, width: int = 640, height: int = 360, quality: i
     """Capture only the fixed 'ET Legacy - Game' OBS source when actively showing; never desktop or program output."""
     try:
         async with asyncio.timeout(max(0.2, min(4.0, float(timeout)))):
-            ws = await _obs_connect(config_path=config_path)
+            ws = await obs_connect(config_path=config_path)
             if ws is None:
                 return {"ok": False, "reason": "auth_failed"}
             async with ws:
-                active = await _obs_request(ws, "GetSourceActive", "active", {"sourceName": GAME_VISION_SOURCE})
+                active = await obs_request(ws, "GetSourceActive", "active", {"sourceName": GAME_VISION_SOURCE})
                 active_data = active.get("responseData") or {}
                 if not active_data.get("videoShowing"):
                     return {"ok": False, "reason": "source_inactive"}
-                shot = await _obs_request(ws, "GetSourceScreenshot", "shot", {
+                shot = await obs_request(ws, "GetSourceScreenshot", "shot", {
                     "sourceName": GAME_VISION_SOURCE,
                     "imageFormat": "jpg",
                     "imageWidth": max(160, min(960, int(width))),

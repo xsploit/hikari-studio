@@ -2,11 +2,36 @@
  *  live gateway model + provider pickers, live Fish voice picker + voice designer, live call, speech & ASR, custom LLM, decision engine, body language, personality. */
 import { btn, choiceRows, el, group, more, row, selectEl, segmented, selectRow, slider, textIn, toggle, withCurrent } from '../ui.js';
 import { jsonFetch, renderVoiceDesigner, softRerender, tagged } from './voice_design.js';
+import { renderSpokenBrain } from './spoken_brain.js';
+import { renderStudioMode } from './studio_mode.js';
 
 const BRAIN_MODES = [
   ['fish_duplex', 'Fish Real-Time Duplex', 'Fish LLM + live full-duplex voice — lowest latency'],
   ['vercel_fish', 'Vercel AI Gateway + Fish Speech', 'Any gateway model with provider pinning, voiced by Fish'],
 ];
+
+// Studio-wide Auto Yapper reactor (config `narrator`): applies to every game and event source.
+function narratorGroup(store) {
+  const nar = store.config.narrator || {};
+  const on = nar.reactorEnabled !== false;
+  const setN = (vals) => store.patch('narrator', vals);
+  return group('Auto Yapper narrator', [
+    toggle({ label: 'Narrator reactor',
+      desc: 'Picks which game moments she reacts to, suggests a fresh joke angle, and blocks repeats and stock phrases. Off: narration works as before.',
+      checked: on, onChange: (v) => { setN({ reactorEnabled: v }); store.rerenderPanel(); } }),
+    on ? slider({ label: 'Same-moment cooldown', desc: 'One kind of moment prompts her at most once in this window, unless it is urgent or notable.',
+      min: 0, max: 600, step: 5, value: nar.kindCooldownSec ?? 75, def: 75, suffix: ' s',
+      onInput: (v) => setN({ kindCooldownSec: v }) }) : null,
+    on ? slider({ label: 'Repeat strictness', desc: 'How similar a phrase may be to her recent lines. Checked phrase by phrase as she speaks: a repeat ends the line there; a rejected first phrase is regenerated once, then dropped. Lower is stricter.',
+      min: 0.2, max: 0.95, step: 0.05, value: nar.repeatSimilarity ?? 0.5, def: 0.5,
+      onInput: (v) => setN({ repeatSimilarity: v }) }) : null,
+    on ? row({ title: 'Banned phrases', desc: 'One per line; case and punctuation are ignored. She is told to avoid them. Checked phrase by phrase as she speaks: a banned phrase ends the line there; if it is her first phrase, the line is regenerated once, then dropped.',
+      control: el('textarea', { rows: 5, text: (Array.isArray(nar.bannedPhrases) ? nar.bannedPhrases : []).join('\n'),
+        'aria-label': 'Banned narrator phrases', spellcheck: false,
+        onchange: (e) => setN({ bannedPhrases: e.target.value.split('\n').map((p) => p.trim()).filter(Boolean) }) }),
+      stack: true }) : null,
+  ].filter(Boolean), { desc: 'How Hikari comments on games and other live events' });
+}
 
 const FISH_TRANSPORTS = [
   ['sse', 'SSE Streaming (Fastest)'],
@@ -767,6 +792,8 @@ export function renderAiPanel(store) {
       row({ title: 'Sample voice take', desc: 'Play a test line through the lip-sync pipeline', control: btn('Play', () => store.playSample()) }),
     ]),
 
+    renderStudioMode(store),
+
     group('Twitch Chat', [
       row({ title: 'Channel username',
         desc: ai.twitchChannel ? `Viewers can tag @${ai.twitchChannel}.`
@@ -854,28 +881,12 @@ export function renderAiPanel(store) {
       }),
     ]),
 
+    narratorGroup(store),
+
     group('Voice Designer (Fish Audio)', [renderVoiceDesigner(store, { onSaved: onVoiceSaved })],
       { desc: 'Design a brand-new voice from a description and save it to your Fish account' }),
 
-    group('Spoken reply model', [
-      selectRow({ label: 'Reply route', desc: 'Used for typed and push-to-talk replies, Twitch, and game commentary.',
-        items: [['hosted', 'Hosted (AI Gateway)'], ['local', 'Local (Basalt / OpenAI-compatible)']],
-        value: ai.spokenTextRoute || 'hosted',
-        onChange: (v) => { set({ spokenTextRoute: v }); store.rerenderPanel(); } }),
-      ...(ai.spokenTextRoute === 'local' ? [
-        row({ title: 'Local endpoint', desc: 'Loopback OpenAI-compatible base URL',
-          control: textIn({ value: ai.localTextBaseUrl, 'aria-label': 'Local text endpoint',
-            onchange: (e) => set({ localTextBaseUrl: e.target.value.trim() }) }), cls: 'wide-ctrl' }),
-        row({ title: 'Local model', desc: 'Model ID reported by the local server',
-          control: textIn({ value: ai.localTextModel, 'aria-label': 'Local text model',
-            onchange: (e) => set({ localTextModel: e.target.value.trim() }) }), cls: 'wide-ctrl' }),
-        selectRow({ label: 'Thinking off value', desc: 'Use the value supported by your local server.',
-          items: [['off', 'off'], ['none', 'none']], value: ai.localThinkingOff || 'off',
-          onChange: (v) => set({ localThinkingOff: v }) }),
-        toggle({ label: 'Hosted fallback', desc: 'Use AI Gateway if the local model fails before replying.',
-          checked: ai.localTextFallback ?? true, onChange: (v) => set({ localTextFallback: v }) }),
-      ] : []),
-    ]),
+    renderSpokenBrain(store),
 
     group('Custom LLM Brain', [
       selectRow({

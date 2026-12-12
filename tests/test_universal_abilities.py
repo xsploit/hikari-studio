@@ -481,7 +481,7 @@ async def test_http(tmp: Path) -> None:
             self.events.append((kind, text))
             return True
 
-        async def broadcast_json(self, msg, exclude=None) -> None:
+        async def broadcast_json(self, msg, exclude=None, **_kw) -> None:
             self.broadcasts.append(msg)
 
     class _Mem:

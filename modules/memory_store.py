@@ -59,6 +59,7 @@ DEFAULT_MEMORY_CFG: dict[str, Any] = {
     # --- context harness (modules/turn_context.py, onair_ledger.py, context_notes.py) ---
     "onAirLedger": True,            # public lanes remember her own approved on-air lines + finished map results
     "notesEnabled": False,          # private lane: background running notes (a hosted summarizer call; opt-in)
+    "consolidateFacts": True,       # private lane: idle-time fact pass over whole stretches, on the LOCAL model only
     "notesModel": "",               # routed gateway id for the notes rewrite ("" = the chat model)
     "legacyPublicThroughId": 0,     # conversation_turns ids <= this are old public Twitch rows (never restored)
 }
@@ -609,6 +610,7 @@ class MemoryStore:
         self._stage_seq = 0
         self.triage_stats: dict[str, Any] = {"runs": 0, "failures": 0, "labels": {}, "extracted": 0,
                                              "lastError": "", "lastMs": 0.0, "model": ""}
+        self.consolidator: Any = None                # memory_consolidation.FactConsolidator (attached by the server)
 
     # ------------------------------------------------------------------ config
     def update_config(self, cfg: dict[str, Any]) -> None:
@@ -795,6 +797,8 @@ class MemoryStore:
         if self._closed:
             return
         self._closed = True
+        if self.consolidator is not None:
+            self.consolidator.cancel()
         for t in list(self._bg):
             t.cancel()
 
@@ -807,7 +811,10 @@ class MemoryStore:
         finally:
             self._exec.shutdown(wait=False)
 
-    def _spawn(self, coro: Any) -> asyncio.Task:
+    def _spawn(self, coro: Any) -> asyncio.Task | None:
+        if self._closed:                      # a write that finished during close() starts no new work
+            coro.close()
+            return None
         task = asyncio.ensure_future(coro)
         self._bg.add(task)
 
@@ -922,6 +929,8 @@ class MemoryStore:
             self._spawn(self._embed_later(added))
         if auto and not cands and looks_memorable(clean):
             self._spawn(self._triage_turn(clean, tid, ts))
+        if persist and self.consolidator is not None:
+            self.consolidator.kick()                  # any turn restarts the idle timer of the consolidation pass
         return {"id": tid, "role": role, "text": clean, "channel": channel, "ts": ts, "session_id": sid,
                 "extracted": added}
 
@@ -982,19 +991,63 @@ class MemoryStore:
             return 0
 
     async def private_turn_rows(self, after_id: int, before_id: int) -> list[tuple[int, str, str]]:
-        """(id, role, text) with after_id < id < before_id, oldest first, WITHOUT old public Twitch rows. The whole
-        table is classified first (id, role and a 15-character prefix only), then sliced."""
-        wm = self.legacy_public_through_id
+        """(id, role, text) with after_id < id < before_id, oldest first, WITHOUT old public Twitch rows."""
+        return [(i, r, t) for i, r, t, _ts in await self.private_turns(after_id, before_id)]
 
-        def _w() -> list[tuple[int, str, str]]:
+    async def private_turns(self, after_id: int, before_id: int | None = None,
+                            limit: int = 100_000) -> list[tuple[int, str, str, float]]:
+        """(id, role, text, ts) with after_id < id (< before_id), oldest first, at most `limit` rows, WITHOUT old
+        public Twitch rows. The whole table is classified first (id, role and a 15-character prefix only), then
+        sliced."""
+        wm = self.legacy_public_through_id
+        upper = int(before_id) if before_id is not None else 2 ** 62
+
+        def _w() -> list[tuple[int, str, str, float]]:
             c = self._db()
             heads = c.execute("SELECT id, role, substr(ltrim(text), 1, 15) FROM conversation_turns ORDER BY id").fetchall()
             bad = quarantined_ids(heads, wm, head_known=True)
-            rows = c.execute("SELECT id, role, text FROM conversation_turns WHERE id>? AND id<? ORDER BY id",
-                             (int(after_id), int(before_id))).fetchall()
-            return [(int(i), str(r), str(t)) for i, r, t in rows if i not in bad]
+            rows = c.execute("SELECT id, role, text, ts FROM conversation_turns WHERE id>? AND id<? ORDER BY id",
+                             (int(after_id), upper)).fetchall()
+            out = [(int(i), str(r), str(t), float(ts or 0.0)) for i, r, t, ts in rows if i not in bad]
+            return out[: max(0, int(limit))]
         await self.init()
         return await self._run(_w)
+
+    # ------------------------------------------------------------------ fact consolidation watermark
+    async def consolidated_through_id(self) -> int:
+        """Newest conversation_turns id the fact consolidation has already read (0 = none)."""
+        def _w() -> int:
+            r = self._db().execute("SELECT value FROM meta WHERE key='facts_consolidated_through'").fetchone()
+            try:
+                return max(0, int(r[0])) if r else 0
+            except (TypeError, ValueError):
+                return 0
+        await self.init()
+        return await self._run(_w)
+
+    async def advance_consolidated_through(self, turn_id: int) -> None:
+        """Move the watermark forward only (a stale writer can never move it back)."""
+        def _w() -> None:
+            c = self._db()
+            c.execute("INSERT INTO meta (key, value) VALUES ('facts_consolidated_through', ?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+                      "WHERE CAST(meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)", (str(int(turn_id)),))
+            c.commit()
+        await self.init()
+        await self._run(_w)
+
+    def related_facts(self, text: str, limit: int = 40) -> list[dict[str, Any]]:
+        """Current facts that share content words with `text`, most shared first (pinned ones always included),
+        as {id, category, text}: what a consolidation pass must know so it updates instead of duplicating."""
+        words = set(query_terms(text))
+        scored = sorted(((len(words & f["_tok"]), f) for f in self._current()),
+                        key=lambda p: (-p[0], -p[1]["updatedAt"]))
+        keep = [f for n, f in scored if n > 0 or f["pinned"]]
+        # A few of the newest facts too, so a change with no shared words ("moved to Calgary" vs "lives in
+        # Vancouver") can still supersede the old record.
+        recent = sorted((f for _n, f in scored if f not in keep), key=lambda f: -f["updatedAt"])[:8]
+        keep = (keep[: max(0, int(limit) - len(recent))] + recent)[: max(0, int(limit))]
+        return [{"id": f["id"], "category": f["category"], "text": f["text"]} for f in keep]
 
     async def turn_id_at_offset(self, offset: int) -> int:
         """Id of the row `offset` places before the newest one (0 when the transcript is shorter)."""
@@ -1793,6 +1846,7 @@ class MemoryStore:
             "persistHistory": bool(self.cfg.get("persistHistory", True)),
             "triage": {"enabled": self.triage_enabled(), "mode": "immediate",
                        "provider": self.triage_mode(), "stats": dict(self.triage_stats)},
+            "consolidation": self.consolidator.status() if self.consolidator is not None else {"enabled": False},
             "embeddingProvider": self.embedding_provider,
             "vectorFacts": sum(1 for f in self._facts if f.get("_v") is not None),
             "lastRecall": list(self.last_recall),

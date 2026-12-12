@@ -80,6 +80,8 @@ are all written next to the config, so keep it out of the repo.
 | `game_port`, `game_log` | Optional game port (default 27968) and telemetry log path. The built-in watchdog writes `match-server/legacy/etconsole.log` next to the config |
 | `start` | ISO-8601 start time with an explicit offset, e.g. `2027-01-09T18:00:00-07:00` |
 | `duration_seconds`, `prepare_seconds`, `startup_grace_seconds`, `ready_max_seconds` | Timing (defaults 21600 / 120 / 120 / 15) |
+| `give_up_seconds` | Unattended streams: if the game, Studio, or her voice (Studio's `/api/health`: she keeps trying to speak and nothing airs) stays down this long while the scheduler owns the output, the stream is ended early (default 300; 0 = never). The reason is saved in the run journal (`gave_up`) and `scheduler-alert.json` |
+| `notify_webhook` | Optional Discord webhook URL (`https://discord.com/api/webhooks/...`) that gets a message when a stream is ended early. Nothing is sent when it is missing |
 | `expected_service`, `expected_twitch_broadcaster_id` | Required for `--live` (see Safety model) |
 | `obs_exe`, `obs_config`, `launch_obs`, `task_name` | Optional overrides (OBS path, WebSocket config file, auto-launch OBS, task name prefix) |
 

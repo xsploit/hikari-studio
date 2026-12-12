@@ -92,6 +92,17 @@ class WatchdogTests(unittest.TestCase):
             self.assertEqual(match.tick()["phase"], "restarting")
         self.assertEqual([call.args[1][-1] for call in spawn.call_args_list], ["radar", "fueldump"])
 
+    @patch.object(game_watchdog.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True)
+    @patch.object(game_watchdog.subprocess, "Popen")
+    def test_server_owns_hidden_console_and_observer_still_logs(self, popen):
+        match = self.make_match("goldrush")
+        match.spawn("etlded.exe", [], "game-server")
+        popen.assert_called_once_with([str(self.install / "etlded.exe")], cwd=self.install,
+                                      creationflags=game_watchdog.subprocess.CREATE_NO_WINDOW)
+        match.spawn("etl.exe", [], "game-observer")
+        self.assertEqual(popen.call_args.kwargs["stdout"].name, str(match.state_dir / "game-observer.log"))
+        self.assertEqual(popen.call_args.kwargs["stderr"], game_watchdog.subprocess.STDOUT)
+
     def test_telemetry_needs_current_map_and_fresh_samples(self):
         match = object.__new__(game_watchdog.Match)
         match.server_log = self.root / "etconsole.log"

@@ -23,6 +23,7 @@ import tempfile
 import time
 import uuid
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
 
@@ -34,6 +35,9 @@ POLL_SECONDS = 2
 START_ACK_SECONDS = 30
 OUTPUT_TOLERANCE_SECONDS = 8
 CONTINUITY_SECONDS = 15
+# Enhanced Broadcasting counts frames from multiple renditions in one duration
+# (3.5 seconds per wall second on our OBS output). Only allow this on adjacent polls.
+MAX_OUTPUT_CLOCK_RATE = 8
 END_RETRY_SECONDS = 120
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -263,22 +267,26 @@ def belongs_to_run(now, state, status):
     if started is None or not isinstance(duration, (int, float)) or duration < 0:
         return False
     stamp = now.timestamp()
-    observed_start = stamp - duration / 1000
-    if abs(observed_start - started) <= OUTPUT_TOLERANCE_SECONDS:
-        return True
-    # OBS derives output duration from delivered frames. A healthy connection can
-    # legitimately lose elapsed video time during a stall or a native reconnect.
     elapsed = stamp - state.get("output_last_seen", 0)
-    if not 0 <= elapsed <= CONTINUITY_SECONDS:
-        return False
-    advanced = (duration - state["output_last_duration"]) / 1000
-    recent_reconnect = status.get("outputReconnecting") or state.get("output_was_reconnecting")
-    return -0.5 <= advanced <= elapsed + 1 or bool(recent_reconnect)
+    if 0 <= elapsed <= CONTINUITY_SECONDS and "output_last_duration" in state:
+        if status.get("outputReconnecting") or state.get("output_was_reconnecting"):
+            return True
+        advanced = (duration - state["output_last_duration"]) / 1000
+        # A reset can be a replacement manual stream, even near the original start.
+        return -0.5 <= advanced <= elapsed * MAX_OUTPUT_CLOCK_RATE + 1
+    observed_start = stamp - duration / 1000
+    return abs(observed_start - started) <= OUTPUT_TOLERANCE_SECONDS
 
 
 def record_output_start(now, state, status):
-    started = now.timestamp() - status["outputDuration"] / 1000
+    duration = status["outputDuration"] / 1000
+    started = now.timestamp() - duration
     acknowledged = state["acknowledged"]
+    # A slow first poll can already be outside the normal clock tolerance.
+    # Only allow a faster counter immediately after our own accepted start.
+    elapsed = now.timestamp() - acknowledged
+    if 0 <= elapsed <= CONTINUITY_SECONDS and 0 <= duration <= elapsed * MAX_OUTPUT_CLOCK_RATE + 1:
+        started = max(started, acknowledged)
     if acknowledged - OUTPUT_TOLERANCE_SECONDS <= started <= acknowledged + START_ACK_SECONDS:
         state["output_started"] = started
         state["ever_owned"] = True
@@ -294,14 +302,20 @@ def reconcile(obs, config, state, save, *, mode, now, start, end, game_ready, pr
     owned = False
     if active and acknowledged is not None:
         if state.get("output_started") is None:
-            record_output_start(now, state, status)
-        owned = belongs_to_run(now, state, status)
+            owned = record_output_start(now, state, status)
+        else:
+            owned = belongs_to_run(now, state, status)
         if owned:
             state.update(
                 output_last_seen=now.timestamp(),
                 output_last_duration=status["outputDuration"],
                 output_was_reconnecting=bool(status.get("outputReconnecting")),
             )
+            save()
+        elif state.get("output_started") is not None:
+            # Once a replacement is detected, later polls must not reclaim it as
+            # its duration catches up with the previous broadcast.
+            state["acknowledged"] = None
             save()
     if now >= end:
         if not active:
@@ -385,6 +399,83 @@ def spawn_obs(config):
         stderr=subprocess.DEVNULL,
     )
     LOG.info("Started OBS for the scheduled scene")
+
+
+class GiveUp:
+    """Unattended streams: what stays broken for `give_up_seconds` (default 5 min) ends the stream.
+
+    The scheduler already tries to fix things meanwhile: it restarts Studio and the game watchdog and shows the
+    fallback scene. This only decides when trying has gone on long enough. A recovery resets the clock."""
+
+    def __init__(self, config):
+        self.limit = float(config.get("give_up_seconds", 300))
+        self.since = None
+        self.seen = set()
+
+    def observe(self, now, problems):
+        """problems: names of what is broken right now. Returns a reason to end the stream, or None."""
+        if not problems or self.limit <= 0:
+            self.since, self.seen = None, set()
+            return None
+        if self.since is None:
+            self.since = now
+            LOG.warning("Unattended stream problem: %s", ", ".join(problems))
+        self.seen.update(problems)
+        broken = (now - self.since).total_seconds()
+        if broken < self.limit:
+            return None
+        return f"{', '.join(sorted(self.seen))} still broken after {int(broken // 60)} min"
+
+
+def studio_problems(url):
+    """What Hikari Studio itself reports as failing (GET /api/health beside the avatar page), e.g. ["voice"]
+    when she keeps trying to speak on stream and nothing airs. [] when there is no avatar URL or Studio does not
+    answer: an unreachable Studio is already reported by the avatar check."""
+    if not url:
+        return []
+    endpoint = urlsplit(url)
+    connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=2)
+    try:
+        connection.request("GET", "/api/health")
+        response = connection.getresponse()
+        if response.status != 200:
+            return []
+        problems = json.loads(response.read(64 * 1024)).get("problems")
+        return [str(p)[:40] for p in problems[:8]] if isinstance(problems, list) else []
+    except (OSError, HTTPException, ValueError, AttributeError):
+        return []
+    finally:
+        connection.close()
+
+
+def stream_problems(game_ready, avatar_ok, studio=()):
+    out = []
+    if not game_ready:
+        out.append("game")
+    if not avatar_ok:
+        out.append("Hikari Studio")
+    out.extend(f"Hikari's {p}" for p in studio)
+    return out
+
+
+def notify(config, root, message):
+    """Tell the owner what happened: always scheduler-alert.json + the log; also a Discord webhook when
+    `notify_webhook` is configured (a webhook URL the owner created; nothing is sent otherwise). Never raises."""
+    LOG.error("%s", message)
+    try:
+        write_json(root / "scheduler-alert.json", {"at": utc_now().isoformat(), "message": message})
+    except OSError:
+        LOG.warning("Could not write scheduler-alert.json")
+    url = config.get("notify_webhook")
+    if not url:
+        return
+    body = json.dumps({"content": f"Hikari stream: {message}"[:1900]}).encode("utf-8")
+    request = Request(url, data=body, headers={"Content-Type": "application/json", "User-Agent": "hikari-scheduler"})
+    try:
+        with urlopen(request, timeout=10) as response:
+            response.read()
+    except OSError as error:
+        LOG.warning("Webhook notification failed: %s", type(error).__name__)
 
 
 class Watchdog:
@@ -519,13 +610,14 @@ def run(config, root, obs_path, mode):
             return
         watchdog = Watchdog(config, root)
         studio = Studio(config, root)
+        give_up = GiveUp(config)
         last_launch = 0.0
         last_result = ""
         awake = False
         try:
             while True:
                 now = utc_now()
-                if stop_marker.exists() and now < end:
+                if (stop_marker.exists() or state.get("gave_up")) and now < end:
                     end = now
                 if now < earliest:
                     if end <= now:
@@ -544,12 +636,14 @@ def run(config, root, obs_path, mode):
                         ))
                     studio.start_if_needed()
                     watchdog.start_if_needed()
+                game_ok = ready(config, root, utc_now())
+                avatar_ok = avatar_ready(config.get("avatar_url"))
                 try:
                     with Obs(obs_path) as obs:
                         result = reconcile(
                             obs, config, state, lambda: write_json(journal, state),
                             mode=mode, now=utc_now(), start=start, end=end,
-                            game_ready=ready(config, root, utc_now()) and avatar_ready(config.get("avatar_url")),
+                            game_ready=game_ok and avatar_ok,
                         )
                 except (OSError, ObsError, KeyError, ValueError) as error:
                     result = str(error) if isinstance(error, ObsError) else type(error).__name__
@@ -561,6 +655,14 @@ def run(config, root, obs_path, mode):
                 if result != last_result:
                     LOG.info("%s", result)
                     last_result = result
+                if result == "owned" and now < end:
+                    reported = studio_problems(config.get("avatar_url")) if avatar_ok else []
+                    reason = give_up.observe(now, stream_problems(game_ok, avatar_ok, reported))
+                    if reason:
+                        end = now
+                        state["gave_up"] = reason
+                        write_json(journal, state)
+                        notify(config, root, f"ended the {mode} early: {reason}")
                 if result in {"ended", "unowned_at_end", "missed"}:
                     state["finished"] = result
                     write_json(journal, state)
@@ -677,6 +779,15 @@ def validate(config, timed, live=False):
         raise SchedulerError("The checked avatar input must be a required OBS source")
     if config.get("fallback_scene") == config["scene"]:
         raise SchedulerError("The fallback and live scenes must have different names")
+    give_up = config.get("give_up_seconds", 300)
+    if type(give_up) is not int or give_up < 0:
+        raise SchedulerError("give_up_seconds must be a whole number of seconds (0 turns it off)")
+    hook = config.get("notify_webhook")
+    if hook is not None:
+        endpoint = urlsplit(str(hook))
+        if (endpoint.scheme != "https" or endpoint.hostname not in ("discord.com", "discordapp.com")
+                or not endpoint.path.startswith("/api/webhooks/")):
+            raise SchedulerError("notify_webhook must be a Discord webhook URL (https://discord.com/api/webhooks/...)")
     if live:
         # A real broadcast names its service, and a Twitch broadcast names the one channel its key must belong to.
         service = config.get("expected_service")

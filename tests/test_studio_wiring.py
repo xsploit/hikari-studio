@@ -177,7 +177,7 @@ class FakeRuntime:
     def stop_loop(self) -> None:
         pass
 
-    async def broadcast_json(self, msg, exclude=None) -> None:
+    async def broadcast_json(self, msg, exclude=None, **_kw) -> None:
         self.broadcasts.append(msg)
 
     async def full_state_async(self) -> dict:

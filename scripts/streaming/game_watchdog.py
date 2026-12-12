@@ -134,11 +134,15 @@ class Match:
         self.telemetry.write_text(lua, encoding="utf-8")
 
     def spawn(self, exe, args, label):
-        with (self.state_dir / (label + ".log")).open("ab") as log:
-            flags = subprocess.CREATE_NO_WINDOW if exe == "etlded.exe" else 0
-            child = subprocess.Popen([str(self.install / exe), *args], cwd=self.install,
-                                     stdin=subprocess.DEVNULL, stdout=log,
-                                     stderr=subprocess.STDOUT, creationflags=flags)
+        command = [str(self.install / exe), *args]
+        if exe == "etlded.exe":
+            # ET redraws its Win32 console on every print. Redirected handles can crash
+            # WriteConsoleOutput. Keep the hidden console and use ET's own etconsole.log.
+            child = subprocess.Popen(command, cwd=self.install, creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            with (self.state_dir / (label + ".log")).open("ab") as log:
+                child = subprocess.Popen(command, cwd=self.install, stdin=subprocess.DEVNULL,
+                                         stdout=log, stderr=subprocess.STDOUT)
         print(f"{label} started pid={child.pid}", flush=True)
         return child
 

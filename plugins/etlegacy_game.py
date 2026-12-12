@@ -10,8 +10,15 @@ import time
 
 import httpx
 
+from core.game_events import make_event, speech_event, urgency_rank
 from core.plugins import StudioPlugin
+from modules.combat_tracker import TRIGGER_ORDER, CombatResult, CombatTracker, Obituary
 from modules.decision_engine import ChoiceQuestion, run_typed_decision
+from modules.et_means_of_death import describe as describe_death
+from modules.et_voice import (
+    CALLOUT_AMMO, CALLOUT_LABELS, CALLOUT_MEDIC, SpeechIntent, VoiceGate,
+    classify_announce, classify_voice, eligible_callouts, refusal_reason,
+)
 from modules.etlegacy_game import (EtLegacyGame, GameActionResult, PLAYSTYLES, coarse_sector, objective_label,
                                    obs_output_live)
 from modules.fish_tts_stream import FISH_FREE_MODELS
@@ -57,7 +64,10 @@ _UNSUPPORTED_GRENADE_DETAIL = (
     "and has no EVENT.WEAPON_FIRE completion callback."
 )
 _STOPWORDS = frozenset({"the", "a", "an", "to", "for", "of", "on", "next", "spawn", "switch"})
-_TIME_SENSITIVE_EVENTS = frozenset({"died", "elimination", "respawned", "goal_blocked"})
+_TIME_SENSITIVE_EVENTS = frozenset({"died", "elimination", "survived", "respawned", "goal_blocked"})
+SOURCE_ID = "etlegacy"          # core.game_events source id for every event this integration emits
+# Combat triggers that should reach her next (urgency "high"); any other trigger is "medium".
+_HIGH_URGENCY_TRIGGERS = frozenset({"nemesis", "revenge_kill", "self_kill", "teamkilled", "multi_kill", "notable_cause"})
 _EVENT_PRIORITY: dict[str, int] = {
     "round_result": 6,
     "map_changed": 5,
@@ -68,10 +78,14 @@ _EVENT_PRIORITY: dict[str, int] = {
     "goal_started": 3,
     "goal_planned": 2,
     "goal_unavailable": 2,
+    "action_refused": 2,
+    "speech": 2,
+    "callout": 1,
     "current_match": 1,
     "quiet_beat": 0,          # dead-air filler: any real event replaces it in the single-slot queue
     "died": 2,
     "elimination": 2,
+    "survived": 2,
     "respawned": 1,
     "goal_blocked": 1,
 }
@@ -93,8 +107,9 @@ _PRIMARY_OBJ_PREFIXES = ("BUILD_", "PLANT_", "ESCORT_", "FLAG_", "CAPPOINT_", "C
 _SUPPORT_FIRE_PREFIXES = ("MOUNT_", "MOUNTMG42_", "MOBILEMG42_", "REPAIRMG42_", "AIRSTRIKE_",
                           "MOBILEMORTAR_", "MORTAR_", "SMOKEBOMB_", "SATCHEL_", "ARTILLERY_")
 _HIGH_VALUE_OPPORTUNITY_PREFIXES = (
-    *_PRIMARY_OBJ_PREFIXES, *_SUPPORT_FIRE_PREFIXES, "DETOUR_", "ROLE_",
+    *_PRIMARY_OBJ_PREFIXES, *_SUPPORT_FIRE_PREFIXES, "DETOUR_", "ROLE_", "CALLOUT_",
 )
+_REFUSAL_DEDUPE_SEC = 15.0
 
 
 def evaluate_entertain_audience(obs_live: bool | None, twitch_status: dict | None, *,
@@ -202,6 +217,8 @@ def select_decision_candidates(options: dict[str, str], state: dict, tactical: d
             return (1 if urgent_native_deaths else 3), goal_id
         if goal_id == "MOUNT_tank" or goal_id.startswith(_SUPPORT_FIRE_PREFIXES):
             return (2 if route_danger else 3), goal_id
+        if goal_id.startswith("CALLOUT_"):
+            return 2, goal_id
         if goal_id.startswith("ROLE_"):
             if (goal_id == "ROLE_Engineer" and eng_needed) or (goal_id == "ROLE_Medic" and med_needed):
                 return 2, goal_id
@@ -247,6 +264,112 @@ def _sanitized_public_facts(match: dict, live: bool | None, channel: str) -> dic
     return out
 
 
+def _seq_id(item: dict) -> tuple[str, int | None, int] | None:
+    seq = item.get("seq")
+    if isinstance(seq, int) and not isinstance(seq, bool):
+        boot = item.get("boot")
+        boot_id = boot if isinstance(boot, int) and not isinstance(boot, bool) else None
+        return ("seq", boot_id, seq)
+    return None
+
+
+def _combat_key(item: dict) -> tuple:
+    """Lossless dedup key for one combat record: (boot, seq) id, or slot-based fallback."""
+    sid = _seq_id(item)
+    if sid is not None:
+        return sid
+    return (
+        "slot",
+        int(item.get("match_time_ms") or 0),
+        str(item.get("event") or ""),
+        item.get("victim_slot"),
+        item.get("killer_slot"),
+        item.get("cause_code"),
+        str(item.get("victim") or ""),
+        str(item.get("killer") or ""),
+    )
+
+
+def _voice_key(item: dict) -> tuple:
+    sid = _seq_id(item)
+    if sid is not None:
+        return sid
+    return (
+        "fallback",
+        int(item.get("match_time_ms") or 0),
+        item.get("slot"),
+        str(item.get("speaker") or ""),
+        str(item.get("macro") or ""),
+        str(item.get("text") or ""),
+    )
+
+
+def _announce_key(item: dict) -> tuple:
+    sid = _seq_id(item)
+    if sid is not None:
+        return sid
+    return (
+        "fallback",
+        int(item.get("match_time_ms") or 0),
+        str(item.get("kind") or ""),
+        str(item.get("text") or ""),
+    )
+
+
+def _seen_sort_key(key: tuple) -> tuple:
+    if key and key[0] == "seq" and len(key) >= 3 and isinstance(key[2], int):
+        boot = key[1] if isinstance(key[1], int) else 0
+        return (1, boot, key[2], "")
+    ts = key[1] if len(key) >= 2 and isinstance(key[1], int) else 0
+    return (0, 0, ts, repr(key))
+
+
+def _trim_seen(seen: set[tuple], *, max_size: int = 128, keep: int = 64) -> set[tuple]:
+    if len(seen) <= max_size:
+        return seen
+    return set(sorted(seen, key=_seen_sort_key)[-keep:])
+
+
+def _is_friendly_fire_kill(item: dict) -> bool:
+    """True when Hikari eliminated a teammate (classified by teams independently of names)."""
+    if item.get("event") == "died":
+        return False
+    kt, vt = item.get("killer_team"), item.get("victim_team")
+    return bool(kt and vt and kt == vt)
+
+
+def _trigger_rank(trigger: str | None) -> int:
+    return TRIGGER_ORDER.index(trigger) if trigger in TRIGGER_ORDER else len(TRIGGER_ORDER)
+
+
+def _combat_urgency(triggers: tuple[str, ...]) -> str:
+    if _HIGH_URGENCY_TRIGGERS.intersection(triggers):
+        return "high"
+    return "medium" if triggers else "low"
+
+
+def _combat_facts(item: dict, triggers: tuple[str, ...], bits: dict) -> dict:
+    """Public narration facts for one obituary: plain cause, display names, trigger and tallies only.
+    The MOD number, client slots and positions never leave the integration."""
+    out: dict = {}
+    cause = describe_death(item.get("cause_code")).cause
+    if cause != "unknown":
+        out["cause"] = cause
+    for side in ("killer", "victim"):
+        name = item.get(side)
+        if isinstance(name, str) and name.strip():
+            out[side] = name.strip()
+    if triggers:
+        out["trigger"] = triggers[0]
+    out["bits"] = dict(bits)
+    return out
+
+
+def _role_token(name: str) -> str:
+    """Normalize a class name so that Field Ops, FieldOps and ROLE_FieldOps compare equal."""
+    return re.sub(r"[^a-z]", "", str(name or "").lower().removeprefix("role_"))
+
+
 class EtLegacyGamePlugin(StudioPlugin):
     id = "etlegacy_game"
     name = "ET: Legacy Game"
@@ -259,6 +382,18 @@ class EtLegacyGamePlugin(StudioPlugin):
     _style_sent_at = float("-inf")
     _last_entertain_emit = 0.0    # monotonic time an Auto Yapper cue (event or quiet beat) was last queued
     _quiet_anchor = 0.0           # quiet beats count dead air from here (start / map change / any cue)
+    _combat: CombatTracker | None = None   # generic kill tally for narration facts (see _tracker())
+    _role_note: dict | None = None         # the last role switch she queued and why it was notable, if it was
+    _voice_gate: VoiceGate | None = None   # rate-limit + dedupe for incoming voice/announcer speech
+    _callout_at: dict[str, float] | None = None
+    _last_refusal_emit: tuple[str, str, float] | None = None
+    _seen_voice: set[tuple] | None = None
+    _seen_announces: set[tuple] | None = None
+    _last_action_ack: dict | None = None
+    _last_round_seed: int | None = None
+    _last_match_time_ms: int | None = None
+    _last_health_sample_ms: int | None = None
+    _last_reset_snap_id: int | None = None
     default_settings = {
         "controller": "observe",
         "gameModel": "",
@@ -296,8 +431,18 @@ class EtLegacyGamePlugin(StudioPlugin):
         self.last_state = None
         self.selected = None
         self._prev_match = {}
-        self._seen_combat: set[tuple[int, str]] = set()
-        self._seen_tactical_combat: set[tuple[int, str]] = set()
+        self._seen_combat: set[tuple] = set()   # see _combat_key
+        self._seen_tactical_combat: set[tuple] = set()
+        self._seen_voice: set[tuple] = set()
+        self._seen_announces: set[tuple] = set()
+        self._voice_gate = VoiceGate()
+        self._callout_at = {}
+        self._last_refusal_emit = None
+        self._last_round_seed = None
+        self._last_health_sample_ms = None
+        self._last_reset_snap_id = None
+        self._combat = CombatTracker()
+        self._role_note = None
         self._death_log: list[dict] = []
         self._elim_log: list[float] = []
         self._tracked_goal: str | None = None
@@ -447,20 +592,63 @@ class EtLegacyGamePlugin(StudioPlugin):
             self._operator_narrator = "auto"
             self._reset_tactical_state()
 
-    def _reset_tactical_state(self) -> None:
-        self._seen_tactical_combat.clear()
-        self._death_log.clear()
-        self._elim_log.clear()
+    def _reset_tactical_state(self, *, clear_speech: bool = True) -> None:
+        if hasattr(self, "_seen_tactical_combat"):
+            self._seen_tactical_combat.clear()
+        if hasattr(self, "_seen_combat") and self._seen_combat is not None:
+            self._seen_combat.clear()
+        self._role_note = None
+        if clear_speech:
+            self._seen_voice_set().clear()
+            self._seen_announces_set().clear()
+            self._gate().reset()
+            self._callouts_map().clear()
+            self._last_refusal_emit = None
+        self._tracker().reset()   # new map or round: combat triggers and tallies start over
+        if hasattr(self, "_death_log"):
+            self._death_log.clear()
+        if hasattr(self, "_elim_log"):
+            self._elim_log.clear()
         self._tracked_goal = None
         self._goal_since = 0.0
         self._tracked_sector = None
         self._sector_since = 0.0
         self._last_match_time_ms = None
+        self._last_health_sample_ms = None
         self._last_decision_meta = None
         self.last_state = None
-        self._detour_outcomes.clear()
+        if hasattr(self, "_detour_outcomes"):
+            self._detour_outcomes.clear()
         self._last_action_ack = None
         self._mood_why = ""
+
+    def _round_boundary(self, prev: dict, curr: dict) -> tuple[bool, bool, bool]:
+        """Return (map_changed, confirmed_round_reset, fallback_timer_reset).
+
+        `round_seed` is the primary same-map boundary; when present and unchanged, a mid-round
+        `round_seconds_left` increase (e.g. time bonus) is NOT a round reset. When `round_seed` is
+        absent (legacy telemetry), a countdown jump resets combat/tactical state without wiping
+        speech dedupe (since the log still contains the earlier voice/announce lines).
+        """
+        map_changed = bool(prev and prev.get("map_id") and curr.get("map_id") and prev["map_id"] != curr["map_id"])
+        prev_seed = prev.get("round_seed") if isinstance(prev.get("round_seed"), int) else self._last_round_seed
+        curr_seed = curr.get("round_seed") if isinstance(curr.get("round_seed"), int) else None
+        seed_changed = prev_seed is not None and curr_seed is not None and curr_seed != prev_seed
+        curr_ms = curr.get("match_time_ms")
+        prev_ms = prev.get("match_time_ms") if isinstance(prev.get("match_time_ms"), int) else self._last_match_time_ms
+        clock_went_back = isinstance(curr_ms, int) and isinstance(prev_ms, int) and curr_ms < prev_ms
+        confirmed_reset = seed_changed or clock_went_back
+        no_seed = prev_seed is None or curr_seed is None
+        fallback_timer = (
+            not map_changed
+            and not confirmed_reset
+            and no_seed
+            and bool(prev)
+            and isinstance(prev.get("round_seconds_left"), (int, float))
+            and isinstance(curr.get("round_seconds_left"), (int, float))
+            and curr["round_seconds_left"] > prev["round_seconds_left"] + 15
+        )
+        return map_changed, confirmed_reset, fallback_timer
 
     async def fresh_context(self, ctx, data):
         match = self.match
@@ -734,7 +922,7 @@ class EtLegacyGamePlugin(StudioPlugin):
 
     def _emit_entertain_event(self, kind: str, status: str, match: dict, *,
                               detail: dict | None = None, ambiguous: bool = False,
-                              goal_id: str | None = None) -> None:
+                              goal_id: str | None = None, speak: str = "maybe", urgency: str = "low") -> None:
         if not self._narrator_enabled():
             return
         if match.get("game_state") not in (None, "Playing"):
@@ -754,22 +942,133 @@ class EtLegacyGamePlugin(StudioPlugin):
             **(detail or {}),
         }
         ttl_sec = 14.0 if time_sensitive else 60.0
-        self._last_entertain_emit = time.monotonic()
-        enqueue({
-            "kind": kind,
-            "status": status,
-            "priority": _EVENT_PRIORITY.get(kind, 1),
-            "facts": facts,
-            "public_context": self.context(self.studio, {}),
-            "expires_at": time.monotonic() + ttl_sec,
-            "min_interval_sec": int(self.settings.get("entertainMinIntervalSec", 38)),
-            "fish_model": str(self.settings.get("commentaryFishModel") or "").strip(),
-            "audience_check": self.audience_allowed,
-            "state_check": self._make_state_check(kind, match, goal_id),
-            "vision_enabled": bool(self.settings.get("gameVisionEnabled", False)),
-            "ambiguous": bool(ambiguous),
-            "time_sensitive": time_sensitive,
-        })
+        if speak != "silent":     # a silent record is not a spoken cue: dead air keeps counting
+            self._last_entertain_emit = time.monotonic()
+        enqueue(make_event(
+            kind, source=SOURCE_ID, facts=facts, speak=speak, urgency=urgency,
+            priority=_EVENT_PRIORITY.get(kind, 1),
+            status=status,
+            public_context=self.context(self.studio, {}),
+            expires_at=time.monotonic() + ttl_sec,
+            min_interval_sec=int(self.settings.get("entertainMinIntervalSec", 38)),
+            fish_model=str(self.settings.get("commentaryFishModel") or "").strip(),
+            audience_check=self.audience_allowed,
+            state_check=self._make_state_check(kind, match, goal_id),
+            vision_enabled=bool(self.settings.get("gameVisionEnabled", False)),
+            ambiguous=bool(ambiguous),
+            time_sensitive=time_sensitive,
+        ))
+
+    def _emit_speech_event(self, intent: SpeechIntent, match: dict) -> bool:
+        """Emit one kind='speech' contract event (with expires_at) for an in-game voice or announcer line."""
+        if not self._narrator_enabled():
+            return False
+        allowed_states = (None, "Playing", "Intermission") if intent.allow_intermission else (None, "Playing")
+        if match.get("game_state") not in allowed_states:
+            return False
+        if not self.audience_allowed():
+            return False
+        enqueue = getattr(self.studio, "enqueue_commentary", None)
+        if not callable(enqueue):
+            return False
+        event_map = str(match.get("map_id") or "").strip().lower()
+        if intent.allow_intermission:
+            def _state_ok() -> bool:
+                curr = self.match
+                if not curr:
+                    return True
+                curr_map = str(curr.get("map_id") or "").strip().lower()
+                return not (event_map and curr_map and curr_map != event_map)
+            state_check = _state_ok
+        else:
+            state_check = self._make_state_check("speech", match, None)
+        now = time.monotonic()
+        if intent.reply != "never":
+            self._last_entertain_emit = now
+        event = speech_event(
+            source=SOURCE_ID,
+            speaker=intent.speaker,
+            text=intent.text,
+            reply=intent.reply,
+            urgency=intent.urgency,
+            priority=intent.priority,
+            status="heard",
+            public_context=self.context(self.studio, {}),
+            expires_at=now + 45.0,
+            min_interval_sec=int(self.settings.get("entertainMinIntervalSec", 38)),
+            fish_model=str(self.settings.get("commentaryFishModel") or "").strip(),
+            audience_check=self.audience_allowed,
+            state_check=state_check,
+            vision_enabled=False,
+            ambiguous=False,
+            time_sensitive=False,
+        )
+        return bool(enqueue(event))
+
+    def _emit_refusal_event(self, goal: str, code: str | None, match: dict, *,
+                            options: dict[str, str] | None = None, now: float | None = None) -> None:
+        """Surface why the game or Omni-Bot refused her chosen action in plain language (no raw codes)."""
+        ts = time.monotonic() if now is None else now
+        raw_code = str(code or "").strip().lower()
+        prev = self._last_refusal_emit
+        if prev is not None and prev[0] == goal and prev[1] == raw_code and ts - prev[2] < _REFUSAL_DEDUPE_SEC:
+            return
+        self._last_refusal_emit = (goal, raw_code, ts)
+        label = objective_label(goal, options)
+        plain = refusal_reason(raw_code, objective=label)
+        self._emit_entertain_event(
+            "action_refused", "refused", match,
+            detail={"objective": label, "refusal": plain},
+            speak="maybe", urgency="low",
+        )
+
+    def _refusal_for_goal(self, goal: str | None, label: str, *, fallback: str) -> str:
+        ack = self._last_action_ack
+        if isinstance(ack, dict) and goal and ack.get("goal") == goal and not ack.get("accepted"):
+            return refusal_reason(ack.get("reason"), objective=label)
+        return fallback
+
+    def _process_speech_events(self, curr: dict, *, now: float | None = None) -> None:
+        """Turn new telemetry voice/announcer lines into rate-limited, deduped speech events."""
+        announces = curr.get("recent_announces") or ()
+        voices = curr.get("recent_voice") or ()
+        if not announces and not voices:
+            return
+        ts = time.monotonic() if now is None else now
+        options = curr.get("options") or {}
+        curr_obj = objective_label(curr.get("current_goal"), options) if curr.get("current_goal") else None
+        plan_obj = objective_label(curr.get("preferred_goal"), options) if curr.get("preferred_goal") else None
+        gate = self._gate()
+        seen_announces = self._seen_announces_set()
+        seen_voice = self._seen_voice_set()
+
+        for item in announces:
+            key = _announce_key(item)
+            if key in seen_announces:
+                continue
+            seen_announces.add(key)
+            intent = classify_announce(item, current_objective=curr_obj, planned_objective=plan_obj)
+            if intent is not None and gate.allow(intent, ts):
+                self._emit_speech_event(intent, curr)
+        self._seen_announces = _trim_seen(seen_announces)
+
+        for item in voices:
+            key = _voice_key(item)
+            if key in seen_voice:
+                continue
+            seen_voice.add(key)
+            if item.get("self"):
+                # Sync callout cooldown when stock Omni-Bot goals make Hikari call for medic or ammo.
+                macro = str(item.get("macro") or "").strip().lower()
+                if macro == "medic":
+                    self._callouts_map()[CALLOUT_MEDIC] = ts
+                elif macro == "needammo":
+                    self._callouts_map()[CALLOUT_AMMO] = ts
+                continue
+            intent = classify_voice(item, player_team=curr.get("team"), player_class=curr.get("class"))
+            if intent is not None and gate.allow(intent, ts):
+                self._emit_speech_event(intent, curr)
+        self._seen_voice = _trim_seen(seen_voice)
 
     def _maybe_quiet_beat(self, now: float | None = None) -> bool:
         """Dead air: no Auto Yapper cue was queued and nothing was narrated for entertainQuietBeatSec (never less
@@ -806,6 +1105,7 @@ class EtLegacyGamePlugin(StudioPlugin):
             "kind": "quiet_beat",
             "status": "quiet",
             "priority": _EVENT_PRIORITY["quiet_beat"],
+            "cadence_sec": quiet,
             "facts": {"event": "quiet_beat"},
             "public_context": self.context(self.studio, {}),
             "expires_at": now + 30.0,
@@ -820,53 +1120,148 @@ class EtLegacyGamePlugin(StudioPlugin):
 
     def _detect_match_events(self, prev: dict, curr: dict) -> None:
         if not curr or not prev:
-            for item in curr.get("recent_combat") or ():
-                self._seen_combat.add((int(item.get("match_time_ms") or 0), str(item.get("event") or "")))
+            for item in (curr.get("combat_events") or curr.get("recent_combat") or ()):
+                self._seen_combat.add(_combat_key(item))
+            for item in curr.get("recent_announces") or ():
+                self._seen_announces_set().add(_announce_key(item))
+            for item in curr.get("recent_voice") or ():
+                self._seen_voice_set().add(_voice_key(item))
+            if isinstance(curr.get("round_seed"), int):
+                self._last_round_seed = curr["round_seed"]
+            samples = curr.get("health_samples") or ()
+            if samples:
+                self._last_health_sample_ms = max(int(s.get("match_time_ms") or 0) for s in samples)
+            elif isinstance(curr.get("health_time_ms"), int):
+                self._last_health_sample_ms = curr["health_time_ms"]
             return
-        # 0) Map rotation reset
-        if prev.get("map_id") and curr.get("map_id") and prev["map_id"] != curr["map_id"]:
-            self._seen_combat.clear()
+        # 0) Map rotation and same-map round boundary reset (synchronized tally + dedupe + pending role)
+        map_changed, confirmed_reset, fallback_timer = self._round_boundary(prev, curr)
+        if map_changed:
+            if self._last_reset_snap_id != id(curr):
+                self._reset_tactical_state(clear_speech=True)
+                self._last_reset_snap_id = id(curr)
+            if isinstance(curr.get("round_seed"), int):
+                self._last_round_seed = curr["round_seed"]
             self._viewer_votes.clear()
             self.selected = None
             self.last_state = None
-            self._emit_entertain_event("map_changed", "confirmed", curr, detail={"map": curr.get("map", "")})
+            self._emit_entertain_event("map_changed", "confirmed", curr,
+                                       detail={"map": curr.get("map", ""), "reset_bits": True})
             return
-        # 1) Confirmed class change from Lua sess.playerType
+        if (confirmed_reset or fallback_timer) and self._last_reset_snap_id != id(curr):
+            self._reset_tactical_state(clear_speech=confirmed_reset)
+            self._last_reset_snap_id = id(curr)
+        if isinstance(curr.get("round_seed"), int):
+            self._last_round_seed = curr["round_seed"]
+        # 0b) In-game announcer lines and player/bot voice chats
+        self._process_speech_events(curr)
+        # 1) Confirmed class change from Lua sess.playerType (does not defer combat on the same tick)
+        role_emitted = False
         if prev.get("class") and curr.get("class") and prev["class"] != curr["class"]:
+            reason = self._role_reason(curr["class"], consume=True)
             self._emit_entertain_event(
                 "class_changed", "confirmed", curr,
-                detail={"from_class": prev["class"], "to_class": curr["class"]},
+                detail={"from_class": prev["class"], "to_class": curr["class"], **({"reason": reason} if reason else {})},
+                speak="maybe" if reason else "silent",
             )
-            return
+            role_emitted = True
         # 2) Role latched in limbo (still queued for respawn, not active class yet)
-        if curr.get("latched_role") and curr.get("latched_role") != prev.get("latched_role"):
+        elif curr.get("latched_role") and curr.get("latched_role") != prev.get("latched_role"):
+            reason = self._role_reason(curr["latched_role"])
             self._emit_entertain_event(
                 "role_latched", "queued", curr,
-                detail={"target_class": curr["latched_role"]},
+                detail={"target_class": curr["latched_role"], **({"reason": reason} if reason else {})},
+                speak="maybe" if reason else "silent",
             )
-            return
-        # 3) Significant combat (newest deduplicated combat entry, without raw MOD codes)
-        newest_combat = None
-        for item in curr.get("recent_combat") or ():
-            key = (int(item.get("match_time_ms") or 0), str(item.get("event") or ""))
+            role_emitted = True
+        # 3) Significant combat: consume every new combat record (independent of role changes and the
+        #    6-item display buffer), filter non-combat bookkeeping and friendly-fire kills, interleave
+        #    ordered health samples and combat events by timestamp, nudge mood per combat event in order,
+        #    and rank eligible cues across the whole batch. Never raw MOD codes.
+        fresh = []
+        for item in (curr.get("combat_events") or curr.get("recent_combat") or ()):
+            key = _combat_key(item)
             if key not in self._seen_combat:
                 self._seen_combat.add(key)
-                newest_combat = str(item.get("event") or "")
-        if len(self._seen_combat) > 64:
-            self._seen_combat = set(sorted(self._seen_combat)[-32:])
-        if newest_combat:
-            kind = "died" if newest_combat == "died" else "elimination"
-            if kind == "died":
-                tac = self._build_tactical_context(curr, dict(curr.get("options") or {}), time.monotonic())
-                spot = tac.get("repeated_death_sector") or tac.get("approximate_death_sector") or {}
-                deaths = int(spot.get("deaths") or 0) if isinstance(spot, dict) else 0
-                if deaths >= 2:
-                    self._nudge_mood("angry", 2.0, f"died {deaths} times in the same spot")
-                else:
-                    self._nudge_mood("pout", 1.0, "just died")
+                fresh.append(item)
+        self._seen_combat = _trim_seen(self._seen_combat)
+        eligible_combat = [
+            item for item in fresh
+            if describe_death(item.get("cause_code")).fight and not _is_friendly_fire_kill(item)
+        ]
+
+        raw_samples = curr.get("health_samples")
+        pending_samples: list[dict] = []
+        if isinstance(raw_samples, list) and raw_samples:
+            for sample in raw_samples:
+                if not isinstance(sample, dict):
+                    continue
+                s_ms = sample.get("match_time_ms")
+                if not isinstance(s_ms, (int, float)):
+                    continue
+                if self._last_health_sample_ms is None or int(s_ms) > self._last_health_sample_ms:
+                    pending_samples.append(sample)
+        else:
+            health_ms = curr.get("health_time_ms") if curr.get("health_time_ms") is not None else curr.get("match_time_ms")
+            if isinstance(health_ms, (int, float)):
+                pending_samples.append({
+                    "match_time_ms": health_ms,
+                    "health": curr.get("health"),
+                    "alive": curr.get("alive"),
+                })
+
+        timeline: list[tuple[float, int, int, str, dict]] = []
+        for idx, sample in enumerate(pending_samples):
+            timeline.append((float(sample["match_time_ms"]), 0, idx, "health", sample))
+        for idx, item in enumerate(eligible_combat):
+            c_ms = item.get("match_time_ms")
+            ts_val = float(c_ms) if isinstance(c_ms, (int, float)) else float("inf")
+            timeline.append((ts_val, 1, idx, "combat", item))
+        timeline.sort(key=lambda row: (row[0], row[1], row[2]))
+
+        scored_by_idx: dict[int, tuple[dict, CombatResult]] = {}
+        clutch = CombatResult((), self._tracker().bits())
+        for _ts, _kind_ord, idx, entry_type, payload in timeline:
+            if entry_type == "health":
+                s_ms = payload["match_time_ms"]
+                res = self._tracker().sample_health(
+                    payload.get("health"),
+                    s_ms / 1000 if isinstance(s_ms, (int, float)) else None,
+                    alive=payload.get("alive"),
+                )
+                if isinstance(s_ms, int) and (self._last_health_sample_ms is None or s_ms > self._last_health_sample_ms):
+                    self._last_health_sample_ms = s_ms
+                if res.triggers:
+                    clutch = res
             else:
-                self._nudge_mood("excited", 1.0, "got a kill")
-            self._emit_entertain_event(kind, "confirmed", curr, detail={"combat": newest_combat}, ambiguous=(kind == "died"))
+                scored_by_idx[idx] = (payload, self._record_obituary(payload))
+
+        scored = [scored_by_idx[i] for i in range(len(eligible_combat)) if i in scored_by_idx]
+        if scored:
+            for entry, res in scored:
+                entry_kind = "died" if entry.get("event") == "died" else "elimination"
+                self._nudge_combat_mood(entry_kind, res.triggers, entry, curr)
+
+            def _batch_rank(idx_pair: tuple[int, tuple[dict, CombatResult]]) -> tuple[int, int, int]:
+                idx, (entry, res) = idx_pair
+                entry_kind = "died" if entry.get("event") == "died" else "elimination"
+                entry_triggers = res.triggers or (clutch.triggers if entry_kind == "elimination" else ())
+                top = entry_triggers[0] if entry_triggers else None
+                return (urgency_rank(_combat_urgency(entry_triggers)), -_trigger_rank(top), idx)
+
+            _best_idx, (item, result) = max(enumerate(scored), key=_batch_rank)
+            kind = "died" if item.get("event") == "died" else "elimination"
+            triggers = result.triggers or (clutch.triggers if kind == "elimination" else ())
+            detail = {"combat": str(item.get("event") or ""), **_combat_facts(item, triggers, self._tracker().bits())}
+            self._emit_entertain_event(kind, "confirmed", curr, detail=detail, ambiguous=(kind == "died"),
+                                       urgency=_combat_urgency(triggers))
+            return
+        if clutch.triggers:
+            self._emit_entertain_event("survived", "confirmed", curr,
+                                       detail={"trigger": clutch.trigger, "bits": clutch.bits},
+                                       urgency=_combat_urgency(clutch.triggers))
+            return
+        if role_emitted:
             return
         # 4) Respawned back into action
         if prev.get("alive") is False and curr.get("alive") is True:
@@ -878,8 +1273,10 @@ class EtLegacyGamePlugin(StudioPlugin):
         prev_opts = prev.get("options") or {}
         curr_opts = curr.get("options") or {}
         if prev_goal and prev_goal in prev_opts and prev_goal not in curr_opts and curr.get("alive"):
+            prev_label = objective_label(prev_goal, prev_opts)
             detail = {
-                "previous_objective": objective_label(prev_goal, prev_opts),
+                "previous_objective": prev_label,
+                "refusal": self._refusal_for_goal(prev_goal, prev_label, fallback=f"{prev_label} is no longer available"),
                 "note": "objective is no longer in the available list (do not claim it was completed unless directly confirmed)",
             }
             if curr_goal and curr_goal != prev_goal:
@@ -900,11 +1297,100 @@ class EtLegacyGamePlugin(StudioPlugin):
             return
         # 7) Planned objective blocked / dropped before starting
         if prev.get("preferred_goal") and not curr.get("preferred_goal") and curr_goal != prev.get("preferred_goal") and curr.get("alive"):
+            blocked_goal = prev.get("preferred_goal")
+            blocked_label = objective_label(blocked_goal, prev_opts)
             self._emit_entertain_event(
                 "goal_blocked", "blocked", curr,
-                detail={"objective": objective_label(prev.get("preferred_goal"), prev_opts)},
+                detail={
+                    "objective": blocked_label,
+                    "refusal": self._refusal_for_goal(blocked_goal, blocked_label, fallback=f"couldn't start {blocked_label} right now"),
+                },
                 ambiguous=True,
             )
+
+    def _tracker(self) -> CombatTracker:
+        if self._combat is None:
+            self._combat = CombatTracker()
+        return self._combat
+
+    def _gate(self) -> VoiceGate:
+        if self._voice_gate is None:
+            self._voice_gate = VoiceGate()
+        return self._voice_gate
+
+    def _callouts_map(self) -> dict[str, float]:
+        if self._callout_at is None:
+            self._callout_at = {}
+        return self._callout_at
+
+    def _seen_voice_set(self) -> set[tuple]:
+        if self._seen_voice is None:
+            self._seen_voice = set()
+        return self._seen_voice
+
+    def _seen_announces_set(self) -> set[tuple]:
+        if self._seen_announces is None:
+            self._seen_announces = set()
+        return self._seen_announces
+
+    def _record_obituary(self, item: dict) -> CombatResult:
+        """One combat entry -> the generic tracker. Engine bookkeeping deaths (team switch) count nothing."""
+        tracker = self._tracker()
+        cause = describe_death(item.get("cause_code"))
+        if not cause.fight:
+            return CombatResult((), tracker.bits())
+        died = item.get("event") == "died"
+        ms = item.get("match_time_ms")
+        return tracker.record(Obituary(
+            cause=cause.cause, cause_category=cause.category,
+            killer=item.get("killer"), victim=item.get("victim"),
+            killer_team=item.get("killer_team"), victim_team=item.get("victim_team"),
+            timestamp=ms / 1000 if isinstance(ms, (int, float)) and ms > 0 else None,
+            killer_is_player=not died or bool(item.get("self_inflicted")), victim_is_player=died,
+            by_world=item.get("by_world"),
+            notable=cause.notable, repeats=cause.repeats))
+
+    def _nudge_combat_mood(self, kind: str, triggers: tuple[str, ...], item: dict, match: dict) -> None:
+        """Big combat moments move her mood harder than an ordinary death or kill."""
+        cause = describe_death(item.get("cause_code"))
+        if kind == "died":
+            if "self_kill" in triggers:
+                self._nudge_mood("nervous", 2.0, "she took herself out")
+            elif "nemesis" in triggers:
+                self._nudge_mood("angry", 3.0, "the same opponent keeps killing her")
+            elif "notable_cause" in triggers and cause.category == "fire":
+                self._nudge_mood("angry", 3.0, f"got roasted by a {cause.cause}")
+            else:
+                tac = self._build_tactical_context(match, dict(match.get("options") or {}), time.monotonic())
+                spot = tac.get("repeated_death_sector") or tac.get("approximate_death_sector") or {}
+                deaths = int(spot.get("deaths") or 0) if isinstance(spot, dict) else 0
+                if deaths >= 2:
+                    self._nudge_mood("angry", 2.0, f"died {deaths} times in the same spot")
+                else:
+                    self._nudge_mood("pout", 1.0, "just died")
+        elif "revenge_kill" in triggers:
+            self._nudge_mood("smug", 3.0, "got revenge on her nemesis")
+        else:
+            self._nudge_mood("excited", 1.0, "got a kill")
+
+    def _note_role_request(self, target_class: str, *, viewer: bool, controller: str | None) -> str | None:
+        """Remember why she queued a role switch; returns the reason when it is worth narrating."""
+        reason = None
+        if viewer:
+            reason = "viewers asked for it"
+        elif (controller == "decider" and self.settings.get("playstyle", "auto") not in PLAYSTYLES
+              and self._mood_style != "normal"):
+            reason = f"her mood has her playing {self._mood_style}"
+        self._role_note = {"target": _role_token(target_class), "reason": reason}
+        return reason
+
+    def _role_reason(self, class_name: str, *, consume: bool = False) -> str | None:
+        note = self._role_note
+        if not note or note.get("target") != _role_token(class_name):
+            return None
+        if consume:
+            self._role_note = None
+        return note.get("reason")
 
     def _record_tactical_telemetry(self, prev: dict, curr: dict, now: float) -> None:
         """Track bounded, verified tactical history from real Lua/GM snapshots (Decider-only)."""
@@ -912,33 +1398,27 @@ class EtLegacyGamePlugin(StudioPlugin):
             return
         curr_ms = curr.get("match_time_ms")
         if not isinstance(curr_ms, int):
-            combat_ms = [int(i.get("match_time_ms") or 0) for i in (curr.get("recent_combat") or ()) if i.get("match_time_ms")]
+            combat_ms = [int(i.get("match_time_ms") or 0) for i in (curr.get("combat_events") or curr.get("recent_combat") or ()) if i.get("match_time_ms")]
             curr_ms = max(combat_ms) if combat_ms else None
-        map_changed = bool(prev and prev.get("map_id") and curr.get("map_id") and prev["map_id"] != curr["map_id"])
-        clock_went_back = (
-            isinstance(curr_ms, int)
-            and self._last_match_time_ms is not None
-            and curr_ms < self._last_match_time_ms
-        )
-        round_reset = (
-            bool(prev)
-            and isinstance(prev.get("round_seconds_left"), (int, float))
-            and isinstance(curr.get("round_seconds_left"), (int, float))
-            and curr["round_seconds_left"] > prev["round_seconds_left"] + 15
-        )
-        if map_changed or clock_went_back or round_reset:
-            self._reset_tactical_state()
+        map_changed, confirmed_reset, fallback_timer = self._round_boundary(prev, curr)
+        if map_changed or confirmed_reset or fallback_timer:
+            self._reset_tactical_state(clear_speech=(map_changed or confirmed_reset))
+            self._last_reset_snap_id = id(curr)
             self._decision_epoch += 1
+        if isinstance(curr.get("round_seed"), int):
+            self._last_round_seed = curr["round_seed"]
         if isinstance(curr_ms, int):
             self._last_match_time_ms = curr_ms
-        for item in curr.get("recent_combat") or ():
-            key = (int(item.get("match_time_ms") or 0), str(item.get("event") or ""))
+        for item in (curr.get("combat_events") or curr.get("recent_combat") or ()):
+            key = _combat_key(item)
             if key in self._seen_tactical_combat:
                 continue
             self._seen_tactical_combat.add(key)
+            if not describe_death(item.get("cause_code")).fight or _is_friendly_fire_kill(item):
+                continue
             sec_ago = max(0.0, float(item.get("seconds_ago") or 0.0))
             when = max(0.0, now - sec_ago)
-            if key[1] == "died":
+            if item.get("event") == "died":
                 # Sampled coordinates are approximate only: never use stale (>8s) or post-respawn positions.
                 approx_sector = None
                 if sec_ago <= 8.0:
@@ -951,10 +1431,9 @@ class EtLegacyGamePlugin(StudioPlugin):
                     "approx_sector": approx_sector,
                     "goal": prev.get("current_goal") or curr.get("current_goal"),
                 })
-            elif key[1]:
+            elif item.get("event"):
                 self._elim_log.append(when)
-        if len(self._seen_tactical_combat) > 64:
-            self._seen_tactical_combat = set(sorted(self._seen_tactical_combat)[-32:])
+        self._seen_tactical_combat = _trim_seen(self._seen_tactical_combat)
         self._death_log = [d for d in self._death_log if now - d["at"] <= 120.0][-12:]
         self._elim_log = [t for t in self._elim_log if now - t <= 90.0][-16:]
 
@@ -1138,8 +1617,10 @@ class EtLegacyGamePlugin(StudioPlugin):
         detour = snap.get("detour")
         if isinstance(detour, dict) and detour.get("status") == "active":
             return False, None, {}, {}
+        legal_callouts = eligible_callouts(snap, now, self._callouts_map())
         if snap.get("alive"):
-            pool = dict(options)
+            # Only offer CALLOUT_* ids the adapter actually advertised in `options`, narrowed by cooldown/eligibility.
+            pool = {k: v for k, v in options.items() if not k.startswith("CALLOUT_") or k in legal_callouts}
         elif not snap.get("pending_role") and not snap.get("latched_role"):
             pool = {k: v for k, v in options.items() if k.startswith("ROLE_")}
         else:
@@ -1190,6 +1671,9 @@ class EtLegacyGamePlugin(StudioPlugin):
                        "demolition, Medic when teammates need help, and Field Ops for ammo and eligible fire support. "
                        "Keep a working class if there is no concrete benefit to changing. Choose stock if no change is useful. "
                        'Return JSON with exactly one key, "objective", and one listed objective ID.')
+        if any(str(k).startswith("CALLOUT_") for k in options):
+            instruction += (" If health or ammo is low and a CALLOUT_* option is listed, you may call a teammate "
+                            "for help.")
         if viewer_hint:
             instruction += (f" Chat's leading suggestion is {viewer_hint['suggested_objective']} "
                             f"({viewer_hint['label']}, {viewer_hint.get('votes', 1)} vote(s)). "
@@ -1202,6 +1686,9 @@ class EtLegacyGamePlugin(StudioPlugin):
             instruction += (" Hikari's mood and playstyle are in state.mood; let them color the choice: when she is "
                             "upset or wound up, avoid repeating the push that keeps failing; when she is happy and "
                             "hyped, press the main objective.")
+        if any(str(k).startswith("CALLOUT_") for k in options):
+            instruction += (" If health or ammo is low and a CALLOUT_* option is listed, you may call a teammate "
+                            "for help.")
         if viewer_hint:
             decision_state["viewer_hint"] = viewer_hint
         if controller == "decider":
@@ -1282,11 +1769,14 @@ class EtLegacyGamePlugin(StudioPlugin):
                 raise ValueError("Model returned an unknown objective")
             current = await asyncio.to_thread(self.game.snapshot)
             is_role = goal.startswith("ROLE_")
+            is_callout = goal.startswith("CALLOUT_")
+            live_callouts = eligible_callouts(current, time.monotonic(), self._callouts_map()) if is_callout else {}
             if (self.enabled and controller == self.settings.get("controller")
                     and current.get("map_id") == snap.get("map_id") and current.get("steering_ready")
                     and not (isinstance(current.get("detour"), dict) and current["detour"].get("status") == "active")
                     and (is_role or current.get("alive"))
-                    and (goal == "stock" or goal in current.get("options", {}))):
+                    and (goal == "stock" or (goal in current.get("options", {})
+                                             and (not is_callout or goal in live_callouts)))):
                 apply_ack = getattr(self.game, "apply_with_ack", None)
                 if callable(apply_ack):
                     ack = await asyncio.to_thread(apply_ack, goal, current.get("map_id"))
@@ -1296,17 +1786,31 @@ class EtLegacyGamePlugin(StudioPlugin):
                                            map_id=str(current.get("map_id") or ""))
                 self._last_action_ack = ack.to_dict()
                 if ack.accepted:
-                    self.selected = None if goal == "stock" else goal
+                    if not is_callout:
+                        self.selected = None if goal == "stock" else goal
                     self.last_state = key
                     detail = {}
                     if viewer_hint and viewer_hint.get("suggested_objective") == goal:
                         self._viewer_votes.consume(goal)
                         detail["viewer_votes"] = viewer_hint.get("votes", 1)
                     print(f"[Hikari Studio] ET objective accepted ({controller}): {goal}", flush=True)
-                    if is_role:
+                    if is_callout:
+                        self._callouts_map()[goal] = time.monotonic()
+                        self._emit_entertain_event(
+                            "callout", "confirmed", current,
+                            detail={
+                                "callout": "medic" if goal == CALLOUT_MEDIC else "ammo",
+                                "action": CALLOUT_LABELS.get(goal, "call for help"),
+                            },
+                            speak="maybe", urgency="low",
+                        )
+                    elif is_role:
+                        target = goal.removeprefix("ROLE_")
+                        reason = self._note_role_request(target, viewer="viewer_votes" in detail, controller=controller)
                         self._emit_entertain_event(
                             "role_queued", "queued", current,
-                            detail={**detail, "target_class": goal.removeprefix("ROLE_")},
+                            detail={**detail, "target_class": target, **({"reason": reason} if reason else {})},
+                            speak="maybe" if reason else "silent",
                         )
                     elif goal != "stock":
                         self._emit_entertain_event(
@@ -1316,6 +1820,8 @@ class EtLegacyGamePlugin(StudioPlugin):
                         )
                 else:
                     print(f"[Hikari Studio] ET objective refused ({controller}): {goal} reason={ack.reason}", flush=True)
+                    self._emit_refusal_event(goal, ack.reason, current,
+                                             options={**options, **(current.get("options") or {})})
         except asyncio.CancelledError:
             raise
         except (RuntimeError, ValueError, TimeoutError, OSError, httpx.HTTPError) as exc:
@@ -1325,10 +1831,11 @@ class EtLegacyGamePlugin(StudioPlugin):
         """Read-only legal inventory for private Studio operator controls (no raw coordinates or RCON exposure)."""
         m = snap if isinstance(snap, dict) else self.match
         opts = dict((m or {}).get("options") or {})
-        objectives = {k: str(v) for k, v in opts.items() if not k.startswith(("ROLE_", "DETOUR_", "AIRSTRIKE_"))}
+        objectives = {k: str(v) for k, v in opts.items() if not k.startswith(("ROLE_", "DETOUR_", "AIRSTRIKE_", "CALLOUT_"))}
         roles = {k: str(v) for k, v in opts.items() if k.startswith("ROLE_")}
         routes = {k: str(v) for k, v in opts.items() if k.startswith("DETOUR_")}
         airstrikes = {k: str(v) for k, v in opts.items() if k.startswith("AIRSTRIKE_")}
+        callouts = {k: str(v) for k, v in opts.items() if k.startswith("CALLOUT_")}
         return {
             "ok": True,
             "enabled": bool(self.enabled),
@@ -1346,6 +1853,7 @@ class EtLegacyGamePlugin(StudioPlugin):
                 "roles": roles,
                 "routes": routes,
                 "airstrikes": airstrikes,
+                "callouts": callouts,
             },
             "unsupported": {
                 "grenade": {"reason": "unsupported_grenade_binding", "detail": _UNSUPPORTED_GRENADE_DETAIL},
@@ -1396,7 +1904,7 @@ class EtLegacyGamePlugin(StudioPlugin):
                 return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": "airstrike_not_currently_legal"}, 409
             goal = tgt
         else:
-            if not tgt or tgt.startswith(("ROLE_", "DETOUR_", "AIRSTRIKE_")) or tgt not in options:
+            if not tgt or tgt.startswith(("ROLE_", "DETOUR_", "AIRSTRIKE_", "CALLOUT_")) or tgt not in options:
                 return {"ok": False, "accepted": False, "action": act, "target": tgt, "reason": "objective_not_currently_legal"}, 409
             goal = tgt
         apply_ack = getattr(self.game, "apply_with_ack", None)
@@ -1412,10 +1920,14 @@ class EtLegacyGamePlugin(StudioPlugin):
             self.selected = None if goal == "stock" else goal
             self._viewer_votes.clear()
             if goal.startswith("ROLE_"):
-                self._emit_entertain_event("role_queued", "queued", current, detail={"target_class": goal.removeprefix("ROLE_")})
+                self._note_role_request(goal.removeprefix("ROLE_"), viewer=False, controller=None)
+                self._emit_entertain_event("role_queued", "queued", current,
+                                           detail={"target_class": goal.removeprefix("ROLE_")}, speak="silent")
             elif goal != "stock":
                 self._emit_entertain_event("goal_planned", "planned", current,
                                            detail={"objective": objective_label(goal, options)}, goal_id=goal)
+        else:
+            self._emit_refusal_event(goal, ack.reason, current, options=options)
         return {
             "ok": ack.accepted, "accepted": ack.accepted, "action": act, "target": goal,
             "reason": ack.reason, "ack": ack.to_dict(), "inventory": self.operator_inventory(current)["inventory"],
