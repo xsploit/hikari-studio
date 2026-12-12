@@ -278,6 +278,123 @@ class ScheduleTests(unittest.TestCase):
         self.assertTrue((Path(expand("{repo}")) / "server.py").is_file())
 
 
+class GiveUpTests(unittest.TestCase):
+    def setUp(self):
+        self.t0 = utc_now()
+
+    def at(self, seconds):
+        return self.t0 + timedelta(seconds=seconds)
+
+    def test_ends_only_after_five_minutes_of_the_same_outage(self):
+        g = stream_scheduler.GiveUp({})
+        self.assertIsNone(g.observe(self.at(0), ["game"]))
+        self.assertIsNone(g.observe(self.at(299), ["game"]))
+        self.assertEqual(g.observe(self.at(300), ["game"]), "game still broken after 5 min")
+
+    def test_a_recovery_resets_the_clock(self):
+        g = stream_scheduler.GiveUp({"give_up_seconds": 60})
+        g.observe(self.at(0), ["game"])
+        self.assertIsNone(g.observe(self.at(50), []))
+        self.assertIsNone(g.observe(self.at(100), ["Hikari Studio"]))
+        self.assertIsNotNone(g.observe(self.at(161), ["Hikari Studio"]))
+
+    def test_every_problem_seen_during_the_outage_is_named(self):
+        g = stream_scheduler.GiveUp({"give_up_seconds": 10})
+        g.observe(self.at(0), ["game"])
+        self.assertEqual(g.observe(self.at(10), ["Hikari Studio"]), "Hikari Studio, game still broken after 0 min")
+
+    def test_zero_turns_it_off(self):
+        g = stream_scheduler.GiveUp({"give_up_seconds": 0})
+        self.assertIsNone(g.observe(self.at(0), ["game"]))
+        self.assertIsNone(g.observe(self.at(9999), ["game"]))
+
+    def test_problems_name_what_is_down(self):
+        self.assertEqual(stream_scheduler.stream_problems(True, True), [])
+        self.assertEqual(stream_scheduler.stream_problems(False, False), ["game", "Hikari Studio"])
+
+    def test_notify_writes_the_alert_and_posts_only_to_a_configured_webhook(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with patch("stream_scheduler.urlopen") as post:
+                stream_scheduler.notify({}, root, "ended the stream early: game still broken after 5 min")
+                post.assert_not_called()
+                self.assertIn("game still broken", json.loads((root / "scheduler-alert.json").read_text())["message"])
+                stream_scheduler.notify({"notify_webhook": "https://discord.com/api/webhooks/1/x"}, root, "hi")
+                sent = post.call_args.args[0]
+                self.assertEqual(sent.full_url, "https://discord.com/api/webhooks/1/x")
+                self.assertIn(b"Hikari stream: hi", sent.data)
+
+    def test_a_failing_webhook_never_raises(self):
+        with tempfile.TemporaryDirectory() as td, patch("stream_scheduler.urlopen", side_effect=OSError("down")):
+            stream_scheduler.notify({"notify_webhook": "https://discord.com/api/webhooks/1/x"}, Path(td), "hi")
+
+    def test_a_live_run_whose_game_stays_down_is_ended_and_reported(self):
+        """The real run() loop with a fake clock and a fake OBS: the game dies a minute in, stays down, and the
+        stream is stopped once give_up_seconds have passed; the journal and the alert say why."""
+        clock = [utc_now()]
+        start = clock[0]
+
+        class ClockObs(MockObs):
+            def __init__(self):
+                super().__init__()
+                self.started_at = None
+
+            def call(self, request, **data):
+                if request == "StartStream":
+                    self.started_at = clock[0]
+                if request in {"GetStreamStatus", "GetRecordStatus"} and self.active:
+                    self.duration = int((clock[0] - self.started_at).total_seconds() * 1000)
+                return super().call(request, **data)
+
+        obs = ClockObs()
+
+        class Ctx:
+            def __init__(self, _path):
+                pass
+
+            def __enter__(self):
+                return obs
+
+            def __exit__(self, *exc):
+                return False
+
+        def sleep(seconds):
+            clock[0] += timedelta(seconds=seconds)
+            if clock[0] - start > timedelta(hours=1):
+                raise AssertionError("the run never ended")
+
+        config = dict(profile="Untitled", collection="Hikari Gold Rush", scene="Gold Rush Live",
+                      required_sources=["ET Legacy - Game"], ready_file="game-ready.json",
+                      expected_service="Twitch", start=start.isoformat(), duration_seconds=7200,
+                      prepare_seconds=0, give_up_seconds=120)
+        with tempfile.TemporaryDirectory() as td, \
+                patch("stream_scheduler.Obs", Ctx), \
+                patch("stream_scheduler.utc_now", side_effect=lambda: clock[0]), \
+                patch("stream_scheduler.time.sleep", side_effect=sleep), \
+                patch("stream_scheduler.ready", side_effect=lambda *_a: clock[0] - start < timedelta(seconds=60)), \
+                patch("stream_scheduler.avatar_ready", return_value=True), \
+                patch("stream_scheduler.ctypes") as fake_ctypes:
+            fake_ctypes.windll.kernel32.SetThreadExecutionState.return_value = 1
+            root = Path(td)
+            stream_scheduler.run(config, root, root / "obs.json", "stream")
+            journal = json.loads(next(root.glob("scheduler-stream-*.json")).read_text())
+            alert = json.loads((root / "scheduler-alert.json").read_text())
+        self.assertIn("StopStream", obs.calls)
+        self.assertEqual(journal["gave_up"], "game still broken after 2 min")
+        self.assertIn("ended the stream early", alert["message"])
+        down_for = clock[0] - start - timedelta(seconds=60)
+        self.assertTrue(timedelta(seconds=120) <= down_for <= timedelta(seconds=130), down_for)
+
+    def test_config_checks(self):
+        base = dict(profile="p", collection="c", scene="s", required_sources=["a"], ready_file="r.json")
+        validate(dict(base, give_up_seconds=0, notify_webhook="https://discord.com/api/webhooks/1/x"), timed=False)
+        for bad in (dict(give_up_seconds=-1), dict(give_up_seconds="300"),
+                    dict(notify_webhook="http://discord.com/api/webhooks/1/x"),
+                    dict(notify_webhook="https://example.com/api/webhooks/1/x")):
+            with self.assertRaises(SchedulerError):
+                validate(dict(base, **bad), timed=False)
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

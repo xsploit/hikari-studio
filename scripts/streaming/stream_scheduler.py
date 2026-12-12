@@ -23,6 +23,7 @@ import tempfile
 import time
 import uuid
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
 
@@ -387,6 +388,61 @@ def spawn_obs(config):
     LOG.info("Started OBS for the scheduled scene")
 
 
+class GiveUp:
+    """Unattended streams: what stays broken for `give_up_seconds` (default 5 min) ends the stream.
+
+    The scheduler already tries to fix things meanwhile: it restarts Studio and the game watchdog and shows the
+    fallback scene. This only decides when trying has gone on long enough. A recovery resets the clock."""
+
+    def __init__(self, config):
+        self.limit = float(config.get("give_up_seconds", 300))
+        self.since = None
+        self.seen = set()
+
+    def observe(self, now, problems):
+        """problems: names of what is broken right now. Returns a reason to end the stream, or None."""
+        if not problems or self.limit <= 0:
+            self.since, self.seen = None, set()
+            return None
+        if self.since is None:
+            self.since = now
+            LOG.warning("Unattended stream problem: %s", ", ".join(problems))
+        self.seen.update(problems)
+        broken = (now - self.since).total_seconds()
+        if broken < self.limit:
+            return None
+        return f"{', '.join(sorted(self.seen))} still broken after {int(broken // 60)} min"
+
+
+def stream_problems(game_ready, avatar_ok):
+    out = []
+    if not game_ready:
+        out.append("game")
+    if not avatar_ok:
+        out.append("Hikari Studio")
+    return out
+
+
+def notify(config, root, message):
+    """Tell the owner what happened: always scheduler-alert.json + the log; also a Discord webhook when
+    `notify_webhook` is configured (a webhook URL the owner created; nothing is sent otherwise). Never raises."""
+    LOG.error("%s", message)
+    try:
+        write_json(root / "scheduler-alert.json", {"at": utc_now().isoformat(), "message": message})
+    except OSError:
+        LOG.warning("Could not write scheduler-alert.json")
+    url = config.get("notify_webhook")
+    if not url:
+        return
+    body = json.dumps({"content": f"Hikari stream: {message}"[:1900]}).encode("utf-8")
+    request = Request(url, data=body, headers={"Content-Type": "application/json", "User-Agent": "hikari-scheduler"})
+    try:
+        with urlopen(request, timeout=10) as response:
+            response.read()
+    except OSError as error:
+        LOG.warning("Webhook notification failed: %s", type(error).__name__)
+
+
 class Watchdog:
     def __init__(self, config, root):
         self.config = config
@@ -519,6 +575,7 @@ def run(config, root, obs_path, mode):
             return
         watchdog = Watchdog(config, root)
         studio = Studio(config, root)
+        give_up = GiveUp(config)
         last_launch = 0.0
         last_result = ""
         awake = False
@@ -544,12 +601,14 @@ def run(config, root, obs_path, mode):
                         ))
                     studio.start_if_needed()
                     watchdog.start_if_needed()
+                game_ok = ready(config, root, utc_now())
+                avatar_ok = avatar_ready(config.get("avatar_url"))
                 try:
                     with Obs(obs_path) as obs:
                         result = reconcile(
                             obs, config, state, lambda: write_json(journal, state),
                             mode=mode, now=utc_now(), start=start, end=end,
-                            game_ready=ready(config, root, utc_now()) and avatar_ready(config.get("avatar_url")),
+                            game_ready=game_ok and avatar_ok,
                         )
                 except (OSError, ObsError, KeyError, ValueError) as error:
                     result = str(error) if isinstance(error, ObsError) else type(error).__name__
@@ -561,6 +620,13 @@ def run(config, root, obs_path, mode):
                 if result != last_result:
                     LOG.info("%s", result)
                     last_result = result
+                if result == "owned" and now < end:
+                    reason = give_up.observe(now, stream_problems(game_ok, avatar_ok))
+                    if reason:
+                        end = now
+                        state["gave_up"] = reason
+                        write_json(journal, state)
+                        notify(config, root, f"ended the {mode} early: {reason}")
                 if result in {"ended", "unowned_at_end", "missed"}:
                     state["finished"] = result
                     write_json(journal, state)
@@ -677,6 +743,15 @@ def validate(config, timed, live=False):
         raise SchedulerError("The checked avatar input must be a required OBS source")
     if config.get("fallback_scene") == config["scene"]:
         raise SchedulerError("The fallback and live scenes must have different names")
+    give_up = config.get("give_up_seconds", 300)
+    if type(give_up) is not int or give_up < 0:
+        raise SchedulerError("give_up_seconds must be a whole number of seconds (0 turns it off)")
+    hook = config.get("notify_webhook")
+    if hook is not None:
+        endpoint = urlsplit(str(hook))
+        if (endpoint.scheme != "https" or endpoint.hostname not in ("discord.com", "discordapp.com")
+                or not endpoint.path.startswith("/api/webhooks/")):
+            raise SchedulerError("notify_webhook must be a Discord webhook URL (https://discord.com/api/webhooks/...)")
     if live:
         # A real broadcast names its service, and a Twitch broadcast names the one channel its key must belong to.
         service = config.get("expected_service")
