@@ -311,6 +311,43 @@ class GiveUpTests(unittest.TestCase):
     def test_problems_name_what_is_down(self):
         self.assertEqual(stream_scheduler.stream_problems(True, True), [])
         self.assertEqual(stream_scheduler.stream_problems(False, False), ["game", "Hikari Studio"])
+        self.assertEqual(stream_scheduler.stream_problems(True, True, ["voice"]), ["Hikari's voice"])
+
+    def test_studio_health_is_read_and_a_silent_studio_reports_nothing(self):
+        class Resp:
+            def __init__(self, status, body):
+                self.status, self.body = status, body
+
+            def read(self, _n=-1):
+                return self.body
+
+        class Conn:
+            reply = Resp(200, b'{"ok": true, "problems": ["voice"]}')
+
+            def __init__(self, *a, **k):
+                pass
+
+            def request(self, method, path):
+                assert (method, path) == ("GET", "/api/health")
+
+            def getresponse(self):
+                if isinstance(self.reply, Exception):
+                    raise self.reply
+                return self.reply
+
+            def close(self):
+                pass
+
+        url = "http://127.0.0.1:8800/obs?voice=1"
+        with patch("stream_scheduler.HTTPConnection", Conn):
+            self.assertEqual(stream_scheduler.studio_problems(url), ["voice"])
+            Conn.reply = Resp(404, b"")
+            self.assertEqual(stream_scheduler.studio_problems(url), [])
+            Conn.reply = OSError("refused")
+            self.assertEqual(stream_scheduler.studio_problems(url), [])
+            Conn.reply = Resp(200, b"not json")
+            self.assertEqual(stream_scheduler.studio_problems(url), [])
+        self.assertEqual(stream_scheduler.studio_problems(""), [])
 
     def test_notify_writes_the_alert_and_posts_only_to_a_configured_webhook(self):
         with tempfile.TemporaryDirectory() as td:
@@ -373,6 +410,7 @@ class GiveUpTests(unittest.TestCase):
                 patch("stream_scheduler.time.sleep", side_effect=sleep), \
                 patch("stream_scheduler.ready", side_effect=lambda *_a: clock[0] - start < timedelta(seconds=60)), \
                 patch("stream_scheduler.avatar_ready", return_value=True), \
+                patch("stream_scheduler.studio_problems", return_value=[]), \
                 patch("stream_scheduler.ctypes") as fake_ctypes:
             fake_ctypes.windll.kernel32.SetThreadExecutionState.return_value = 1
             root = Path(td)
@@ -384,6 +422,55 @@ class GiveUpTests(unittest.TestCase):
         self.assertIn("ended the stream early", alert["message"])
         down_for = clock[0] - start - timedelta(seconds=60)
         self.assertTrue(timedelta(seconds=120) <= down_for <= timedelta(seconds=130), down_for)
+
+    def test_a_live_run_whose_voice_stays_silent_is_ended_too(self):
+        """Same loop, game fine, but Studio keeps reporting her voice as failing."""
+        clock = [utc_now()]
+        start = clock[0]
+
+        class ClockObs(MockObs):
+            def call(self, request, **data):
+                if request == "StartStream":
+                    self.started_at = clock[0]
+                if request in {"GetStreamStatus", "GetRecordStatus"} and self.active:
+                    self.duration = int((clock[0] - self.started_at).total_seconds() * 1000)
+                return super().call(request, **data)
+
+        obs = ClockObs()
+
+        class Ctx:
+            def __init__(self, _path):
+                pass
+
+            def __enter__(self):
+                return obs
+
+            def __exit__(self, *exc):
+                return False
+
+        def sleep(seconds):
+            clock[0] += timedelta(seconds=seconds)
+            if clock[0] - start > timedelta(hours=1):
+                raise AssertionError("the run never ended")
+
+        config = dict(profile="Untitled", collection="Hikari Gold Rush", scene="Gold Rush Live",
+                      required_sources=["ET Legacy - Game"], ready_file="game-ready.json",
+                      expected_service="Twitch", start=start.isoformat(), duration_seconds=7200,
+                      prepare_seconds=0, give_up_seconds=120, avatar_url="http://127.0.0.1:8800/obs")
+        with tempfile.TemporaryDirectory() as td, \
+                patch("stream_scheduler.Obs", Ctx), \
+                patch("stream_scheduler.utc_now", side_effect=lambda: clock[0]), \
+                patch("stream_scheduler.time.sleep", side_effect=sleep), \
+                patch("stream_scheduler.ready", return_value=True), \
+                patch("stream_scheduler.avatar_ready", return_value=True), \
+                patch("stream_scheduler.studio_problems", return_value=["voice"]), \
+                patch("stream_scheduler.ctypes") as fake_ctypes:
+            fake_ctypes.windll.kernel32.SetThreadExecutionState.return_value = 1
+            root = Path(td)
+            stream_scheduler.run(config, root, root / "obs.json", "stream")
+            journal = json.loads(next(root.glob("scheduler-stream-*.json")).read_text())
+        self.assertIn("StopStream", obs.calls)
+        self.assertEqual(journal["gave_up"], "Hikari's voice still broken after 2 min")
 
     def test_config_checks(self):
         base = dict(profile="p", collection="c", scene="s", required_sources=["a"], ready_file="r.json")

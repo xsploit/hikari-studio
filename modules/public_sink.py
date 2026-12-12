@@ -27,11 +27,18 @@ import collections
 from dataclasses import dataclass, replace
 import itertools
 import threading
+import time
 from typing import Any, Awaitable, Callable
 
 PRIVATE = "private"
 PUBLIC = "public"
 # Which Studio modes keep a public lane (viewer replies, the narrator) open.
+# Health: an attempt (a public prompt was made for a live turn) that has not aired after AIR_GRACE_SEC counts as
+# unaired. UNAIRED_IN_A_ROW of those, the newest no older than RECENT_SEC, means her public voice is not working
+# (no reply generated, or no audio). A quiet stream (no attempts) is healthy: it clears after RECENT_SEC.
+AIR_GRACE_SEC = 90.0
+UNAIRED_IN_A_ROW = 3
+RECENT_SEC = 180.0
 LANE_OPEN_IN: dict[str, frozenset[str]] = {
     "twitch": frozenset({"stream"}),
     "commentary": frozenset({"stream"}),
@@ -128,8 +135,11 @@ class PublicSink:
 
     def __init__(self, modes: ModeEpochs, write: Writer, write_fact: Writer | None = None, *,
                  spawn: Callable[[Awaitable[Any]], Any] | None = None,
-                 text_only: Callable[[], bool] = lambda: False) -> None:
+                 text_only: Callable[[], bool] = lambda: False,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.modes = modes
+        self._clock = clock
+        self._attempts: collections.OrderedDict[int, float] = collections.OrderedDict()   # turn -> first prompt
         self._write = write
         self._write_fact = write_fact
         self._spawn = spawn
@@ -145,6 +155,10 @@ class PublicSink:
         a private-source input only when its provenance is public."""
         if not self.modes.live(turn):
             return None
+        if turn.turn not in self._attempts:
+            self._attempts[turn.turn] = self._clock()
+            while len(self._attempts) > 32:
+                self._attempts.popitem(last=False)
 
         def on_air(value: Any, prov: Provenance | None) -> Any:
             return value if prov is not None and prov.public else None
@@ -171,6 +185,20 @@ class PublicSink:
         for action in self._waiting.pop(prov.turn, ()):
             if self._spawn is not None:
                 self._spawn(action())
+
+    def health(self) -> dict[str, Any]:
+        """Is her public voice working? See AIR_GRACE_SEC. Only attempts while a public lane was open count."""
+        now = self._clock()
+        unaired, newest = 0, None
+        for turn, started in reversed(self._attempts.items()):
+            if turn in self._aired:
+                break
+            if now - started < AIR_GRACE_SEC:
+                continue                                  # still in flight
+            unaired += 1
+            newest = started if newest is None else newest
+        failing = unaired >= UNAIRED_IN_A_ROW and newest is not None and now - newest <= RECENT_SEC
+        return {"voiceOk": not failing, "unairedInARow": unaired}
 
     def aired(self, prov: Provenance | None) -> bool:
         return prov is not None and prov.public and prov.turn in self._aired

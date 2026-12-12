@@ -3577,6 +3577,13 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     async def obs_page(_req):
         return web.FileResponse(WEB_DIR / "obs.html")
 
+    async def api_health(_req):
+        """For the stream scheduler (unattended streams): is her public voice working? Numbers only, no text.
+        `problems` names what is failing right now; the scheduler ends a stream that stays failing."""
+        h = sink.health()
+        problems = [] if h["voiceOk"] else ["voice"]
+        return web.json_response({"ok": True, "mode": modes.mode, "problems": problems, **h})
+
     async def api_state(req):
         closing = _closing()
         if closing is None:
@@ -5637,6 +5644,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     app.router.add_get("/ws/fish-pcm", ws_fish_pcm)
     app.router.add_get("/ws/asr", ws_asr)
     app.router.add_get("/api/state", api_state)
+    app.router.add_get("/api/health", api_health)
     app.router.add_get("/api/twitch/status", api_twitch_status)
     app.router.add_post("/api/twitch/operator", api_twitch_operator)
     app.router.add_post("/api/fish/session", api_fish_session_start)

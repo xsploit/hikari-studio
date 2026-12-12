@@ -36,6 +36,57 @@ class StampTests(unittest.TestCase):
         self.assertNotEqual(modes.stamp("twitch").turn, modes.stamp("twitch").turn)
 
 
+class HealthTests(unittest.TestCase):
+    """Is her public voice working? Unaired attempts in a row, the newest recent, mean it is not."""
+
+    def setUp(self):
+        self.now = [1000.0]
+        self.modes = ModeEpochs("stream")
+        self.sink = PublicSink(self.modes, write=AsyncMock(), clock=lambda: self.now[0])
+
+    def attempt(self, airs=False):
+        prov = self.modes.stamp("twitch")
+        self.assertIsNotNone(self.sink.public_prompt(prov))
+        self.sink.public_prompt(prov)                       # the same turn asked twice is one attempt
+        if airs:
+            self.sink.voice(prov, CHUNK)
+        self.now[0] += 60
+        return prov
+
+    def test_three_unaired_attempts_in_a_row_mean_her_voice_is_down(self):
+        for _ in range(3):
+            self.attempt()
+        self.now[0] += 90
+        self.assertEqual(self.sink.health(), {"voiceOk": False, "unairedInARow": 3})
+
+    def test_one_aired_line_breaks_the_run(self):
+        for airs in (False, False, True, False, False):
+            self.attempt(airs)
+        self.now[0] += 90
+        self.assertTrue(self.sink.health()["voiceOk"])
+
+    def test_attempts_still_in_flight_do_not_count(self):
+        for _ in range(3):
+            self.attempt()                                  # started 180, 120 and 60 s ago
+        self.assertEqual(self.sink.health()["unairedInARow"], 2)
+        self.assertTrue(self.sink.health()["voiceOk"])
+
+    def test_a_quiet_stream_is_healthy_again(self):
+        for _ in range(3):
+            self.attempt()
+        self.now[0] += 90
+        self.assertFalse(self.sink.health()["voiceOk"])
+        self.now[0] += 200                                  # nothing tried since: no evidence of a failure now
+        self.assertTrue(self.sink.health()["voiceOk"])
+
+    def test_personal_turns_are_not_attempts(self):
+        self.modes.switch("personal")
+        for _ in range(5):
+            self.assertIsNone(self.sink.public_prompt(self.modes.stamp("twitch")))
+        self.now[0] += 500
+        self.assertEqual(self.sink.health(), {"voiceOk": True, "unairedInARow": 0})
+
+
 class EpochTests(unittest.TestCase):
     def test_only_a_real_change_makes_an_epoch(self):
         modes = ModeEpochs("personal")

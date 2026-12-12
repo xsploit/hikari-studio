@@ -873,6 +873,13 @@ class StudioModeAppTests(AppCase):
         self.assertEqual(self.rt._interaction_state, "idle")
         await ws.close()
 
+    async def test_health_endpoint_reports_numbers_only(self):
+        resp = await self.client.get("/api/health")
+        data = await resp.json()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual((data["ok"], data["problems"], data["voiceOk"]), (True, [], True))
+        self.assertEqual(set(data), {"ok", "mode", "problems", "voiceOk", "unairedInARow"})
+
     async def test_the_mode_follows_the_obs_stream_and_personal_is_locked_while_live(self):
         await self.set_mode("personal")
         await self.rt.on_obs_live(True)

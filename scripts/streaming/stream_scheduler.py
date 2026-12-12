@@ -414,12 +414,34 @@ class GiveUp:
         return f"{', '.join(sorted(self.seen))} still broken after {int(broken // 60)} min"
 
 
-def stream_problems(game_ready, avatar_ok):
+def studio_problems(url):
+    """What Hikari Studio itself reports as failing (GET /api/health beside the avatar page), e.g. ["voice"]
+    when she keeps trying to speak on stream and nothing airs. [] when there is no avatar URL or Studio does not
+    answer: an unreachable Studio is already reported by the avatar check."""
+    if not url:
+        return []
+    endpoint = urlsplit(url)
+    connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=2)
+    try:
+        connection.request("GET", "/api/health")
+        response = connection.getresponse()
+        if response.status != 200:
+            return []
+        problems = json.loads(response.read(64 * 1024)).get("problems")
+        return [str(p)[:40] for p in problems[:8]] if isinstance(problems, list) else []
+    except (OSError, HTTPException, ValueError, AttributeError):
+        return []
+    finally:
+        connection.close()
+
+
+def stream_problems(game_ready, avatar_ok, studio=()):
     out = []
     if not game_ready:
         out.append("game")
     if not avatar_ok:
         out.append("Hikari Studio")
+    out.extend(f"Hikari's {p}" for p in studio)
     return out
 
 
@@ -621,7 +643,8 @@ def run(config, root, obs_path, mode):
                     LOG.info("%s", result)
                     last_result = result
                 if result == "owned" and now < end:
-                    reason = give_up.observe(now, stream_problems(game_ok, avatar_ok))
+                    reported = studio_problems(config.get("avatar_url")) if avatar_ok else []
+                    reason = give_up.observe(now, stream_problems(game_ok, avatar_ok, reported))
                     if reason:
                         end = now
                         state["gave_up"] = reason
