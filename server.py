@@ -54,7 +54,7 @@ from core.puppet_adapter import (
 )
 from core.rig_controller import EMOTE_CATALOG, VFX_PARAMS, RigController
 from core.wardrobe import WARDROBE_STYLES
-from modules import fish_asr_stream, http_pool, memory_consolidation, parakeet_asr, server_keys
+from modules import fish_asr_stream, http_pool, memory_consolidation, memory_home, parakeet_asr, server_keys
 from modules.ai_companion import (
     BRAIN_MODES, MAX_CHAT_CHARS, AICompanion, HIKARI_PERSONALITY, explicit_cue_tag, TAG_TO_STATE, parse_emotion_and_clean,
 )
@@ -101,7 +101,7 @@ from modules.vercel_gateway import (
 )
 from modules.video_retarget import extract_motion_from_video
 
-from core.paths import studio_root
+from core.paths import memory_root, studio_root
 
 HERE = studio_root()
 ROOT = HERE.parent
@@ -111,7 +111,8 @@ MOTIONS_DIR = HERE / "motions"
 UPLOADS_DIR = HERE / "uploads"
 AUDIO_DIR = UPLOADS_DIR / "audio"
 DATA_DIR = HERE / "data"
-MEMORY_DIR = DATA_DIR / "memory"
+MEMORY_DIR = memory_root()                        # shared by every build (see core/paths.py)
+LEGACY_MEMORY_DIR = DATA_DIR / "memory"           # where this build kept it before; adopted once
 LIBRARY_DIR = MODELS_DIR / "library"                 # extra Inochi2D puppets (.inp / .inx), switchable live
 HIKARI_MODEL = MODELS_DIR / "Hikari-v28-Custom.inp"
 MINT_CLI = DEFAULT_MINT_CLI
@@ -1003,6 +1004,13 @@ class StudioRuntime:
         self.profiles = ProfileStore(DATA_DIR / "profiles.json")     # 1-click Character Profiles
         self._idle_task: asyncio.Task | None = None
         self._warm_task: asyncio.Task | None = None
+        # One memory for every build: this build's old folder is adopted once if the shared one is still empty.
+        try:
+            mem_cfg = self.config.data.get("memory") or {}
+            note = memory_home.adopt(MEMORY_DIR, LEGACY_MEMORY_DIR, int(mem_cfg.get("legacyPublicThroughId", 0) or 0))
+            print(f"[Hikari Studio] Memory: {MEMORY_DIR} ({note})", flush=True)
+        except Exception as exc:
+            print(f"[Hikari Studio] Memory adoption skipped: {exc.__class__.__name__}", flush=True)
         # Real-time memory: every chat / voice turn persisted to SQLite immediately + Waifu Studio-style facts.
         self.memory = MemoryStore(MEMORY_DIR, self.config.data.get("memory") or {}, gateway=self.ai.gateway,
                                   persona=self.ai.persona, decision_cfg=lambda: self.config.data["ai"])
