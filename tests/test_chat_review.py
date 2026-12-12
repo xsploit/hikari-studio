@@ -293,7 +293,8 @@ class StudioWiringTests(unittest.IsolatedAsyncioTestCase):
         self.plugin = EtLegacyGamePlugin()
         self.nudges: list[tuple[str, float]] = []
         self.runtime = SimpleNamespace(
-            config=SimpleNamespace(data={"ai": {"twitchChatEnabled": True, "twitchChannel": CH}}),
+            config=SimpleNamespace(data={"ai": {"twitchChatEnabled": True, "twitchChannel": CH},
+                                         "studio": {"mode": "stream"}}),
             hooks=self.hooks, plugins=SimpleNamespace(plugins={"etlegacy_game": self.plugin}),
             start_loop=lambda _: None, stop_loop=lambda: None, _shutdown_task=None, _fish_ended_on_shutdown=True,
             _chat_turn=None, _interaction_state="idle",

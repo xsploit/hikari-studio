@@ -3,8 +3,10 @@
 Audience follows the KIND of source, not the mode something arrived in:
 * public whatever the mode: Twitch chat, game events and results, her own on-air replies, and a Gameplay Vision
   description of the OBS game source (viewers already see that window) - no stamp needed;
-* private unless captured in Stream: the host's words (chat, mic transcripts), frames of the host's desktop and Watch /
-  Screen Vision descriptions, private notes / history / recall. These carry a ``Provenance`` stamped at capture.
+* always private, in every mode: the host's input (Studio mic, transcripts, typed Studio chat, calls) and her
+  replies to it, private notes / history / recall - private by kind, never stamped;
+* a screen look made for a Twitch turn (a viewer asked her to look) carries that turn's ``Provenance``: public
+  only while the turn is live. The background Watch view only ever feeds private turns.
 
 * **One mode epoch.** Every Studio mode change goes through ``ModeEpochs.switch`` (one step, one lock), recording
   which lanes it closed. A stamp is *live* while no later epoch closed its lane: a switch - or a bounce - between
@@ -29,12 +31,10 @@ from typing import Any, Awaitable, Callable
 
 PRIVATE = "private"
 PUBLIC = "public"
-# Which Studio modes keep a lane open. "cohost": the host's own turns on air; "twitch" / "commentary": the public
-# lanes (viewer replies, the narrator).
+# Which Studio modes keep a public lane (viewer replies, the narrator) open.
 LANE_OPEN_IN: dict[str, frozenset[str]] = {
-    "cohost": frozenset({"stream"}),
-    "twitch": frozenset({"auto", "stream"}),
-    "commentary": frozenset({"auto", "stream"}),
+    "twitch": frozenset({"stream"}),
+    "commentary": frozenset({"stream"}),
 }
 
 
@@ -42,7 +42,7 @@ LANE_OPEN_IN: dict[str, frozenset[str]] = {
 class Provenance:
     audience: str                         # PRIVATE | PUBLIC
     epoch: int                            # the mode epoch it was stamped under
-    lane: str                             # "cohost" | "twitch" | "commentary"
+    lane: str                             # "twitch" | "commentary"
     turn: int = 0                         # unique per stamp: what "this turn aired" is keyed by
 
     @property
@@ -50,18 +50,7 @@ class Provenance:
         return self.audience == PUBLIC
 
 
-UNSTAMPED = Provenance(PRIVATE, 0, "cohost", 0)      # anything that was never stamped counts as private
-
-
-def merge(first: Provenance, *others: Provenance | None) -> Provenance:
-    """Derived content: the most private audience and the OLDEST epoch of its inputs (identity of `first`)."""
-    out = first
-    for p in others:
-        if p is None:
-            continue
-        out = replace(out, audience=PRIVATE if PRIVATE in (out.audience, p.audience) else PUBLIC,
-                      epoch=min(out.epoch, p.epoch))
-    return out
+UNSTAMPED = Provenance(PRIVATE, 0, "", 0)       # anything that was never stamped (host input) counts as private
 
 
 class ModeEpochs:
@@ -117,7 +106,7 @@ class PublicPrompt:
     """Everything a public prompt is built from; only PublicSink.public_prompt makes one."""
     pinned: str = ""                      # her on-air ledger block
     dynamic: str = ""                     # live game data + the lane's instructions
-    history: tuple[dict[str, str], ...] = ()   # the public thread (co-host turns / Twitch replies) + this line
+    history: tuple[dict[str, str], ...] = ()   # the public thread (her Twitch replies) + this line
     aux: str = ""                         # reviewed Twitch chat background
     image: str | None = None              # a screen frame - only if captured on air
     screen: str | None = None             # a screen description - only if captured on air

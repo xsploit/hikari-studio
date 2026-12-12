@@ -1585,6 +1585,7 @@ class ProductionCommentaryDeliveryTests(unittest.TestCase):
                                 "twitchOutputReview": False,
                                 "segmentedPlayback": False,
                             })
+                            self.config.data["studio"] = {"mode": "stream"}   # live: the narrator speaks
                             self.ai = ai
                             self.lipsync = LiveLipSyncEngine()
                             self.rig = SimpleNamespace(

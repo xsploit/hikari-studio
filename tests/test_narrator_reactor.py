@@ -482,7 +482,8 @@ class ServerLaneTests(unittest.IsolatedAsyncioTestCase):
             return {"interrupted": True, "spoken": ""}
 
         data = {"ai": {"twitchChatEnabled": False, "twitchOutputReview": False, "segmentedPlayback": False},
-                "narrator": {**default_config()["narrator"], **self.narrator_cfg}}
+                "narrator": {**default_config()["narrator"], **self.narrator_cfg},
+                "studio": {"mode": "stream"}}                    # live: the narrator speaks
         self.runtime = SimpleNamespace(
             config=SimpleNamespace(data=data), hooks=server.HookRegistry(), plugins=SimpleNamespace(plugins={}),
             start_loop=lambda _: None, stop_loop=lambda: None, _shutdown_task=None, _fish_ended_on_shutdown=True,

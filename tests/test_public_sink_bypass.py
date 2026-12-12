@@ -236,8 +236,8 @@ class PromptBypassTests(unittest.TestCase):
     def test_every_public_reply_generation_is_behind_an_honoured_sink_gate(self):
         """A gate counts only as the whole test of an `if` that returns (its refusal is honoured). Every model call
         sits below one - an earlier statement of its own block or of an enclosing block - except in the turn
-        generator, whose public turns are exactly its `cohost` and `twitch` branches, and each of those passes one
-        before it generates anything."""
+        generator, whose public turns are exactly its `twitch` branch (host input is never public), and that branch
+        passes one before it generates anything."""
         honoured = set()
         for node in ast.walk(self.server):
             if isinstance(node, ast.If) and is_honoured_gate(node):
@@ -261,10 +261,10 @@ class PromptBypassTests(unittest.TestCase):
             if not dominated_by_gate(node) and enclosing_def(node) is not generator:
                 bad.append(f"server.py:{node.lineno} {owner(node)}")
         self.assertEqual(bad, [])
-        self.assertGreaterEqual(seen, 6)
+        self.assertGreaterEqual(seen, 5)              # (the co-host generation call is gone)
         branches = {stmt.test.id: stmt for stmt in generator.body
                     if isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name)}
-        for lane in ("cohost", "twitch"):
+        for lane in ("twitch",):
             self.assertIn(lane, branches)
             for stmt in branches[lane].body:
                 if isinstance(stmt, ast.If) and is_honoured_gate(stmt):
@@ -276,7 +276,7 @@ class PromptBypassTests(unittest.TestCase):
         turn = named_def(self.server, "_chat_turn")
         self.assertTrue([n for n in ast.walk(turn) if isinstance(n, ast.Assign) and len(n.targets) == 1
                          and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "public"
-                         and ast.unparse(n.value) == "twitch or cohost"], "public turns are not just those two")
+                         and ast.unparse(n.value) == "twitch"], "public turns are not exactly the Twitch ones")
 
     def test_a_turn_context_is_the_private_one_or_the_sinks(self):
         turn = named_def(self.server, "_chat_turn")

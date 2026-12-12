@@ -765,6 +765,7 @@ class ProductionCommentaryQueueTests(unittest.TestCase):
                 rt.config = ConfigStore(tmp / "cfg" / "settings.json")
                 rt.config.data["ai"].update({"twitchChatEnabled": False, "twitchOutputReview": False,
                                              "segmentedPlayback": False})
+                rt.config.data["studio"] = {"mode": "stream"}        # live: the narrator speaks
                 rt.ai = ai
                 rt.lipsync = LiveLipSyncEngine()
                 rt.rig = SimpleNamespace(

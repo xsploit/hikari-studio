@@ -3,12 +3,12 @@
 import { el, group, row, segmented } from '../ui.js';
 import { jsonFetch } from './voice_design.js';
 
-const MODES = [['personal', 'Personal'], ['stream', 'Stream'], ['auto', 'Auto']];
+const MODES = [['personal', 'Personal'], ['stream', 'Stream']];
 const LABELS = Object.fromEntries(MODES);
 
 export function studioModeOf(config) {
   const mode = config?.studio?.mode;
-  return typeof mode === 'string' && Object.hasOwn(LABELS, mode) ? mode : 'auto';
+  return typeof mode === 'string' && Object.hasOwn(LABELS, mode) ? mode : 'personal';
 }
 
 /** What the mode means, one sentence per effect (the server's VoiceAdmission rules for each mode). */
@@ -16,10 +16,9 @@ export function describeStudioMode(mode) {
   return [
     `${LABELS[mode]} mode is on.`,
     mode === 'stream'
-      ? 'Her replies to you go out on stream, without private memories. Calls stay private.'
-      : 'Her replies to you stay private.',
-    mode !== 'personal' ? 'Twitch replies and the narrator follow their own settings.'
-      : 'Twitch replies and the narrator stay silent.',
+      ? 'Twitch replies, the narrator and the game are on; the Studio mic and chat are off.'
+      : 'Just you and her: Twitch replies and the narrator stay silent.',
+    'Anything you say to her stays private.',
   ].join(' ');
 }
 
@@ -48,7 +47,8 @@ export function renderStudioMode(store) {
       });
       mode = studioModeOf(result.config);
       store.config.studio = { ...(store.config.studio || {}), ...(result.config?.studio || {}), mode };
-      draw(describeStudioMode(mode));
+      draw(mode === next ? describeStudioMode(mode)
+        : `${LABELS[next]} cannot be picked while the OBS stream is live. ${describeStudioMode(mode)}`);
     } catch (err) {
       const why = String(err?.message || 'unknown error').replace(/[.\s]+$/, '');
       draw(`Could not switch to ${LABELS[next]}: ${why}. ${describeStudioMode(mode)}`);
@@ -57,9 +57,15 @@ export function renderStudioMode(store) {
     }
   }
 
+  // The mode also changes without a click here: OBS going live or stopping, another tab (config_sync).
+  store.redrawStudioMode = () => {
+    if (busy) return;
+    mode = studioModeOf(store.config);
+    draw(describeStudioMode(mode));
+  };
   draw(describeStudioMode(mode));
   return group('Studio mode', [
-    row({ title: 'Mode', desc: 'Personal: just you and her. Stream: live on Twitch (typed and mic chat; calls stay private). Auto: as before.', control }),
+    row({ title: 'Mode', desc: 'Follows OBS: going live switches to Stream, stopping switches back. Personal cannot be picked while live.', control }),
     el('div', { class: 's-row note' }, [indicator]),
   ], { desc: 'Who hears her: you alone, or the stream', right: badge });
 }

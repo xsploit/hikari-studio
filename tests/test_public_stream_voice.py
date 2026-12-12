@@ -229,6 +229,7 @@ class Rt(server.StudioRuntime):
         self.config.data["ai"].update({"twitchChatEnabled": True, "twitchChannel": "example",
                                        "twitchReplyIntervalSec": 0, "segmentedPlayback": True,
                                        "twitchOutputReview": True})      # parts 1-5 exercise the optional review
+        self.config.data["studio"] = {"mode": "stream"}                  # live: Twitch and the narrator speak
         self.ai = ai
         self.lipsync = LiveLipSyncEngine()
         self.rig = Rig()

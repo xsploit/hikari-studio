@@ -65,6 +65,7 @@ from modules.decision_engine import (
 from modules.fish_asr_stream import FishAsrError, FishAsrSession, MAX_SESSION_BYTES, asr_mode, pcm_to_wav
 from modules.fish_duplex import FishDuplexController, clean_voice_id, compose_session_prompt
 from modules.fish_tts_stream import FISH_FREE_MODELS, FISH_TRANSPORTS, clean_for_speech, heard_prefix, heard_words
+from modules.etlegacy_game import obs_output_live
 from modules.ambient_presence import AmbientPresenceMonitor
 from modules.narrator_reactor import Attempt, NarratorReactor, should_replace, skips_cooldown
 from modules.lipsync import LiveLipSyncEngine
@@ -89,8 +90,8 @@ from modules.memory_store import PromptContext
 from modules import context_notes
 from modules.onair_ledger import OnAirLedger
 from modules.public_voice import PublicVoicePolicy
-from modules.public_sink import ModeEpochs, Provenance, PublicSink, merge
-from modules.voice_admission import COHOST_ON_AIR_INSTRUCTION, ON_AIR_SOURCE, ChatTurn, VoiceAdmission
+from modules.public_sink import ModeEpochs, Provenance, PublicSink
+from modules.voice_admission import ChatTurn, VoiceAdmission
 from modules.twitch_session import CHAT_MOOD_WEIGHT, PluginGameAdapter, TwitchSession  # noqa: F401  (server.CHAT_MOOD_WEIGHT)
 from modules.match_context import match_state
 from modules.turn_context import (
@@ -636,6 +637,8 @@ def _split_spoken_text(text: str, frac: float) -> tuple[str, str]:
 
 
 TRANSCRIPT_TURN_WAIT_SEC = 10.0      # a push-to-talk transcript no chat turn followed stops holding "listening"
+OBS_FOLLOW_SEC = 3.0                 # how often the Studio mode checks whether the OBS stream is live
+STREAM_CHAT_OFF = "Studio chat and the mic are for Personal mode."
 VOICE_EVENTS = ("speech", "pcm_start", "pcm_chunk", "pcm_end")    # what an OBS voice source plays
 
 
@@ -655,7 +658,7 @@ class SegmentPlayer:
     def __init__(self, runtime: "StudioRuntime", prov: Provenance | None = None, on_first_audio: Any = None) -> None:
         self.rt = runtime
         # The reply's provenance: its events reach an OBS voice source only through PublicSink.voice (a live public
-        # turn). `source` ("twitch" / "commentary" / "cohost", "" = private) only labels the events for the pages.
+        # turn). `source` ("twitch" / "commentary", "" = private) only labels the events for the pages.
         self.prov = prov
         self.source = prov.lane if prov is not None and prov.public else ""
         self.on_first_audio = on_first_audio
@@ -1411,8 +1414,23 @@ class StudioRuntime:
         self._render_thread = threading.Thread(target=self._render_worker, daemon=True, name="hikari-render")
         self._render_thread.start()
         self._idle_task = loop.create_task(self._idle_decision_loop())
+        self._obs_task = self.spawn(self._follow_obs())
         self._memory_task = self.spawn(self._init_memory())
         self._warm_task = self.spawn(self._warm_fish_agent())
+
+    async def _follow_obs(self) -> None:
+        """Each change of the OBS stream (going live, stopping) goes to `on_obs_live`: the Studio mode follows it.
+        Only changes count, so a mode chosen by hand stands until the next one; an unreachable OBS changes nothing."""
+        live: bool | None = None
+        while not self._stop_evt.is_set():
+            now = await obs_output_live()
+            if now is not None and now != live:
+                live = now
+                try:
+                    await self.on_obs_live(now)
+                except Exception as exc:
+                    print(f"[Hikari Studio] Mode follow failed: {exc.__class__.__name__}", flush=True)
+            await asyncio.sleep(OBS_FOLLOW_SEC)
 
     async def _warm_fish_agent(self) -> None:
         """Pre-warm Fish HTTPS TLS + private agent lookup shortly after boot."""
@@ -1611,7 +1629,7 @@ class StudioRuntime:
             try:
                 stored = await asyncio.to_thread(
                     self.onair.record_line, channel,
-                    "reply" if lane in ("twitch", ON_AIR_SOURCE) else "commentary",
+                    "reply" if lane == "twitch" else "commentary",
                     text, src_msg_id=str(msg_id or ""), src_login=str(login or ""))
             except Exception as exc:
                 print(f"[Hikari Studio] On-air ledger write failed: {exc.__class__.__name__}", flush=True)
@@ -2602,14 +2620,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     # Voice admission (modules/voice_admission.py): host vs public lanes, host input sources.
     voice = VoiceAdmission(runtime, modes)
     runtime.voice = voice
-    # Stream mode's on-air thread with the host: (provenance, host line, her aired reply). Public content only; in
-    # memory, never in her private history. Only lines whose provenance is still live are shown, so the thread
-    # ends with the stream session it was said in (a switch away from Stream, or a bounce, closes it).
-    _cohost_turns: collections.deque[tuple[Provenance, str, str]] = collections.deque(maxlen=6)
-
-    def _cohost_history() -> list[dict[str, str]]:
-        return [m for prov, host_line, reply in _cohost_turns if modes.live(prov)
-                for m in ({"role": "user", "content": host_line}, {"role": "assistant", "content": reply})]
     aux_sockets: set[web.WebSocketResponse] = set()      # open /ws/asr + /ws/fish-pcm sockets (see on_shutdown)
 
     async def capture_screen(source: str | None = None, image_data_url: Any = None):
@@ -3375,6 +3385,17 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         if framing_sync.get("task") is None:
             framing_sync["task"] = asyncio.ensure_future(_push_framing(sender))
 
+    obs_live: bool | None = None                    # the OBS stream as last seen (None: not known yet)
+
+    async def on_obs_live(live: bool) -> None:
+        """The OBS stream went live or stopped (StudioRuntime._follow_obs): the Studio mode follows it. A reply to
+        the host still being spoken at go-live finishes privately (it never was public) before the lanes speak."""
+        nonlocal obs_live
+        obs_live = live
+        await apply_section("studio", {"mode": "stream" if live else "personal"})
+        await runtime.broadcast_json({"type": "config_sync", "config": public_config(runtime.config.data)})
+    runtime.on_obs_live = on_obs_live
+
     async def apply_section(sec: str, raw: dict[str, Any]) -> None:
         """Shared by POST /api/config and the WebSocket `patch` message (same allowlist + validation)."""
         if sec == "ai":
@@ -3397,7 +3418,9 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         elif sec == "narrator":
             vals = sanitize_narrator_patch(raw)           # Studio-wide Auto Yapper reactor (every game / source)
         elif sec == "studio":
-            vals = sanitize_studio_patch(raw)             # Studio mode: auto | personal | stream
+            vals = sanitize_studio_patch(raw)             # Studio mode: personal | stream
+            if vals.get("mode") == "personal" and obs_live:
+                return                                    # locked to Stream while the OBS stream is live
         elif sec in FRAME_SECTIONS:
             # rig / camera / shader / stage / visemes feed the 60 FPS loop: type-checked against the defaults,
             # NaN / Inf / non-numeric dropped, numbers clamped, rig.overrides finite [x, y] pairs only.
@@ -3439,6 +3462,11 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                     # nothing already queued for the public lanes is spoken (idempotent; before any await)
                     twitch_session.clear_pending_replies()
                     clear_commentary()
+                else:
+                    # the Studio mic is off in Stream: every open mic closes, and "listening" never holds the lanes
+                    voice.studio_mic.clear()
+                    if getattr(runtime.rig, "get_interaction_state", lambda: "")() == "listening":
+                        runtime.set_interaction("idle")
                 await voice.stop_stale_public()           # and public speech this switch made stale stops now
         elif sec == "rig":
             runtime.sync_rig_flags()
@@ -3800,15 +3828,13 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         return None, {"visionMode": "describe"}, {}, eye
 
     async def api_chat(req):
-        # Provenance first, before any read, hook or await: on air only if the Studio is in Stream mode now.
-        prov = modes.stamp(ON_AIR_SOURCE)
+        # The host's words are private by kind, in every mode. Stream mode is Twitch, the narrator and the game
+        # only: Studio chat and the mic are for Personal mode (a turn already running at go-live finishes privately).
+        if modes.mode == "stream":
+            return web.json_response({"ok": False, "error": STREAM_CHAT_OFF}, status=409)
         body = await _json_body(req, VISION_JSON_BYTES)   # may carry one browser-captured frame (imageDataUrl)
         if not isinstance(body, dict):
             return web.json_response({"ok": False, "error": "Expected a JSON object"}, status=400)
-        if body.get("voice") is True or body.get("captureId") is not None:
-            # a transcript: also the stamp its mic took when it opened (POST /api/capture) - the more private of
-            # the two; no valid capture -> private. A socket reconnect never restamps it.
-            prov = merge(prov, voice.studio_mic.claim(body.get("captureId")))
         raw = body.get("message")
         msg = (raw if isinstance(raw, str) else str(raw or "")).strip()
         if not msg:
@@ -3826,7 +3852,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             # If the viewer sends a new message while Hikari is still mid-speech - or a previous request is anywhere
             # between its admission and the end of its delivery (nothing heard yet) - that is barged first, and
             # THIS request becomes the owner of the conversation in the same synchronous step.
-            owner, prev, info = voice.admit_private_turn(prov)
+            owner, prev, info = voice.admit_private_turn()
             try:
                 if info is not None:
                     await runtime.broadcast_json({"type": "interrupt", "interrupted": info["interrupted"],
@@ -3863,15 +3889,12 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         await runtime.ensure_memory()                  # history restored before the first reply
         runtime._chat_inflight = getattr(runtime, "_chat_inflight", 0) + 1
         runtime._ai_busy = True
-        turn_twitch_channel = twitch_session.channel if twitch else ""
-        turn_channel = turn_twitch_channel if twitch else runtime.onair_channel()   # its ledger, fixed now
-        # Stream mode: the host is her co-host ON AIR, and this turn is public end to end: a public-safe prompt (no
-        # private notes, recall, history or interruption notes - the on-air ledger and the live game context
-        # instead), the outbound guard, the OBS voice and the on-air ledger. Nothing of it enters her private
-        # history or memory. Which it is was stamped on the request's first line (owner.prov); what is published is
-        # decided by PublicSink alone (a switch mid-turn makes the turn stale there).
-        cohost = not twitch and owner.prov.public
-        public = twitch or cohost
+        turn_twitch_channel = twitch_session.channel if twitch else ""   # its ledger, fixed now
+        # A Twitch reply is public end to end: a public-safe prompt (no private notes, recall, history or
+        # interruption notes - the on-air ledger and the live game context instead), the outbound guard, the OBS
+        # voice and the on-air ledger. What is published is decided by PublicSink alone (a switch to Personal
+        # mid-turn makes the turn stale there). The host's turns are always private.
+        public = twitch
         runtime.set_interaction("thinking")
         runtime._interaction_owner = owner
         pre_voiced: Path | None = None
@@ -3881,14 +3904,13 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         barged = False
         look_error: dict[str, Any] = {}                # an explicit screen look that could not capture
         look_prov: Provenance | None = None            # what an explicit look saw: settled when it was captured
-        screen_prov: Provenance | None = None          # the screen observation's provenance
         refused = False                                # PublicSink refused this public turn its prompt
         pub_pinned = pub_dynamic = ""                  # a public turn's ledger block and live game data
 
         async def _generate() -> str:
             """Everything this turn does under the chat lock up to the finished reply text: screen look, memory
             recall, the LLM and its inline Fish voice. One cancellable stage (_barge_guard)."""
-            nonlocal image_data_url, vision, gen_kw, eye, ctx, player, pre_voiced, look_prov, screen_prov
+            nonlocal image_data_url, vision, gen_kw, eye, ctx, player, pre_voiced, look_prov
             nonlocal pub_pinned, pub_dynamic
             has_live_chat = (runtime.ai.brain_mode == "vercel_fish"
                              or runtime.config.data["ai"].get("provider", "offline") != "offline")
@@ -3916,7 +3938,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 if (vcfg_w.get("enabled", True) is True and obs.get("text")
                         and (time.monotonic() - float(obs.get("at", 0.0))) <= max_age):
                     gen_kw["screen_observation"] = str(obs["text"])
-                    screen_prov = obs.get("prov")
                     vision = {"visionMode": "watch", "visionModel": str(obs.get("model") or "")}
             try:
                 if twitch:
@@ -3927,12 +3948,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                     # and the game block only in the depth the viewer's question needs (reply_game_block).
                     cap = await capture_live(runtime.hooks, runtime, lane="twitch", query=msg)
                     ledger_block = runtime.onair_block(twitch_session.onair_skip(), kinds=("reply",))
-                    runtime.receipts.add("context", **cap.receipt, ledgerChars=len(ledger_block))
-                    pub_pinned, pub_dynamic = ledger_block, reply_game_block(cap.block, msg)
-                elif cohost:
-                    # On air with the host: her earlier on-air replies + live game data; never private memory.
-                    cap = await capture_live(runtime.hooks, runtime, lane=ON_AIR_SOURCE, query=msg)
-                    ledger_block = runtime.onair_block((), kinds=("reply",))
                     runtime.receipts.add("context", **cap.receipt, ledgerChars=len(ledger_block))
                     pub_pinned, pub_dynamic = ledger_block, reply_game_block(cap.block, msg)
                 else:
@@ -3952,8 +3967,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             if (runtime.config.data.get("vision") or {}).get("enabled", True) is not True:
                 image_data_url, vision = None, {}
                 gen_kw = {"screen_observation": ""} if look_error else {}
-            if screen_prov is None:
-                screen_prov = look_prov
 
             def _public_gate(*, history: list[dict[str, str]], dynamic: str, aux: str = "") -> bool:
                 """PublicSink (a): the public prompt, made only by the sink - for a live public turn, from public-kind
@@ -3961,7 +3974,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 nonlocal image_data_url, vision, gen_kw, refused, ctx
                 prompt = sink.public_prompt(owner.prov, pinned=pub_pinned, dynamic=dynamic, history=history, aux=aux,
                                             image=(image_data_url, look_prov),
-                                            screen=(gen_kw.get("screen_observation"), screen_prov))
+                                            screen=(gen_kw.get("screen_observation"), look_prov))
                 if prompt is None:
                     refused = True
                     return False
@@ -3988,19 +4001,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 tag = explicit_cue_tag(raw)
                 return f"[{tag}] {text}" if tag else text
 
-            if cohost:
-                gen_kw["reply_guard"] = public_reply
-                gen_kw["ephemeral"] = True
-                if not _public_gate(history=[*_cohost_history(), {"role": "user", "content": msg}],
-                                    dynamic="\n".join(p for p in (pub_dynamic, COHOST_ON_AIR_INSTRUCTION) if p)):
-                    return ""
-                if _public_stream_ready():
-                    player = runtime.new_segment_player(prov=owner.prov)
-                    kw = {k: v for k, v in gen_kw.items() if k not in ("reply_guard", "ephemeral")}
-                    text, pre_voiced = await runtime.ai.generate_reply_with_voice(
-                        msg, ctx, on_segment=player.push_pcm, on_stream=player.push_stream, ephemeral=True,
-                        phrase_gate=_public_phrase_gate(12.0), lane="twitch", image_data_url=image_data_url, **kw)
-                    return text
             if twitch:
                 aux_json = await twitch_session.prepare_context(exclude=twitch_trigger, public_view=True)
                 sys_parts = [
@@ -4154,9 +4154,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                         lambda: sink.record(owner.prov, clean, channel=turn_twitch_channel,
                                             msg_id=twitch_trigger.id if twitch_trigger else "",
                                             login=twitch_trigger.login if twitch_trigger else ""))))
-                if cohost:
-                    _cohost_turns.append((owner.prov, msg[:500], clean))
-                    await sink.record(owner.prov, clean, channel=turn_channel)
             await sink.when_aired(owner.prov, _remember)
         # The LLM stream died after part of the reply was already voiced: that part was delivered (and is what is
         # returned), but the turn is reported as INCOMPLETE - never as an ordinary finished reply.
@@ -4631,9 +4628,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         current one - a frame that was still uploading, or queued, when the viewer pressed Stop - is rejected before
         it can activate anything, be described or be cached. (A tick without an epoch is the legacy implicit
         session: it is still refused when the generation moved while its body was being received.)
-        Provenance: stamped on the first line and settled when the view is stored - on air only if the Studio was in
-        Stream mode the whole time from the request's arrival to the cached view (any switch or bounce = private)."""
-        prov = modes.stamp(ON_AIR_SOURCE)
+        The view only ever feeds private turns (the host's chat and calls): a Twitch turn never reads it."""
         bad = _origin_guard(req)
         if bad is not None:
             return bad
@@ -4723,7 +4718,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 return _stale_response()
             prev = getattr(runtime, "_live_screen_obs", None) or {}
             if (not force and prev.get("text") and prev.get("source") == src and fhash
-                    and (getattr(prev.get("prov"), "public", False) or not prov.public)   # never reuse a private view on air
                     and dhash_distance(fhash, str(prev.get("hash") or "")) <= 4):
                 prev["at"] = time.monotonic()
                 return web.json_response({
@@ -4750,7 +4744,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             changed = desc != str(prev.get("text") or "")
             runtime._live_screen_obs = {
                 "text": desc, "model": used_vmodel, "at": time.monotonic(),
-                "source": src, "sourceLabel": src_label, "hash": fhash, "prov": modes.settle(prov),
+                "source": src, "sourceLabel": src_label, "hash": fhash,
             }
             return web.json_response({
                 "ok": True, "active": True, "changed": changed, "skipped": False,
@@ -5246,18 +5240,15 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         prompt that is then declined) is re-checked until it clears; a newer utterance owns "listening" from its start."""
         await asyncio.sleep(TRANSCRIPT_TURN_WAIT_SEC)
         while turn_no == asr_turns and getattr(runtime.rig, "get_interaction_state", lambda: "")() == "listening":
-            if not voice.host_inputs.speaking():
+            if not voice.host_speaking():
                 runtime.set_interaction("idle")
                 return
             await asyncio.sleep(0.5)
 
-    async def api_capture(_req):
-        """The Studio mic opened for one push-to-talk utterance: stamp it now (first line). The page sends the id with
-        the transcript to /api/chat, so the utterance keeps the audience it was spoken under."""
-        return web.json_response({"ok": True, "captureId": voice.studio_mic.begin_capture()})
-
     async def api_stt(req):
         """Transcribe a recorded push-to-talk turn with Fish batch or local Parakeet."""
+        if modes.mode == "stream":
+            return web.json_response({"ok": False, "error": STREAM_CHAT_OFF}, status=409)
         local = req.query.get("mode") == "parakeet" or asr_mode(runtime.config.data.get("ai")) == "parakeet"
         reader = await req.multipart()
         field = await reader.next()
@@ -5333,6 +5324,11 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 fn(state)
 
         ai_cfg = runtime.config.data.get("ai") or {}
+        if modes.mode == "stream":
+            await send({"type": "error", "error": STREAM_CHAT_OFF, "fallback": False})
+            aux_sockets.discard(ws)
+            await ws.close()
+            return ws
         if asr_mode(ai_cfg) != "realtime":
             await send({"type": "error", "error": "Realtime Fish transcription is off",
                         "fallback": True})
@@ -5465,8 +5461,9 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                     if t == "stage_visibility" and isinstance(data.get("visible"), bool):
                         runtime.set_preview_visible(ws, data["visible"])
                     elif t == "host_mic" and isinstance(data.get("active"), bool):
-                        voice.studio_mic.set_active(ws, data["active"])
-                        if data["active"]:
+                        active = data["active"] and modes.mode != "stream"     # the Studio mic is off in Stream
+                        voice.studio_mic.set_active(ws, active)
+                        if active:
                             await voice.stop_public_voice()
                     elif t == "pointer":
                         runtime.rig.set_pointer(_finite(data.get("x", 0.0), 0.0, -4.0, 4.0),
@@ -5569,7 +5566,6 @@ def build_app(runtime: StudioRuntime) -> web.Application:
     app.router.add_post("/api/fish/agent/persona", api_fish_agent_persona)
     app.router.add_post("/api/fish/emote", api_fish_emote)
     app.router.add_post("/api/stt", api_stt)
-    app.router.add_post("/api/capture", api_capture)
     app.router.add_post("/api/customizer/apply", api_customizer_apply)
     app.router.add_post("/api/customizer/upload-vrm", api_customizer_upload_vrm)
     app.router.add_post("/api/customizer/upload-eye", api_customizer_upload_eye)

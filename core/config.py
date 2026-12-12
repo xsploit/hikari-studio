@@ -404,12 +404,12 @@ def sanitize_ambient_patch(values: Any) -> dict[str, Any]:
     return out
 
 
-STUDIO_MODES = ("auto", "personal", "stream")
+STUDIO_MODES = ("personal", "stream")
 DEFAULT_STUDIO_CFG: dict[str, Any] = {
-    # auto     = the long-standing behaviour (the public lanes follow their own Twitch / narrator settings)
-    # personal = one-on-one with Hikari: Twitch replies and the narrator never speak
-    # stream   = live on Twitch: the public lanes speak and the host talks to her as a co-host on stream
-    "mode": "auto",
+    # personal = one-on-one with Hikari (the Studio mic and chat): Twitch replies and the narrator never speak
+    # stream   = live on Twitch (follows the OBS stream): Twitch replies, the narrator and game events; the host's
+    #            input stays private and the Studio mic is off
+    "mode": "personal",
 }
 
 
@@ -422,10 +422,10 @@ def sanitize_studio_patch(values: Any) -> dict[str, Any]:
 
 
 def studio_mode(data: Any) -> str:
-    """The configured Studio mode; "auto" when the section or the value is missing or unknown."""
+    """The configured Studio mode; "personal" when the section or the value is missing or unknown (an old "auto")."""
     sec = data.get("studio") if isinstance(data, dict) else None
     mode = sec.get("mode") if isinstance(sec, dict) else None
-    return mode if isinstance(mode, str) and mode in STUDIO_MODES else "auto"
+    return mode if isinstance(mode, str) and mode in STUDIO_MODES else "personal"
 
 
 NARRATOR_MAX_BANNED = 40

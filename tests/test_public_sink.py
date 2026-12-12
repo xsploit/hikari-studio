@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from modules.public_sink import (  # noqa: E402
-    PRIVATE, PUBLIC, UNSTAMPED, ModeEpochs, Provenance, PublicPrompt, PublicSink, merge,
+    PRIVATE, PUBLIC, UNSTAMPED, ModeEpochs, Provenance, PublicPrompt, PublicSink,
 )
 
 START = {"type": "pcm_start", "text": "Hello."}
@@ -25,47 +25,38 @@ WAV = {"type": "speech", "text": "Hello.", "audioUrl": "/uploads/audio/a.wav"}
 TEXT = {"type": "speech", "text": "Hello.", "audioUrl": ""}
 
 class StampTests(unittest.TestCase):
-    def test_audience_follows_the_lane_and_the_mode(self):
-        for mode, cohost, twitch in (("auto", PRIVATE, PUBLIC), ("stream", PUBLIC, PUBLIC),
-                                     ("personal", PRIVATE, PRIVATE)):
+    def test_audience_follows_the_mode(self):
+        for mode, audience in (("stream", PUBLIC), ("personal", PRIVATE)):
             modes = ModeEpochs(mode)
-            self.assertEqual((modes.stamp("cohost").audience, modes.stamp("twitch").audience,
-                              modes.stamp("commentary").audience), (cohost, twitch, twitch), mode)
+            self.assertEqual([modes.stamp(lane).audience for lane in ("twitch", "commentary")],
+                             [audience] * 2, mode)
 
     def test_every_stamp_is_a_distinct_turn(self):
         modes = ModeEpochs("stream")
-        self.assertNotEqual(modes.stamp("cohost").turn, modes.stamp("cohost").turn)
-
-    def test_merge_takes_the_most_private_and_the_oldest(self):
-        a, b = Provenance(PUBLIC, 5, "cohost", 1), Provenance(PRIVATE, 3, "cohost", 2)
-        self.assertEqual(merge(a, b), Provenance(PRIVATE, 3, "cohost", 1))
-        self.assertEqual(merge(a, None), a)
-        self.assertEqual(merge(a, Provenance(PUBLIC, 7, "twitch", 9)), a)
+        self.assertNotEqual(modes.stamp("twitch").turn, modes.stamp("twitch").turn)
 
 
 class EpochTests(unittest.TestCase):
     def test_only_a_real_change_makes_an_epoch(self):
-        modes = ModeEpochs("auto")
-        self.assertIsNone(modes.switch("auto"))
+        modes = ModeEpochs("personal")
+        self.assertIsNone(modes.switch("personal"))
         self.assertEqual(modes.switch("stream"), 1)
         self.assertEqual(modes.switch("personal"), 2)
         self.assertEqual((modes.mode, modes.epoch), ("personal", 2))
 
     def test_a_switch_away_makes_a_public_stamp_stale(self):
         modes = ModeEpochs("stream")
-        host, viewer = modes.stamp("cohost"), modes.stamp("twitch")
-        self.assertTrue(modes.live(host) and modes.live(viewer))
-        modes.switch("auto")                          # the host's lane closes; the viewer's stays open
-        self.assertEqual((modes.live(host), modes.live(viewer)), (False, True))
+        narration, viewer = modes.stamp("commentary"), modes.stamp("twitch")
+        self.assertTrue(modes.live(narration) and modes.live(viewer))
         modes.switch("personal")
-        self.assertFalse(modes.live(viewer))
+        self.assertEqual((modes.live(narration), modes.live(viewer)), (False, False))
 
     def test_a_bounce_is_never_live_again(self):
-        for lane, away in (("cohost", "personal"), ("cohost", "auto"), ("twitch", "personal")):
-            with self.subTest(lane=lane, away=away):
+        for lane in ("twitch", "commentary"):
+            with self.subTest(lane=lane):
                 modes = ModeEpochs("stream")
                 prov = modes.stamp(lane)
-                modes.switch(away)
+                modes.switch("personal")
                 modes.switch("stream")
                 self.assertFalse(modes.live(prov))
                 self.assertTrue(modes.live(modes.stamp(lane)))     # a new stamp is
@@ -74,18 +65,18 @@ class EpochTests(unittest.TestCase):
         modes = ModeEpochs("stream")
         self.assertFalse(modes.live(UNSTAMPED))
         self.assertFalse(modes.live(None))
-        self.assertFalse(modes.live(ModeEpochs("auto").stamp("cohost")))
+        self.assertFalse(modes.live(ModeEpochs("personal").stamp("twitch")))
 
     def test_settle_turns_a_stale_stamp_private(self):
         modes = ModeEpochs("stream")
-        prov = modes.stamp("cohost")
+        prov = modes.stamp("twitch")
         self.assertIs(modes.settle(prov), prov)
         modes.switch("personal")
         modes.switch("stream")
         self.assertEqual(modes.settle(prov).audience, PRIVATE)
 
     def test_concurrent_switches_each_get_their_own_epoch(self):
-        modes = ModeEpochs("auto")
+        modes = ModeEpochs("personal")
         got: list[int | None] = []
         start = threading.Barrier(8)
 
@@ -115,8 +106,8 @@ class SinkTests(unittest.IsolatedAsyncioTestCase):
 
     def test_a_public_prompt_is_made_only_for_a_live_turn_and_only_from_on_air_inputs(self):
         sink, modes, _w, _f = self.sink()
-        turn = modes.stamp("cohost")
-        private_view = Provenance(PRIVATE, 0, "cohost", 7)
+        turn = modes.stamp("twitch")
+        private_view = Provenance(PRIVATE, 0, "twitch", 7)
         line = {"role": "user", "content": "hi"}
         got = sink.public_prompt(turn, pinned="ledger", dynamic="game", history=[line], aux="chat",
                                  image=("frame", turn), screen=("a view", private_view))
@@ -125,19 +116,21 @@ class SinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((ctx.pinned, ctx.dynamic, ctx.aux_user_message, ctx.history_override),
                          ("ledger", "game", "chat", [line]))          # a list: the renderer adds no private memory
         self.assertIsNone(sink.public_prompt(turn, screen=("x", None)).screen)       # unstamped: private
-        self.assertIsNone(sink.public_prompt(ModeEpochs("auto").stamp("cohost")))    # a private turn
-        modes.switch("auto")
+        self.assertIsNone(sink.public_prompt(ModeEpochs("personal").stamp("twitch")))  # a private turn
+        self.assertIsNone(sink.public_prompt(UNSTAMPED))                               # host input: private by kind
+        modes.switch("personal")
         self.assertIsNone(sink.public_prompt(turn))                                   # a stale turn
 
     def test_voice_reaches_obs_only_for_a_live_public_turn_and_only_audio(self):
         sink, modes, _w, _f = self.sink()
-        turn = modes.stamp("cohost")
+        turn = modes.stamp("twitch")
         for event in (START, CHUNK, WAV):
             self.assertTrue(sink.voice(turn, event))
         self.assertFalse(sink.voice(turn, TEXT))                  # OBS plays audio only
         self.assertFalse(sink.voice(None, WAV))
-        self.assertFalse(sink.voice(Provenance(PRIVATE, 0, "cohost", 99), WAV))
-        late = modes.stamp("cohost")
+        self.assertFalse(sink.voice(Provenance(PRIVATE, 0, "twitch", 99), WAV))
+        self.assertFalse(sink.voice(UNSTAMPED, WAV))              # host input: private by kind
+        late = modes.stamp("commentary")
         modes.switch("personal")
         self.assertFalse(sink.voice(late, CHUNK))
         self.assertFalse(sink.aired(late))
@@ -155,7 +148,7 @@ class SinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sink.aired(wav))
 
     def test_with_tts_off_the_text_itself_airs(self):
-        sink, modes, _w, _f = self.sink("auto", text_only=True)
+        sink, modes, _w, _f = self.sink("stream", text_only=True)
         turn = modes.stamp("twitch")
         self.assertFalse(sink.voice(turn, TEXT))                  # still nothing for OBS
         self.assertTrue(sink.aired(turn))
@@ -188,7 +181,7 @@ class SinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(write.await_count, 2)                    # aired already: at once
         stale = modes.stamp("twitch")
         await sink.when_aired(stale, lambda: sink.record(stale, "never heard", channel="ch"))
-        await sink.when_aired(Provenance(PRIVATE, 0, "cohost", 5), AsyncMock())
+        await sink.when_aired(UNSTAMPED, AsyncMock())
         modes.switch("personal")
         sink.voice(stale, WAV)                                    # refused: never airs, never remembered
         await asyncio.gather(*self.spawned)
@@ -202,10 +195,10 @@ class SinkTests(unittest.IsolatedAsyncioTestCase):
 
     def test_aired_memory_is_bounded(self):
         sink, modes, _w, _f = self.sink()
-        first = modes.stamp("cohost")
+        first = modes.stamp("twitch")
         sink.voice(first, WAV)
         for _ in range(300):
-            sink.voice(modes.stamp("cohost"), WAV)
+            sink.voice(modes.stamp("twitch"), WAV)
         self.assertFalse(sink.aired(first))
 
     async def test_waiting_lines_are_bounded(self):

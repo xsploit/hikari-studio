@@ -2,22 +2,16 @@
 
 Three kinds of speech share one voice (lip-sync, Studio audio, the OBS voice source):
 
-* **Host** - the person talking to her directly: the Studio mic today, a Fish realtime call, later a Discord voice
-  chat. Host speech has priority: a private host turn barges whatever she is saying (``admit_private_turn``) and
+* **Host** - the person talking to her directly: the Studio mic or a Fish realtime call. Host speech has priority: a private host turn barges whatever she is saying (``admit_private_turn``) and
   host activity stops public speech (``stop_public_voice``).
 * **Public lanes** - ``twitch`` (replies to viewers) and ``commentary`` (the Auto Yapper narrator). A public lane
   never cuts anyone off: it claims the voice only when nothing else holds it (``try_claim_public``), and waits
   otherwise.
-* **Studio mode** (``studio.mode``, owned by ``modules.public_sink.ModeEpochs``) - ``auto`` (the default) keeps the
-  long-standing behaviour exactly; ``personal`` is one-on-one with Hikari, so the public lanes never speak;
-  ``stream`` is live on Twitch: the public lanes speak and host speech is co-host speech on stream. Whether a turn
-  is private or public is its ``Provenance`` (stamped at its entry point), never the mode read later; what may be
-  published is decided only by ``modules.public_sink.PublicSink``.
-
-Host input is pluggable: a ``HostInput`` is anything with a ``name`` and a ``speaking()`` predicate. The Studio mic
-(``StudioMicInput``) and the Fish realtime call (``FishCallInput``) are registered by default; a future source
-(Discord voice) registers itself with ``host_inputs.register(...)`` and calls ``stop_public_voice()`` when its
-speaker starts talking, exactly like the Studio mic does.
+* **Studio mode** (``studio.mode``, owned by ``modules.public_sink.ModeEpochs``; it follows the OBS stream) -
+  ``personal`` is one-on-one with Hikari, so the public lanes never speak; ``stream`` is live on Twitch: the public
+  lanes speak, and the host's input stays private (the Studio mic is off). Whether a public turn may still be heard
+  is its ``Provenance`` (stamped when it starts), never the mode read later; what may be published is decided only
+  by ``modules.public_sink.PublicSink``.
 
 The owner reads the playback state the runtime already keeps (the current ``ChatTurn``, the segment player, the
 active classic speech, lip-sync) through duck-typed attributes, so a test runtime works the same way. Its
@@ -27,19 +21,11 @@ Rust state machine needs.
 from __future__ import annotations
 
 import asyncio
-import collections
-import secrets
-from typing import Any, Callable, Protocol
+from typing import Any
 
 from modules.public_sink import UNSTAMPED, ModeEpochs, Provenance
 
 PUBLIC_LANES = ("twitch", "commentary")
-ON_AIR_SOURCE = "cohost"                 # speech source of her on-air replies to the host (stream mode)
-COHOST_ON_AIR_INSTRUCTION = (
-    "You are live on stream right now. The host is talking to you on air as your co-host, and everything you say "
-    "is heard by the viewers. Answer the host's newest message - the last message here - directly, in your normal "
-    "voice. Your earlier on-air lines and the live game data are optional background. Keep it stream-safe: nothing "
-    "from private conversations or personal notes.")
 
 
 class ChatTurn:
@@ -98,49 +84,12 @@ class ChatTurn:
                 self.stage = None
 
 
-class HostInput(Protocol):
-    """A source of host speech (Studio mic, Fish call, a future Discord voice chat)."""
-
-    name: str
-
-    def speaking(self) -> bool:
-        """True while the host is talking through this source (or a turn from it is being dispatched)."""
-        ...
-
-
-class HostInputs:
-    """The registered host input sources. Order does not matter: any speaking source makes the host busy."""
+class StudioMicInput:
+    """The Studio page's push-to-talk (Personal mode only): each Studio socket reports `host_mic` active / inactive
+    (she yields). The host's words are private by kind, so nothing here is stamped."""
 
     def __init__(self) -> None:
-        self._sources: list[HostInput] = []
-
-    def register(self, source: HostInput) -> Callable[[], None]:
-        if source not in self._sources:
-            self._sources.append(source)
-
-        def unregister() -> None:
-            if source in self._sources:
-                self._sources.remove(source)
-        return unregister
-
-    def names(self) -> list[str]:
-        return [str(getattr(s, "name", "")) for s in self._sources]
-
-    def speaking(self) -> bool:
-        return any(s.speaking() for s in self._sources)
-
-
-class StudioMicInput:
-    """The Studio page's push-to-talk: each Studio socket reports `host_mic` active / inactive (she yields), and each
-    utterance is stamped when its mic opens (begin_capture). The stamp travels with its transcript to /api/chat, so
-    a socket that drops and reconnects meanwhile never restamps it."""
-
-    name = "studio_mic"
-
-    def __init__(self, stamp: Callable[[], Provenance] = lambda: UNSTAMPED) -> None:
         self._active: set[Any] = set()
-        self._stamp = stamp
-        self._captures: collections.OrderedDict[str, Provenance] = collections.OrderedDict()
 
     def set_active(self, key: Any, active: bool) -> None:
         if active:
@@ -148,33 +97,12 @@ class StudioMicInput:
         else:
             self._active.discard(key)
 
-    def begin_capture(self) -> str:
-        """A mic opened for one utterance: its stamp, under a one-time id."""
-        cid = secrets.token_hex(8)
-        self._captures[cid] = self._stamp()
-        while len(self._captures) > 64:
-            self._captures.popitem(last=False)
-        return cid
-
-    def claim(self, cid: Any) -> Provenance:
-        """The stamp of capture `cid`, once. Unknown, already claimed or missing: private."""
-        return self._captures.pop(cid, UNSTAMPED) if isinstance(cid, str) else UNSTAMPED
+    def clear(self) -> None:
+        """Stream mode: every open Studio mic is closed."""
+        self._active.clear()
 
     def speaking(self) -> bool:
         return bool(self._active)
-
-
-class FishCallInput:
-    """A Fish realtime call: a live session, or one still being created."""
-
-    name = "fish_call"
-
-    def __init__(self, runtime: Any) -> None:
-        self._rt = runtime
-
-    def speaking(self) -> bool:
-        fish = getattr(self._rt, "fish_duplex", None)
-        return bool(getattr(fish, "active_session_id", None) or getattr(self._rt, "_fish_start_tasks", None))
 
 
 class VoiceAdmission:
@@ -183,10 +111,7 @@ class VoiceAdmission:
     def __init__(self, runtime: Any, modes: ModeEpochs) -> None:
         self._rt = runtime
         self.modes = modes
-        self.host_inputs = HostInputs()
-        self.studio_mic = StudioMicInput(lambda: modes.stamp(ON_AIR_SOURCE))
-        self.host_inputs.register(self.studio_mic)
-        self.host_inputs.register(FishCallInput(runtime))
+        self.studio_mic = StudioMicInput()
         self._lanes: dict[str, ChatTurn | None] = {lane: None for lane in PUBLIC_LANES}
 
     # ------------------------------------------------------------------ mode
@@ -198,9 +123,15 @@ class VoiceAdmission:
         return self.modes.mode != "personal"
 
     # ------------------------------------------------------------------ busy checks
+    def host_speaking(self) -> bool:
+        """An open Studio mic, or a Fish realtime call (live, or still being created)."""
+        fish = getattr(self._rt, "fish_duplex", None)
+        return bool(self.studio_mic.speaking() or getattr(fish, "active_session_id", None)
+                    or getattr(self._rt, "_fish_start_tasks", None))
+
     def host_voice_busy(self) -> bool:
         interaction = getattr(getattr(self._rt, "rig", None), "get_interaction_state", lambda: "idle")()
-        return bool(self.host_inputs.speaking() or interaction in ("thinking", "listening"))
+        return bool(self.host_speaking() or interaction in ("thinking", "listening"))
 
     def public_voice_busy(self, owner: ChatTurn | None = None) -> bool:
         """A public lane must wait: the lanes are closed (personal mode), the host is talking, ANOTHER turn owns
@@ -222,7 +153,7 @@ class VoiceAdmission:
         return bool(callable(unplayed) and unplayed())
 
     # ------------------------------------------------------------------ ownership
-    def admit_private_turn(self, prov: Provenance) -> tuple[ChatTurn, ChatTurn | None, dict[str, Any] | None]:
+    def admit_private_turn(self) -> tuple[ChatTurn, ChatTurn | None, dict[str, Any] | None]:
         """Make a host request the owner of the conversation. ONE synchronous step (no await between reading the
         previous owner and installing the new one): if she is speaking, or a previous request is anywhere between
         admission and the end of its delivery, that is barged first. Returns (turn, previous owner, interrupt
@@ -240,7 +171,7 @@ class VoiceAdmission:
                 info = fn()
             elif prev is not None:
                 prev.barge()
-        turn = ChatTurn(prov)                      # private or on air: stamped before the request did anything
+        turn = ChatTurn()                          # the host's turns are private by kind
         rt._chat_turn = turn
         return turn, prev, info
 
@@ -318,4 +249,4 @@ class VoiceAdmission:
 
     def status(self) -> dict[str, Any]:
         return {"mode": self.modes.mode, "modeEpoch": self.modes.epoch, "publicLanesOpen": self.public_lanes_open(),
-                "hostInputs": self.host_inputs.names(), "hostSpeaking": self.host_inputs.speaking()}
+                "hostSpeaking": self.host_speaking()}

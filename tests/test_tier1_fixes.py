@@ -3737,9 +3737,7 @@ def test_r2_page_guards(tmp: Path) -> None:
     # --- app.js really uses the guards where the audit found the holes
     start_live = js_between(js, "async function startLivePtt(", "function stopLivePtt(")
     check("R2-04. page: the realtime turn is registered when its mic tracks exist - before the worklet loads",
-          0 < start_live.find("live.turn = openPttTurn(() => teardownLive(live));") < start_live.find("audioWorklet.addModule(")
-          and re.sub(r"\s+", " ", js_between(js, "function openPttTurn(release) {", "return turn;")).startswith(
-              "function openPttTurn(release) { const turn = ptt.open(release);")   # (the capture stamp comes after)
+          0 < start_live.find("live.turn = ptt.open(() => teardownLive(live));") < start_live.find("audioWorklet.addModule(")
           and "if (!ptt.live(live.turn)) return null;" in start_live)
     check("R2-04. page: a Fish call drops every push-to-talk turn first, and a transcript only leaves through settle()",
           "this.releasePtt?.();" in js_between(js, "async toggleFishCall()", "rerenderPanel(")

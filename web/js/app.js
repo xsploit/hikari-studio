@@ -951,6 +951,7 @@ async function boot() {
         store.config = msg.config;
         store.onPatchVision?.();                   // vision switched off / re-pointed from another tab
         store.onVoiceInterruptionsChange?.();
+        store.onStudioModeChange?.();              // Stream (the OBS stream went live): the mic is off
       } else if (msg.type === 'model_changed') {
         stateGate.bump();
         // Another puppet is on stage (switched here, in another tab, by a profile or after a delete): adopt its
@@ -970,6 +971,7 @@ async function boot() {
         // A Character Profile was activated (maybe from another tab): adopt the full state.
         store.activeProfileId = typeof msg.profileId === 'string' ? msg.profileId : '';
         store.applyState(msg.state);
+        store.onStudioModeChange?.();
         store.rerenderPanel();
       }
     };
@@ -1030,11 +1032,23 @@ async function boot() {
   }
   store.releasePtt = cancelPtt;
 
+  /** Stream mode: the Studio mic is for Personal mode only - the button is off and an open push-to-talk closes. */
+  function syncStreamMic() {
+    const stream = store.config?.studio?.mode === 'stream';
+    btnMic.disabled = stream;
+    btnMic.title = stream ? 'Mic is for Personal mode' : 'Push-to-talk · mute/unmute during a call';
+    if (stream && (pttLive || pttRec || pttStarting || voiceMonitor)) cancelPtt();
+    store.redrawStudioMode?.();
+  }
+  store.onStudioModeChange = syncStreamMic;
+  syncStreamMic();
+
   const replyAudible = () => pcmVoice.sources.size > 0
     || (!audioEl.paused && !audioEl.ended && audioEl.readyState >= 2);
 
   function canWatchForInterruptions() {
-    return store.config?.ai?.voiceInterruptions === true && document.visibilityState === 'visible'
+    return store.config?.ai?.voiceInterruptions === true && store.config?.studio?.mode !== 'stream'
+      && document.visibilityState === 'visible'
       && document.hasFocus() && !store.fishCall?.connected && !store.fishCall?.connecting
       && !pttStarting && !pttLive && !pttRec && replyAudible();
   }
@@ -1088,10 +1102,10 @@ async function boot() {
   window.addEventListener('pagehide', cancelPtt);
   document.addEventListener('visibilitychange', syncVoiceFocus);
 
-  async function handleTranscript(r, capture) {
+  async function handleTranscript(r) {
     if (r && r.ok && r.text) {
       showSubtitle('you', r.text, 3.5);
-      await sendChatText(r.text, { capture });
+      await sendChatText(r.text);
     } else {
       showSubtitle('stt', r?.error || 'No speech detected.', 3.5);
     }
@@ -1102,20 +1116,11 @@ async function boot() {
     if (!ptt.settle(turn)) return;               // cancelled meanwhile (a call owns the mic now) or already done
     hostChatDispatches += 1;                     // keep host priority until the chat endpoint takes the correction
     try {
-      await handleTranscript(r, turn.capture);
+      await handleTranscript(r);
     } finally {
       hostChatDispatches -= 1;
       syncHostMic();
     }
-  }
-
-  /** A push-to-talk turn opens: the server stamps its mic NOW (POST /api/capture). The id goes with the transcript
-   *  to /api/chat, so the utterance keeps the audience it was spoken under - a socket reconnect never restamps it. */
-  function openPttTurn(release) {
-    const turn = ptt.open(release);
-    turn.capture = fetch('/api/capture', { method: 'POST' }).then((r) => r.json())
-      .then((d) => String(d?.captureId || '')).catch(() => '');
-    return turn;
   }
 
   /** The turn ends with a message instead of a transcript. */
@@ -1225,7 +1230,7 @@ async function boot() {
                    voiceGate: monitor?.gate, interruption: null };
     // Registered NOW - the mic tracks exist - not when the worklet has finished loading: a Fish call that starts
     // during the load releases this capture at once through the ledger.
-    live.turn = openPttTurn(() => teardownLive(live));
+    live.turn = ptt.open(() => teardownLive(live));
     if (monitor) monitor.live = live;
     else pttLive = live;
     try {
@@ -1370,7 +1375,7 @@ async function boot() {
     live.timer = setTimeout(() => transcribeCapture(live), PTT_FINAL_WAIT_MS);
   }
 
-  async function sendChatText(message, { includeScreen = false, capture = null } = {}) {
+  async function sendChatText(message, { includeScreen = false } = {}) {
     if (!message) return;
     if (store.fishCall.connected) {
       // Never bypass an active Drama 3 / Live 3 call to /api/chat (prevents overlapping TTS voice streams!).
@@ -1383,10 +1388,6 @@ async function boot() {
     btnVision.classList.toggle('busy', look);
     try {
       const payload = look ? { message, includeScreen: true } : { message };
-      if (capture) {                               // a transcript: private unless its capture was stamped on air
-        payload.voice = true;
-        payload.captureId = await capture;
-      }
       // Source "browser" = this page's own display picker: the server never captures the desktop in its place, so
       // a look at the screen can only use a frame sent from here (while the share is running).
       if ((store.config?.vision?.source || 'desktop') === 'browser' && store.config?.vision?.enabled !== false) {
@@ -1818,6 +1819,7 @@ async function boot() {
 
   // In a live call the mic toggles WebRTC mute. Outside a call, push-to-talk auto-sends a transcript to chat.
   btnMic.addEventListener('click', async () => {
+    if (btnMic.disabled) return;                   // Stream mode: the mic is for Personal mode
     if (store.fishCall.connected) {
       await store.fishCall.toggleMic();
       return;
@@ -1883,7 +1885,7 @@ async function boot() {
   function startRecorderPtt(stream, local) {
     const rec = { stream, recorder: new MediaRecorder(stream), chunks: [], budget: new RecorderBudget(),
                   timer: 0, abort: null, turn: null, local };
-    rec.turn = openPttTurn(() => teardownRec(rec));
+    rec.turn = ptt.open(() => teardownRec(rec));
     rec.turn.state = 'recording';
     pttRec = rec;
     rec.recorder.ondataavailable = (e) => {

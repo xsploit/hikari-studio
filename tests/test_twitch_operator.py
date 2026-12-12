@@ -258,7 +258,7 @@ class StudioWiringTests(unittest.IsolatedAsyncioTestCase):
         self.gateway = SimpleNamespace(configured=True, complete=AsyncMock(side_effect=AssertionError("no model call")))
         self.runtime = SimpleNamespace(
             config=SimpleNamespace(data={"ai": {"twitchChatEnabled": True, "twitchChannel": CH,
-                                                "twitchOperatorCommands": True}}),
+                                                "twitchOperatorCommands": True}, "studio": {"mode": "stream"}}),
             hooks=self.hooks, plugins=SimpleNamespace(plugins={"etlegacy_game": self.plugin}),
             start_loop=lambda _: None, stop_loop=lambda: None, _shutdown_task=None, _fish_ended_on_shutdown=True,
             _chat_turn=None, _interaction_state="idle", ai=SimpleNamespace(gateway=self.gateway, notes=None),

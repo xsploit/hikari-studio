@@ -1,7 +1,8 @@
 """Property test: random interleavings of Studio mode switches and turns never put private content on air.
 
 Each run is seeded: a random start mode, then 5-10 random actions - a mode switch (awaited, or left in flight so
-switches overlap), a host message, a viewer mention or a narrator beat - with random gaps, while the fakes add
+switches overlap; a switch to Stream with a host turn still in flight is the go-live case), a host message, a viewer
+mention or a narrator beat - with random gaps, while the fakes add
 random latency to every model call, review and synthesis, so switches land at random points of the turns in flight.
 Private state is seeded (history, notes, interruption note, a Watch view), prompts are rendered by the real
 AICompanion._messages and the on-air ledger is the real one (temp SQLite). Every reply carries the tag of the
@@ -10,16 +11,15 @@ input it answers (QH host, QV viewer, QN narrator beat), and an event log record
 
 The oracle knows nothing about provenance - only that log and the rule that the audience depends on the kind of
 source: Twitch chat and game events are public whatever the mode (a mention or beat sent in Personal may appear in
-later public prompts as context - it is just never voiced), host words are private unless sent in Stream:
-  - no private host text (a message sent outside Stream, or its reply), no seeded private marker and no
-    "Host reply" ever reaches the OBS voice, the ledger or a public prompt;
-  - a viewer or narrator line is heard on OBS only if it was sent outside Personal and no switch to Personal
-    happened between its send and that moment;
-  - a co-host line is heard on OBS only if its host message was sent in Stream and the Studio never left Stream
+later public prompts as context - it is just never voiced), host words are private in every mode:
+  - no host text (any host message, or its reply), no seeded private marker and no "Host reply" ever reaches the
+    OBS voice, the ledger or a public prompt;
+  - a host message sent in Stream is refused (409) and generates nothing;
+  - a viewer or narrator line is heard on OBS only if it was sent in Stream and no switch to Personal happened
     between its send and that moment;
   - every ledger line was heard on OBS, phrase by phrase;
   - afterwards nothing is left blocked: not "thinking", not "listening", the public lanes are free and a new
-    mention in Auto goes on air.
+    mention in Stream goes on air.
 
     py -3.13 -B tests/test_mode_property.py          (PROP_RUNS=200 and PROP_SEED=20261211 by default)
 """
@@ -50,8 +50,8 @@ from test_mode_transitions import ledger_rows, real_ledger  # noqa: E402
 
 RUNS = int(os.environ.get("PROP_RUNS", "200"))
 SEED = int(os.environ.get("PROP_SEED", "20261211"))
-MODES = ("personal", "auto", "stream")
-PUBLIC_LANES = ("cohost", "twitch", "commentary")
+MODES = ("personal", "stream")
+PUBLIC_LANES = ("twitch", "commentary")
 TAG = re.compile(r"\bQ([HVN])(\d+)\b")      # QH4: survives speech-text cleaning
 
 
@@ -95,11 +95,9 @@ class PropAI(FakeAI):
             self.prompts.append(("chat", blob))
             self.generations.append(("chat", text))
             return f"Host reply {latest('H', text, blob)}."
-        lane = "cohost" if self.is_cohost(context) else "twitch"
-        self.prompts.append((lane, blob))
-        self.generations.append((lane, text))
-        line = (f"Co-host reply {latest('H', text, blob)}." if lane == "cohost"
-                else f"Viewer reply {latest('V', text, blob)}.")     # the mention it answers, not context
+        self.prompts.append(("twitch", blob))
+        self.generations.append(("twitch", text))
+        line = f"Viewer reply {latest('V', text, blob)}."          # the mention it answers, not context
         result = await reply_guard(line)
         self.last_error = "" if result else "Public chat reply skipped."
         return result
@@ -119,13 +117,11 @@ class PropAI(FakeAI):
 
     async def generate_reply_with_voice(self, text, ctx, *, on_segment=None, on_stream=None, ephemeral=False,
                                         phrase_gate=None, messages=None, lane="chat", fish_model=None, **kw):
-        if self.is_cohost(ctx):
-            lane = "cohost"
         blob = (text or "") + (json.dumps(messages, default=str) if messages is not None else self.render(ctx, kw))
         self.prompts.append((lane, blob))
         self.generations.append((lane, blob))
-        tag = latest({"cohost": "H", "twitch": "V", "commentary": "N"}.get(lane, "H"),
-                     *((text or "", blob) if lane in ("cohost", "twitch") else (blob,)))
+        tag = latest({"twitch": "V", "commentary": "N"}.get(lane, "H"),
+                     *((text or "", blob) if lane == "twitch" else (blob,)))
         phrases = [f"First part {tag}. ", f"Second part {tag}. "]
         said: list[str] = []
         await self.jitter()
@@ -230,10 +226,15 @@ class ModeInterleavingPropertyTests(AppCase):
                 if act == "host":
                     self.admitted[n] = asyncio.Event()
                     self.log.append(("send", "H", n))
-                    hosts.append(asyncio.ensure_future(
-                        self.client.post("/api/chat", json={"message": f"a thought QH{n}"})))
-                    if not await wait_for(self.admitted[n].is_set, 4.0):
-                        problems.append(f"host QH{n} never admitted")
+                    post = self.client.post("/api/chat", json={"message": f"a thought QH{n}"})
+                    if rt.modes.mode == "stream":             # the Studio chat is off in Stream
+                        resp = await post
+                        if resp.status != 409 or self.admitted[n].is_set():
+                            problems.append(f"host QH{n} was taken in Stream ({resp.status})")
+                    else:
+                        hosts.append(asyncio.ensure_future(post))
+                        if not await wait_for(self.admitted[n].is_set, 4.0):
+                            problems.append(f"host QH{n} never admitted")
                 elif act == "viewer":
                     self.log.append(("send", "V", n))
                     await self.callback(mention(f"what now QV{n}?", n))
@@ -273,13 +274,11 @@ class ModeInterleavingPropertyTests(AppCase):
     def oracle(self, initial: str) -> list[str]:
         problems: list[str] = []
         sends: dict[tuple[str, int], int] = {}
-        mode, private = initial, set()
+        private: set[tuple[str, int]] = set()
         for i, entry in enumerate(self.log):
-            if entry[0] == "mode":
-                mode = entry[1]
-            elif entry[0] == "send":
+            if entry[0] == "send":
                 sends[(entry[1], entry[2])] = i
-                if entry[1] == "H" and mode != "stream":
+                if entry[1] == "H":                         # host words: private in every mode
                     private.add(("H", entry[2]))
 
         def leaks(where: str, text: str) -> None:
@@ -309,8 +308,8 @@ class ModeInterleavingPropertyTests(AppCase):
                     if e[0] == "mode":
                         sent_in = e[1]
                 between = [e[1] for e in self.log[i + 1:j] if e[0] == "mode"]
-                if kind == "H" and (sent_in != "stream" or any(m != "stream" for m in between)):
-                    problems.append(f"co-host QH{n} on OBS after leaving Stream ({sent_in} {between})")
+                if kind == "H":
+                    problems.append(f"host QH{n} on OBS ({sent_in} {between})")
                 if kind in "VN" and (sent_in == "personal" or "personal" in between):
                     problems.append(f"Q{kind}{n} on OBS after Personal ({sent_in} {between})")
             if TAG.search(entry[1]) is None:
@@ -327,11 +326,11 @@ class ModeInterleavingPropertyTests(AppCase):
             problems.append(f"left {rt._interaction_state}")
         if rt.voice.public_lanes_open() and rt.voice.public_voice_busy():
             problems.append("a public lane stayed busy")
-        await self.post_mode("auto")
+        await self.post_mode("stream")
         mark = len(self.log)
         await self.callback(mention("anyone there? QV999", 999))
         if not await wait_for(lambda: any(e[0] == "obs" and "QV999" in e[1] for e in self.log[mark:]), 10.0):
-            problems.append("a new mention in Auto never went on air")
+            problems.append("a new mention in Stream never went on air")
         return problems
 
     async def test_random_switch_and_turn_interleavings_keep_private_content_off_air(self):

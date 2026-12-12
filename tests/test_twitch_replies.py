@@ -129,16 +129,16 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_obs_voice_only_receives_public_audio(self):
         from unittest.mock import Mock
 
-        from modules.public_sink import ModeEpochs, PublicSink
+        from modules.public_sink import UNSTAMPED, ModeEpochs, PublicSink
 
         desktop = SimpleNamespace(stage_only=False, obs_voice=False, offer_reliable=Mock())
         overlay = SimpleNamespace(stage_only=True, obs_voice=True, offer_reliable=Mock())
         silent = SimpleNamespace(stage_only=True, obs_voice=False, offer_reliable=Mock())
-        modes = ModeEpochs("auto")
+        modes = ModeEpochs("stream")
         runtime = SimpleNamespace(_viewer_lanes=lambda _: [desktop, overlay, silent],
                                   sink=PublicSink(modes, write=AsyncMock()))
         runtime._public_voice = lambda payload, prov: server.StudioRuntime._public_voice(runtime, payload, prov)
-        host, viewer = modes.stamp("cohost"), modes.stamp("twitch")    # Auto: the host private, a viewer public
+        host, viewer = UNSTAMPED, modes.stamp("twitch")    # the host is private by kind, a viewer public
 
         private = {"type": "speech", "text": "private fixture", "audioUrl": "/uploads/audio/tts_private.wav"}
         public = {"type": "speech", "text": "on-air fixture", "source": "twitch",
@@ -209,7 +209,7 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
             ai=ai, config=SimpleNamespace(data={"ai": {
                 "twitchChatEnabled": True, "twitchChannel": "example", "twitchReplyIntervalSec": 0,
                 "twitchOutputReview": True,                  # this test exercises the optional output review
-            }}),
+            }, "studio": {"mode": "stream"}}),
             start_loop=lambda _: None, stop_loop=lambda: None, _shutdown_task=None, _fish_ended_on_shutdown=True,
             _chat_turn=busy, hooks=server.HookRegistry(), receipts=server.Receipts(),
             decisions=SimpleNamespace(
@@ -228,8 +228,7 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
         async with TestClient(TestServer(app, host="127.0.0.1")) as client:
             status = await (await client.get("/api/twitch/status")).json()
             self.assertTrue(status["replyReady"])
-            ws = await client.ws_connect("/ws")
-            await ws.send_json({"type": "host_mic", "active": True})
+            runtime._fish_start_tasks = {"call starting"}           # the host is busy: the lanes are held
             await callback(message("How are you?", 9, login="alice"))
             await asyncio.sleep(0.05)
             self.assertIs(runtime._chat_turn, busy)
@@ -237,7 +236,7 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
             busy.finish()
             await asyncio.sleep(0.35)
             gateway.complete.assert_not_called()
-            await ws.close()
+            runtime._fish_start_tasks = set()
             await asyncio.wait_for(rejected.wait(), 2)
             runtime.deliver_reply.assert_not_awaited()
             await callback(message("What games are you playing?", 9, login="alice"))

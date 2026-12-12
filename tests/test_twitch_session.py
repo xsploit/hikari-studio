@@ -254,21 +254,18 @@ class ModerationClearTests(SuspendedTurnCase):
 
 
     async def test_clear_by_login_drops_that_viewers_queued_mentions(self):
-        ws = await self.client.ws_connect("/ws")
-        await ws.send_json({"type": "host_mic", "active": True})      # the lanes are held: both stay queued
-        await asyncio.sleep(0.05)
+        self.rt._fish_start_tasks = {"call starting"}                 # the lanes are held: both stay queued
         await self.callback(mention("say this", 11, login="mallory"))
         await self.callback(mention("hi there", 12, login="alice"))
         self.assertEqual(len(self.rt.twitch_replies.pending), 2)
         await self.clear(TwitchClearEvent(channel=CH, login="Mallory"))
-        await ws.send_json({"type": "host_mic", "active": False})
+        self.rt._fish_start_tasks = set()
         self.assertTrue(await wait_for(lambda: self.twitch_generations() >= 1))
         self.assertTrue(await self.idle())
         await asyncio.sleep(0.3)
         prompts = [text for lane, text in self.ai.generations if lane == "twitch"]
         self.assertEqual(len(prompts), 1)
         self.assertIn("@alice", prompts[0])
-        await ws.close()
 
 
 class ChannelChangeTests(SuspendedTurnCase):
@@ -289,18 +286,15 @@ class ChannelChangeTests(SuspendedTurnCase):
         self.assertEqual(self.intake.set_channel.await_args_list[-1].args, ("otherchannel",))
 
     async def test_channel_change_drops_queued_mentions(self):
-        ws = await self.client.ws_connect("/ws")
-        await ws.send_json({"type": "host_mic", "active": True})
-        await asyncio.sleep(0.05)
+        self.rt._fish_start_tasks = {"call starting"}                 # the lanes are held: it stays queued
         await self.callback(mention("queued", 13))
         self.assertTrue(self.rt.twitch_replies.has_pending())
         await self.set_channel("otherchannel")
         await self.set_channel(CH)
-        await ws.send_json({"type": "host_mic", "active": False})
+        self.rt._fish_start_tasks = set()
         await asyncio.sleep(0.6)
         self.assertEqual(self.twitch_generations(), 0)
         self.assertFalse(self.rt.twitch_replies.has_pending())
-        await ws.close()
 
     async def test_a_to_b_to_a_during_synthesis(self):
         self.synth_gate.clear()
