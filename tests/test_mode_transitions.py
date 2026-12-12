@@ -235,6 +235,83 @@ class ReviewedSeamTests(ModeCase):
         await asyncio.sleep(2.5)                                          # past every requeue backoff
         self.assertEqual(len([s for s in rt.speeches() if s[0] == "twitch"]), 1)    # "hello?" never got one
 
+    async def test_an_unplayed_fallback_rest_of_a_twitch_reply_is_not_on_the_record(self):
+        """Fish streamed her first phrase, then broke: the rest goes out as a fallback WAV, still loading when the
+        turn ends. The stream stops before it plays - only the phrase that was heard is on the record."""
+        from test_voice_admission import pcm_blocks
+        rt = self.rt
+        ledger = real_ledger(self)
+        self.ai.public_voice_inline = True
+        orig_synth = self.ai.synthesize_tts
+        held: list[str] = []
+
+        async def synth(text, emotion=None, **kw):
+            wav = await orig_synth(text, emotion, **kw)
+            held.append(wav.name)
+            rt.lipsync.hold[wav.name] = threading.Event()                 # the fallback WAV is still loading
+            return wav
+
+        async def broken_stream(text, ctx, *, on_stream=None, phrase_gate=None, lane="chat", **_kw):
+            self.ai.generations.append((lane, text))
+            if not await phrase_gate(["Heard phrase. "]):
+                return "", None
+
+            async def chunks():
+                for block in pcm_blocks():
+                    yield block
+            await on_stream(0, "Heard phrase. ", 24000, chunks())
+            self.ai.last_turn = {"tts": {}, "unvoiced": "Never heard rest."}     # Fish broke after phrase one
+            return "Heard phrase. Never heard rest.", None
+        self.ai.synthesize_tts, self.ai.generate_reply_with_voice = synth, broken_stream
+        await self.callback(mention("tell me more", 46))
+        self.assertTrue(await wait_for(lambda: held and held[0] in rt.lipsync.loading))
+        await asyncio.sleep(0.2)                                         # (the turn waits for the queued rest)
+        self.assertEqual(ledger_rows(ledger), [])
+        await self.set_mode("personal")                                  # the stream stops before the rest plays
+        rt.lipsync.hold[held[0]].set()
+        self.assertTrue(await wait_for(lambda: rt._segment_player is None))
+        await asyncio.sleep(0.3)
+        self.assertEqual([r[2] for r in ledger_rows(ledger)], ["Heard phrase."])
+        session = self.intake.on_clear.__self__
+        self.assertEqual([reply for *_h, reply in session.public_history], ["Heard phrase."])
+
+    async def test_an_unplayed_fallback_rest_of_a_narration_is_not_on_the_record(self):
+        """The narrator's version of the same: her first phrase streamed, the rest is a fallback WAV the stream stop
+        cuts off before it plays."""
+        from test_voice_admission import beat, pcm_blocks
+        rt = self.rt
+        ledger = real_ledger(self)
+        self.ai.public_voice_inline = True
+        orig_synth = self.ai.synthesize_tts
+        held: list[str] = []
+
+        async def synth(text, emotion=None, **kw):
+            wav = await orig_synth(text, emotion)
+            held.append(wav.name)
+            rt.lipsync.hold[wav.name] = threading.Event()
+            return wav
+
+        async def broken_stream(_text, _ctx, *, on_stream=None, phrase_gate=None, lane="chat", **_kw):
+            self.ai.generations.append((lane, ""))
+            if not await phrase_gate(["Heard narration. "]):
+                return "", None
+
+            async def chunks():
+                for block in pcm_blocks():
+                    yield block
+            await on_stream(0, "Heard narration. ", 24000, chunks())
+            self.ai.last_turn = {"tts": {}, "unvoiced": "Never heard narration."}
+            return "Heard narration. Never heard narration.", None
+        self.ai.synthesize_tts, self.ai.generate_reply_with_voice = synth, broken_stream
+        self.assertTrue(rt.enqueue_commentary(beat()))
+        self.assertTrue(await wait_for(lambda: held and held[0] in rt.lipsync.loading))
+        await asyncio.sleep(0.2)
+        self.assertEqual(ledger_rows(ledger), [])
+        await self.set_mode("personal")
+        rt.lipsync.hold[held[0]].set()
+        self.assertTrue(await wait_for(lambda: [r[2] for r in ledger_rows(ledger)] == ["Heard narration."]),
+                        ledger_rows(ledger))
+
     async def test_a_twitch_reply_that_aired_stays_on_the_record_when_personal_starts_before_it_settles(self):
         """Her reply to a mention already reached OBS while its reaction decision is still pending; a switch to
         Personal then purges only replies that have not aired - this one is in the ledger and the reply history."""

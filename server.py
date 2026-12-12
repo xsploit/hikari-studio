@@ -3005,7 +3005,15 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         if not player._audible and not unvoiced:
             return ""
         runtime.rig.trigger_temp_action(act, duration=max(2.6, player.remaining() + 0.6))
-        await sink.when_aired(owner.prov, lambda: sink.record(owner.prov, clean, channel=event["channel"]))
+
+        async def _record() -> None:
+            said = await _heard(player, clean)
+            if said:
+                await sink.record(owner.prov, said, channel=event["channel"])
+
+        async def _record_when_played() -> None:
+            runtime.spawn(_record())                      # (its own task: the death cut below keeps watching)
+        await sink.when_aired(owner.prov, _record_when_played)
         print(f"[Hikari Studio] Entertain commentary (streamed): kind={event.get('kind', '')} "
               f"status={event.get('status', '')} firstAudioMs={(turn.get('tts') or {}).get('firstAudioMs')}", flush=True)
         if health_before:
@@ -3317,6 +3325,14 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         if (commentary_turn is not None and commentary_turn.active and commentary_phase == "preparing"
                 and (commentary_time_sensitive or not only_time_sensitive)):
             commentary_turn.barge()
+
+    async def _heard(player: SegmentPlayer | None, text: str) -> str:
+        """What the audience heard of a public reply: a part still queued (the fallback WAV for the rest of a broken
+        Fish stream) is waited for, and if it was cut off only what played counts."""
+        if player is None or not player.has_unplayed():
+            return text
+        await asyncio.wait({player.task})
+        return player.snapshot_progress()[0] if player._cancelled else text
 
     async def _purge_ledger(channel: str, **selector: Any) -> None:
         if runtime.onair is not None:
@@ -4142,16 +4158,19 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         # (started with the request; awaited only after her voice started)
         user_decision = await _settle_decision(user_task, "user")
         clean = evt.get("text", "")
-        if clean and public and not turn.get("incomplete"):
+        # Only what was heard goes on the record: a queued rest is waited for here, while the turn is still in flight
+        # (so a moderator's removal meanwhile still counts).
+        heard = await _heard(player, clean) if public else clean
+        if heard and public and not turn.get("incomplete"):
             async def _remember() -> None:
                 """Once her reply reached the audience (PublicSink: audio, or the text with TTS off) - now, or when
-                a queued WAV starts - it joins the public history, the co-host thread and the ledger."""
-                if twitch and twitch_session.record_reply(turn_twitch_channel, twitch_trigger, msg, clean):
+                a queued WAV starts - it joins the public history and the ledger."""
+                if twitch and twitch_session.record_reply(turn_twitch_channel, twitch_trigger, msg, heard):
                     # its own task, awaited shielded: a reply worker cancelled meanwhile (channel change, shutdown)
                     # never cuts the write off before the purge-again of a message a moderator removed (ledger_write)
                     await asyncio.shield(runtime.spawn(twitch_session.ledger_write(
                         turn_twitch_channel, twitch_trigger,
-                        lambda: sink.record(owner.prov, clean, channel=turn_twitch_channel,
+                        lambda: sink.record(owner.prov, heard, channel=turn_twitch_channel,
                                             msg_id=twitch_trigger.id if twitch_trigger else "",
                                             login=twitch_trigger.login if twitch_trigger else ""))))
             await sink.when_aired(owner.prov, _remember)
