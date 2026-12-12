@@ -294,7 +294,7 @@ class MiniRuntime:
     def stop_loop(self) -> None:
         pass
 
-    async def broadcast_json(self, msg: dict, exclude: Any = None) -> None:
+    async def broadcast_json(self, msg: dict, exclude: Any = None, **_kw) -> None:
         self.broadcasts.append(msg)
 
     def set_interaction(self, state: str) -> None:
@@ -571,7 +571,7 @@ def test_wave_timing() -> None:
             def spawn(self, coro: Any) -> asyncio.Task:
                 return asyncio.ensure_future(coro)
 
-            async def broadcast_json(self, msg: dict, exclude: Any = None) -> None:
+            async def broadcast_json(self, msg: dict, exclude: Any = None, **_kw) -> None:
                 pass
 
         rt = Rt()
@@ -603,7 +603,7 @@ class StageRuntime:
     def spawn(self, coro: Any) -> asyncio.Task:
         return asyncio.ensure_future(coro)
 
-    async def broadcast_json(self, msg: dict, exclude: Any = None) -> None:
+    async def broadcast_json(self, msg: dict, exclude: Any = None, **_kw) -> None:
         self.broadcasts.append(msg)
 
     def set_interaction(self, state: str) -> None:
@@ -3836,7 +3836,7 @@ async def test_r3_watch_source(tmp: Path) -> None:
         def send_json(self, ws: Any, payload: dict) -> bool:
             return True
 
-        async def broadcast_json(self, msg: dict, exclude: Any = None) -> None:
+        async def broadcast_json(self, msg: dict, exclude: Any = None, **_kw) -> None:
             self.broadcasts.append(msg)
             self.excluded.append(exclude)
 

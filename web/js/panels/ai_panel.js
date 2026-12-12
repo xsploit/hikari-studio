@@ -3,6 +3,7 @@
 import { btn, choiceRows, el, group, more, row, selectEl, segmented, selectRow, slider, textIn, toggle, withCurrent } from '../ui.js';
 import { jsonFetch, renderVoiceDesigner, softRerender, tagged } from './voice_design.js';
 import { renderSpokenBrain } from './spoken_brain.js';
+import { renderStudioMode } from './studio_mode.js';
 
 const BRAIN_MODES = [
   ['fish_duplex', 'Fish Real-Time Duplex', 'Fish LLM + live full-duplex voice — lowest latency'],
@@ -790,6 +791,8 @@ export function renderAiPanel(store) {
       visionModeRow(),
       row({ title: 'Sample voice take', desc: 'Play a test line through the lip-sync pipeline', control: btn('Play', () => store.playSample()) }),
     ]),
+
+    renderStudioMode(store),
 
     group('Twitch Chat', [
       row({ title: 'Channel username',

@@ -129,19 +129,31 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_obs_voice_only_receives_public_audio(self):
         from unittest.mock import Mock
 
+        from modules.public_sink import UNSTAMPED, ModeEpochs, PublicSink
+
         desktop = SimpleNamespace(stage_only=False, obs_voice=False, offer_reliable=Mock())
         overlay = SimpleNamespace(stage_only=True, obs_voice=True, offer_reliable=Mock())
         silent = SimpleNamespace(stage_only=True, obs_voice=False, offer_reliable=Mock())
-        runtime = SimpleNamespace(_viewer_lanes=lambda _: [desktop, overlay, silent])
+        modes = ModeEpochs("stream")
+        runtime = SimpleNamespace(_viewer_lanes=lambda _: [desktop, overlay, silent],
+                                  sink=PublicSink(modes, write=AsyncMock()))
+        runtime._public_voice = lambda payload, prov: server.StudioRuntime._public_voice(runtime, payload, prov)
+        host, viewer = UNSTAMPED, modes.stamp("twitch")    # the host is private by kind, a viewer public
 
         private = {"type": "speech", "text": "private fixture", "audioUrl": "/uploads/audio/tts_private.wav"}
         public = {"type": "speech", "text": "on-air fixture", "source": "twitch",
                   "audioUrl": "/uploads/audio/tts_public.wav"}
+        labelled = {"type": "speech", "text": "a public label only", "source": "twitch",
+                    "audioUrl": "/uploads/audio/tts_label.wav"}             # no provenance: never OBS
         interrupt = {"type": "interrupt", "spoken": "private fixture"}
-        for event in (private, public, interrupt):
-            await server.StudioRuntime.broadcast_json(runtime, event)
+        late = {"type": "speech", "text": "after Personal", "source": "twitch",
+                "audioUrl": "/uploads/audio/tts_late.wav"}                  # the viewer turn, now stale
+        for event, prov in ((private, host), (public, viewer), (labelled, None), (interrupt, None)):
+            await server.StudioRuntime.broadcast_json(runtime, event, prov=prov)
+        modes.switch("personal")
+        await server.StudioRuntime.broadcast_json(runtime, late, prov=viewer)
         self.assertEqual([json.loads(c.args[0]) for c in desktop.offer_reliable.call_args_list],
-                         [private, public, interrupt])
+                         [private, public, labelled, interrupt, late])
         self.assertEqual([json.loads(c.args[0]) for c in overlay.offer_reliable.call_args_list],
                          [public, {"type": "interrupt"}])
         silent.offer_reliable.assert_not_called()
@@ -180,10 +192,11 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
             ai.last_error = "" if result else "Public chat reply skipped."
             return result
 
-        async def deliver(reply, decision_task, *, source, on_playback_start, **_kwargs):
-            self.assertEqual(source, "twitch")
+        async def deliver(reply, decision_task, *, prov, on_playback_start, **_kwargs):
+            self.assertEqual((prov.lane, prov.public), ("twitch", True))
             on_playback_start()
             result = {"text": reply, "audioUrl": "/uploads/audio/tts_fixture.wav"}
+            runtime.sink.voice(prov, {"type": "speech", **result})   # (speak_text's broadcast as playback starts)
             return result, await decision_task
 
         async def record_onair(*_args, **_kwargs):
@@ -196,15 +209,16 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
             ai=ai, config=SimpleNamespace(data={"ai": {
                 "twitchChatEnabled": True, "twitchChannel": "example", "twitchReplyIntervalSec": 0,
                 "twitchOutputReview": True,                  # this test exercises the optional output review
-            }}),
+            }, "studio": {"mode": "stream"}}),
             start_loop=lambda _: None, stop_loop=lambda: None, _shutdown_task=None, _fish_ended_on_shutdown=True,
             _chat_turn=busy, hooks=server.HookRegistry(), receipts=server.Receipts(),
             decisions=SimpleNamespace(
                 resolve_decider=lambda: "heuristic", decide=AsyncMock(return_value=Decision(source="reply"))),
             decide_and_apply=AsyncMock(return_value=Decision(source="user")), set_interaction=lambda _: None,
             ensure_memory=AsyncMock(), onair_block=lambda *_a, **_k: "", onair_record=AsyncMock(side_effect=record_onair),
-            handle_interrupt=lambda: {"interrupted": False, "spoken": ""}, broadcast_json=AsyncMock(),
-            deliver_reply=AsyncMock(side_effect=deliver),
+            handle_interrupt=lambda barge=True: {"interrupted": False, "spoken": ""}, broadcast_json=AsyncMock(),
+            deliver_reply=AsyncMock(side_effect=deliver), onair_record_fact=AsyncMock(),
+            spawn=asyncio.ensure_future,                 # (StudioRuntime.spawn: the ledger write runs as its own task)
             memory=SimpleNamespace(close=AsyncMock(), last_recall=[]),
             attach_viewer=lambda *args, **kwargs: None, detach_viewer=lambda _: None,
         )
@@ -214,8 +228,7 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
         async with TestClient(TestServer(app, host="127.0.0.1")) as client:
             status = await (await client.get("/api/twitch/status")).json()
             self.assertTrue(status["replyReady"])
-            ws = await client.ws_connect("/ws")
-            await ws.send_json({"type": "host_mic", "active": True})
+            runtime._fish_start_tasks = {"call starting"}           # the host is busy: the lanes are held
             await callback(message("How are you?", 9, login="alice"))
             await asyncio.sleep(0.05)
             self.assertIs(runtime._chat_turn, busy)
@@ -223,7 +236,7 @@ class TwitchRoutingTests(unittest.IsolatedAsyncioTestCase):
             busy.finish()
             await asyncio.sleep(0.35)
             gateway.complete.assert_not_called()
-            await ws.close()
+            runtime._fish_start_tasks = set()
             await asyncio.wait_for(rejected.wait(), 2)
             runtime.deliver_reply.assert_not_awaited()
             await callback(message("What games are you playing?", 9, login="alice"))

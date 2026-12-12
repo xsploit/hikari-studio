@@ -549,7 +549,7 @@ class StageRuntime:
         t.add_done_callback(self._bg.discard)
         return t
 
-    async def broadcast_json(self, msg: dict[str, Any], exclude: Any = None) -> None:
+    async def broadcast_json(self, msg: dict[str, Any], exclude: Any = None, **_kw) -> None:
         self.broadcasts.append((time.monotonic(), msg))
 
     def set_interaction(self, state: str) -> None:
@@ -594,6 +594,9 @@ async def test_end_to_end(cloud: MockCloud, tmp: Path) -> None:
         def set_interaction(self, s: str) -> None:
             self.states.append(s)
 
+        def spawn(self, coro: Any) -> Any:              # as StudioRuntime.spawn (fire-and-forget)
+            return asyncio.ensure_future(coro)
+
         def apply_ai_config(self, vals: Any) -> None:
             pass
 
@@ -603,7 +606,7 @@ async def test_end_to_end(cloud: MockCloud, tmp: Path) -> None:
         def stop_loop(self) -> None:
             pass
 
-        async def broadcast_json(self, msg: Any, exclude: Any = None) -> None:
+        async def broadcast_json(self, msg: Any, exclude: Any = None, **_kw) -> None:
             pass
 
         class memory:                                   # noqa: N801 - on_cleanup closes it

@@ -472,7 +472,7 @@ class ServerLaneTests(unittest.IsolatedAsyncioTestCase):
                 self.playing.set()
             return {"audioUrl": None}
 
-        def handle_interrupt() -> dict[str, Any]:
+        def handle_interrupt(barge: bool = True) -> dict[str, Any]:
             self.interrupts += 1
             self.speaking = False
             self.runtime._active_speech = None
@@ -482,7 +482,8 @@ class ServerLaneTests(unittest.IsolatedAsyncioTestCase):
             return {"interrupted": True, "spoken": ""}
 
         data = {"ai": {"twitchChatEnabled": False, "twitchOutputReview": False, "segmentedPlayback": False},
-                "narrator": {**default_config()["narrator"], **self.narrator_cfg}}
+                "narrator": {**default_config()["narrator"], **self.narrator_cfg},
+                "studio": {"mode": "stream"}}                    # live: the narrator speaks
         self.runtime = SimpleNamespace(
             config=SimpleNamespace(data=data), hooks=server.HookRegistry(), plugins=SimpleNamespace(plugins={}),
             start_loop=lambda _: None, stop_loop=lambda: None, _shutdown_task=None, _fish_ended_on_shutdown=True,

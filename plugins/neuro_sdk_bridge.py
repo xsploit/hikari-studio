@@ -269,6 +269,14 @@ class NeuroSdkBridgePlugin(GameIntegrationPlugin):
         urgency = PRIORITY_TO_URGENCY.get(action.priority, "low")
         q_prio = PRIORITY_TO_QUEUE_PRIORITY.get(action.priority, 1)
         speak = "silent" if action.silent else "maybe"
+        record = getattr(self.studio, "record_round_result", None)
+        if not action.silent and callable(record):
+            # A game result is public whatever the Studio mode (as an ET map result): into the on-air ledger whether
+            # or not it is narrated - in Personal the commentary queue refuses it, a later public prompt still has it.
+            try:
+                record(f"{game}: {action.name} {'succeeded' if success else 'failed'} - {text}")
+            except Exception:
+                pass
         event = make_event(
             "game_action_result",
             source=f"neuro:{game}",

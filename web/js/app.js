@@ -951,6 +951,7 @@ async function boot() {
         store.config = msg.config;
         store.onPatchVision?.();                   // vision switched off / re-pointed from another tab
         store.onVoiceInterruptionsChange?.();
+        store.onStudioModeChange?.();              // Stream (the OBS stream went live): the mic is off
       } else if (msg.type === 'model_changed') {
         stateGate.bump();
         // Another puppet is on stage (switched here, in another tab, by a profile or after a delete): adopt its
@@ -970,6 +971,7 @@ async function boot() {
         // A Character Profile was activated (maybe from another tab): adopt the full state.
         store.activeProfileId = typeof msg.profileId === 'string' ? msg.profileId : '';
         store.applyState(msg.state);
+        store.onStudioModeChange?.();
         store.rerenderPanel();
       }
     };
@@ -1030,11 +1032,23 @@ async function boot() {
   }
   store.releasePtt = cancelPtt;
 
+  /** Stream mode: the Studio mic is for Personal mode only - the button is off and an open push-to-talk closes. */
+  function syncStreamMic() {
+    const stream = store.config?.studio?.mode === 'stream';
+    btnMic.disabled = stream;
+    btnMic.title = stream ? 'Mic is for Personal mode' : 'Push-to-talk · mute/unmute during a call';
+    if (stream && (pttLive || pttRec || pttStarting || voiceMonitor)) cancelPtt();
+    store.redrawStudioMode?.();
+  }
+  store.onStudioModeChange = syncStreamMic;
+  syncStreamMic();
+
   const replyAudible = () => pcmVoice.sources.size > 0
     || (!audioEl.paused && !audioEl.ended && audioEl.readyState >= 2);
 
   function canWatchForInterruptions() {
-    return store.config?.ai?.voiceInterruptions === true && document.visibilityState === 'visible'
+    return store.config?.ai?.voiceInterruptions === true && store.config?.studio?.mode !== 'stream'
+      && document.visibilityState === 'visible'
       && document.hasFocus() && !store.fishCall?.connected && !store.fishCall?.connecting
       && !pttStarting && !pttLive && !pttRec && replyAudible();
   }
@@ -1805,6 +1819,7 @@ async function boot() {
 
   // In a live call the mic toggles WebRTC mute. Outside a call, push-to-talk auto-sends a transcript to chat.
   btnMic.addEventListener('click', async () => {
+    if (btnMic.disabled) return;                   // Stream mode: the mic is for Personal mode
     if (store.fishCall.connected) {
       await store.fishCall.toggleMic();
       return;
