@@ -362,45 +362,6 @@ class ReviewedSeamTests(ModeCase):
         self.assertTrue(any(reply == "Viewer reply here."
                             for *_h, reply in self.intake.on_clear.__self__.public_history))
 
-    async def test_a_fallback_cut_by_personal_leaves_only_the_heard_phrase_on_the_record(self):
-        """A co-host reply streams its first phrase, the rest goes out as a fallback WAV, and a switch to Personal
-        cancels that WAV before it plays: the first audio marked the turn aired, but only what was heard is recorded."""
-        from test_voice_admission import pcm_blocks
-        rt = self.rt
-        ledger = real_ledger(self)
-        await self.set_mode("stream")
-        self.ai.public_voice_inline = True
-        held_wav: list[str] = []
-        orig_synth = self.ai.synthesize_tts
-
-        async def synth(text, emotion=None, **kw):
-            wav = await orig_synth(text, emotion, **kw)
-            held_wav.append(wav.name)
-            rt.lipsync.hold[wav.name] = threading.Event()                 # the fallback WAV is still loading
-            return wav
-
-        async def half_stream(text, ctx, *, on_stream=None, phrase_gate=None, lane="chat", **_kw):
-            self.ai.generations.append(("cohost", text))
-            if not await phrase_gate(["First part heard. "]):
-                return "", None
-
-            async def chunks():
-                for block in pcm_blocks(0.1):
-                    yield block
-            await on_stream(0, "First part heard. ", 24000, chunks())
-            self.ai.last_turn = {"tts": {}, "unvoiced": "Rest never heard."}   # Fish broke: the rest is a WAV
-            return "First part heard. Rest never heard.", None
-        self.ai.synthesize_tts, self.ai.generate_reply_with_voice = synth, half_stream
-        data = await (await self.client.post("/api/chat", json={"message": "co-host here"})).json()
-        self.assertTrue(data["ok"], data)
-        self.assertTrue(await wait_for(lambda: held_wav and held_wav[0] in rt.lipsync.loading))
-        await asyncio.sleep(0.3)                                          # (the first phrase has played)
-        await self.set_mode("personal")                                   # cancels the queued fallback
-        rt.lipsync.hold[held_wav[0]].set()
-        self.assertTrue(await wait_for(lambda: bool(ledger_rows(ledger)), 3.0), "the heard phrase was not recorded")
-        await asyncio.sleep(0.3)
-        self.assertEqual([r[2] for r in ledger_rows(ledger)], ["First part heard."])
-
     async def test_a_time_sensitive_narration_never_blocks_its_own_second_phrase(self):
         """Auto must match integration: while the narrator's first WAV is still loading, its own queued segment
         does not make the voice busy for its second phrase."""

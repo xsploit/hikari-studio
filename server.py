@@ -667,7 +667,6 @@ class SegmentPlayer:
         self.tag = "hikari"
         self._closed = False
         self._cancelled = False
-        self.heard: str | None = None            # what had been heard when it was cancelled
         self._all_texts: list[str] = []
         self._done_texts: list[str] = []
         self._cur_text: str = ""
@@ -865,8 +864,6 @@ class SegmentPlayer:
             self.q.put_nowait(None)
 
     def cancel(self) -> None:
-        if not self._cancelled:
-            self.heard = self.snapshot_progress()[0]
         self._closed = True
         self._cancelled = True
         self._end_stream()
@@ -4148,27 +4145,19 @@ def build_app(runtime: StudioRuntime) -> web.Application:
         if clean and public and not turn.get("incomplete"):
             async def _remember() -> None:
                 """Once her reply reached the audience (PublicSink: audio, or the text with TTS off) - now, or when
-                a queued WAV starts - it joins the public history, the co-host thread and the ledger: what was heard,
-                known once its playback ended (a switch that cut it off leaves only the part already heard)."""
-                said = clean
-                if player is not None:
-                    await asyncio.wait({player.task})
-                    if player._cancelled:
-                        said = player.heard if player.heard is not None else player.snapshot_progress()[0]
-                if not said:
-                    return
-                if twitch and twitch_session.record_reply(turn_twitch_channel, twitch_trigger, msg, said):
+                a queued WAV starts - it joins the public history, the co-host thread and the ledger."""
+                if twitch and twitch_session.record_reply(turn_twitch_channel, twitch_trigger, msg, clean):
                     # its own task, awaited shielded: a reply worker cancelled meanwhile (channel change, shutdown)
                     # never cuts the write off before the purge-again of a message a moderator removed (ledger_write)
                     await asyncio.shield(runtime.spawn(twitch_session.ledger_write(
                         turn_twitch_channel, twitch_trigger,
-                        lambda: sink.record(owner.prov, said, channel=turn_twitch_channel,
+                        lambda: sink.record(owner.prov, clean, channel=turn_twitch_channel,
                                             msg_id=twitch_trigger.id if twitch_trigger else "",
                                             login=twitch_trigger.login if twitch_trigger else ""))))
                 if cohost:
-                    _cohost_turns.append((owner.prov, msg[:500], said))
-                    await sink.record(owner.prov, said, channel=turn_channel)
-            runtime.spawn(sink.when_aired(owner.prov, _remember))     # (never holds the response for playback)
+                    _cohost_turns.append((owner.prov, msg[:500], clean))
+                    await sink.record(owner.prov, clean, channel=turn_channel)
+            await sink.when_aired(owner.prov, _remember)
         # The LLM stream died after part of the reply was already voiced: that part was delivered (and is what is
         # returned), but the turn is reported as INCOMPLETE - never as an ordinary finished reply.
         incomplete: dict[str, Any] = {}
