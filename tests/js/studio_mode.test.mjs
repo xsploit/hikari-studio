@@ -94,15 +94,17 @@ test('picking Stream posts the studio mode and shows what the server confirmed',
   assert.match(view.indicator().textContent, /Anything you say to her stays private\.$/);
 });
 
-test('Personal refused while the OBS stream is live: the panel says so and shows the server mode', async () => {
-  const view = fixture({ studio: { mode: 'stream' } }, async () => ok('stream'));
+test('Personal refused while the OBS stream is live: the panel says why and stays in Stream', async () => {
+  const view = fixture({ studio: { mode: 'stream' } }, async () => ({
+    status: 409, result: { ok: false, error: 'Personal cannot be picked while the OBS stream is live.' } }));
   view.button('Personal').events.click();
   await settle();
   assert.deepEqual(view.posts, [{ studio: { mode: 'personal' } }]);
   assert.equal(view.store.config.studio.mode, 'stream');
   assert.equal(view.button('Stream').attrs['aria-pressed'], 'true');
   assert.equal(view.badge().textContent, 'Stream');
-  assert.match(view.indicator().textContent, /^Personal cannot be picked while the OBS stream is live\. Stream mode is on\./);
+  assert.match(view.indicator().textContent,
+    /^Could not switch to Personal: Personal cannot be picked while the OBS stream is live\. Stream mode is on\./);
 });
 
 test('a mode change from elsewhere (OBS going live, another tab) redraws the panel', () => {

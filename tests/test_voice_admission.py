@@ -366,10 +366,9 @@ class AppCase(unittest.IsolatedAsyncioTestCase):
 
 
 class SameTickAdmissionTests(AppCase):
-    async def test_go_live_mid_sentence_finishes_privately_then_viewer_then_narrator(self):
-        """Go-live while she is still answering the host: the OBS stream starts (Stream mode) with the host reply
-        in flight, and a viewer mention and a narration beat arrive at once. Her sentence finishes privately (never
-        on the OBS voice or the ledger); then the viewer, then the narrator - never one over another."""
+    async def test_go_live_drops_a_reply_to_the_host_not_yet_speaking_then_viewer_then_narrator(self):
+        """Go-live while her reply to the host is still being voiced (no sentence started): it is dropped, never
+        heard anywhere. A viewer mention and a narration beat that arrive at once follow, never one over another."""
         await self.set_mode("personal")
         self.ai.hold_synth["Host reply"] = asyncio.Event()
         host = asyncio.ensure_future(self.client.post("/api/chat", json={"message": "hey hikari"}))
@@ -378,16 +377,12 @@ class SameTickAdmissionTests(AppCase):
         self.assertEqual(self.rt.config.data["studio"]["mode"], "stream")
         await self.callback(mention("how are you?", 1))
         self.assertTrue(self.rt.enqueue_commentary(beat()))
-        await asyncio.sleep(0.3)
-        self.assertEqual(self.rt.speeches(), [])            # nobody talks over the unfinished private sentence
         self.ai.hold_synth["Host reply"].set()
-        resp = await host
-        self.assertEqual(resp.status, 200)
-        self.assertTrue((await resp.json())["ok"])
-        self.assertTrue(await wait_for(lambda: len(self.rt.speeches()) >= 3, 8.0), self.rt.speeches())
-        sources = [src for src, _ in self.rt.speeches()]
-        self.assertEqual(sources[:3], ["", "twitch", "commentary"])
-        self.assertFalse([m for m in self.rt.obs.got if "Host reply" in json.dumps(m)])
+        data = await (await host).json()
+        self.assertTrue(data.get("interrupted"), data)
+        self.assertTrue(await wait_for(lambda: len(self.rt.speeches()) >= 2, 8.0), self.rt.speeches())
+        self.assertEqual([src for src, _ in self.rt.speeches()][:2], ["twitch", "commentary"])
+        self.assertNotIn("Host reply here.", json.dumps(self.rt.studio.got + self.rt.obs.got))
         self.assertEqual([lane for lane, _ in self.ai.generations].count("twitch"), 1)
         # each on-air line is recorded right after its speech starts
         self.assertTrue(await wait_for(lambda: [k for k, _ in self.rt.onair_lines] == ["reply", "commentary"]),
@@ -779,8 +774,8 @@ class StudioModeConfigTests(unittest.TestCase):
                           {"studio": {"mode": "auto"}}):
                 path.write_text(json.dumps(saved), encoding="utf-8")
                 self.assertEqual(ConfigStore(path).data["studio"], {"mode": "personal"})
-            path.write_text(json.dumps({"studio": {"mode": "stream"}}), encoding="utf-8")
-            self.assertEqual(ConfigStore(path).data["studio"], {"mode": "stream"})
+            path.write_text(json.dumps({"studio": {"mode": "stream"}}), encoding="utf-8")   # a rehearsal, saved
+            self.assertEqual(ConfigStore(path).data["studio"], {"mode": "personal"})        # every start: Personal
 
 
 class StudioModeAppTests(AppCase):
@@ -885,7 +880,8 @@ class StudioModeAppTests(AppCase):
         self.assertTrue(self.rt.voice.public_lanes_open())
         synced = [m for m in self.rt.studio.got if m.get("type") == "config_sync"]
         self.assertEqual(synced[-1]["config"]["studio"], {"mode": "stream"})     # every Studio tab sees it
-        await self.client.post("/api/config", json={"studio": {"mode": "personal"}, "save": False})
+        resp = await self.client.post("/api/config", json={"studio": {"mode": "personal"}, "save": False})
+        self.assertEqual((resp.status, (await resp.json())["error"]), (409, server.STREAM_LOCKED))   # says why
         ws = await self.client.ws_connect("/ws")
         await ws.send_json({"type": "patch", "section": "studio", "values": {"mode": "personal"}})
         await asyncio.sleep(0.1)
@@ -893,7 +889,77 @@ class StudioModeAppTests(AppCase):
         await self.rt.on_obs_live(False)
         self.assertEqual(self.rt.config.data["studio"]["mode"], "personal")
         self.assertFalse(self.rt.voice.public_lanes_open())
+        await self.set_mode("stream")                       # off air the picker works: a rehearsal in Stream
+        self.assertTrue(self.rt.voice.public_lanes_open())
+        await self.set_mode("personal")
         await ws.close()
+
+    async def follow(self, states: list[Any]) -> None:
+        """Run the real OBS follow loop (a fresh start) over a fake probe's answers."""
+        rt, answers = self.rt, iter(states)
+        rt._stop_evt = threading.Event()
+
+        async def probe():
+            state = next(answers, "end")
+            if state == "end":
+                rt._stop_evt.set()
+                return None
+            return state
+        with patch.object(server, "obs_stream_on", probe), patch.object(server, "OBS_FOLLOW_SEC", 0):
+            await asyncio.wait_for(server.StudioRuntime._follow_obs(rt), 5.0)
+
+    async def test_stream_is_left_only_on_a_confirmed_stop(self):
+        await self.set_mode("personal")                     # as every start loads
+        await self.follow([None, None])                     # OBS not reachable at startup: stays Personal
+        self.assertEqual(self.rt.config.data["studio"]["mode"], "personal")
+        await self.follow([True, None, None, None])         # confirmed live, then the probe fails: stays Stream
+        self.assertEqual(self.rt.config.data["studio"]["mode"], "stream")
+        await self.follow([True, None, False])              # only a confirmed stop leaves Stream
+        self.assertEqual(self.rt.config.data["studio"]["mode"], "personal")
+
+    async def host_reply_playing(self, reply: str, seconds: float) -> None:
+        await self.set_mode("personal")
+        orig = self.ai.generate_reply
+
+        async def generate(text, context, **kw):
+            if kw.get("reply_guard") is None:
+                self.ai.generations.append(("chat", text))
+                return reply
+            return await orig(text, context, **kw)
+
+        async def long_synth(text, emotion=None, **_kw):
+            return write_wav(self.ai.tmp / f"one_on_one_{len(self.ai.synth)}.wav", seconds=seconds)
+        self.ai.generate_reply, self.ai.synthesize_tts = generate, long_synth
+        self.assertTrue((await (await self.client.post("/api/chat", json={"message": "tell me"})).json())["ok"])
+        self.assertTrue(self.rt.lipsync.is_speaking())
+
+    async def test_go_live_finishes_the_sentence_she_is_on_privately_and_drops_the_rest(self):
+        await self.host_reply_playing("First sentence here. Second one that never plays.", 3.0)
+        started = self.rt._active_speech["start"]
+        await self.rt.on_obs_live(True)
+        took = time.monotonic() - started
+        self.assertGreater(took, 3.0 * 20 / 49 - 0.15)      # the first sentence ran to its end ...
+        self.assertLess(took, 2.0)                          # ... and the second was not waited for
+        self.assertFalse(self.rt.lipsync.is_speaking())
+        cut = [m for m in self.rt.studio.got if m.get("type") == "interrupt"]
+        self.assertEqual(len(cut), 1)
+        self.assertIn("First sentence", cut[0]["spoken"])
+        self.assertNotIn("never plays", cut[0]["spoken"])
+        self.assertNotIn("sentence", json.dumps(self.rt.obs.got))       # nothing of it on the OBS voice
+        self.assertEqual(self.rt.config.data["studio"]["mode"], "stream")
+        self.ai.synthesize_tts = FakeAI.synthesize_tts.__get__(self.ai)
+        await self.callback(mention("hi!", 61))                         # the stream goes on from here
+        self.assertTrue(await wait_for(lambda: ("twitch", "Viewer reply here.") in self.rt.speeches()))
+        self.assertEqual(self.rt.onair_lines, [("reply", "Viewer reply here.")])
+
+    async def test_go_live_never_waits_on_a_sentence_longer_than_the_bound(self):
+        await self.host_reply_playing("one very long sentence that does not end for a while", 10.0)
+        t0 = time.monotonic()
+        with patch.object(server, "GO_LIVE_FINISH_SEC", 0.3):
+            await self.rt.on_obs_live(True)
+        self.assertLess(time.monotonic() - t0, 0.9)
+        self.assertFalse(self.rt.lipsync.is_speaking())
+        self.assertEqual(self.rt.config.data["studio"]["mode"], "stream")
 
 
 class FollowObsTests(unittest.IsolatedAsyncioTestCase):
@@ -908,13 +974,13 @@ class FollowObsTests(unittest.IsolatedAsyncioTestCase):
             seen.append(live)
         rt.on_obs_live = on_obs_live
 
-        async def obs_output_live():
+        async def obs_stream_on():
             state = next(states, "end")
             if state == "end":
                 rt._stop_evt.set()
                 return None
             return state
-        with patch.object(server, "obs_output_live", obs_output_live), patch.object(server, "OBS_FOLLOW_SEC", 0):
+        with patch.object(server, "obs_stream_on", obs_stream_on), patch.object(server, "OBS_FOLLOW_SEC", 0):
             await asyncio.wait_for(server.StudioRuntime._follow_obs(rt), 2.0)
         self.assertEqual(seen, [False, True, False])
 

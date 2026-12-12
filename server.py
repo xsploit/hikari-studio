@@ -65,7 +65,7 @@ from modules.decision_engine import (
 from modules.fish_asr_stream import FishAsrError, FishAsrSession, MAX_SESSION_BYTES, asr_mode, pcm_to_wav
 from modules.fish_duplex import FishDuplexController, clean_voice_id, compose_session_prompt
 from modules.fish_tts_stream import FISH_FREE_MODELS, FISH_TRANSPORTS, clean_for_speech, heard_prefix, heard_words
-from modules.etlegacy_game import obs_output_live
+from modules.obs_websocket import obs_stream_on
 from modules.ambient_presence import AmbientPresenceMonitor
 from modules.narrator_reactor import Attempt, NarratorReactor, should_replace, skips_cooldown
 from modules.lipsync import LiveLipSyncEngine
@@ -638,8 +638,19 @@ def _split_spoken_text(text: str, frac: float) -> tuple[str, str]:
 
 TRANSCRIPT_TURN_WAIT_SEC = 10.0      # a push-to-talk transcript no chat turn followed stops holding "listening"
 OBS_FOLLOW_SEC = 3.0                 # how often the Studio mode checks whether the OBS stream is live
+GO_LIVE_FINISH_SEC = 4.0             # go-live: the longest she may take to finish the sentence she is saying to you
 STREAM_CHAT_OFF = "Studio chat and the mic are for Personal mode."
+STREAM_LOCKED = "Personal cannot be picked while the OBS stream is live."
 VOICE_EVENTS = ("speech", "pcm_start", "pcm_chunk", "pcm_end")    # what an OBS voice source plays
+
+
+def _sentence_end(text: str, start: float, dur: float, now: float) -> float:
+    """When the sentence being said at `now` ends, for one WAV of `text` playing from `start` for `dur` seconds
+    (each sentence placed by its share of the characters)."""
+    size = max(1, len(text))
+    reached = (now - start) / max(0.25, dur) * size
+    ends = [m.end() for m in re.finditer(r"[.!?]+(?=\s|$)", text)]
+    return start + dur * next((e for e in ends if e >= reached), size) / size
 
 
 class SegmentPlayer:
@@ -875,6 +886,16 @@ class SegmentPlayer:
 
     def remaining(self) -> float:
         return max(0.0, self.end_at - time.monotonic())
+
+    def phrase_end(self) -> float | None:
+        """When the phrase playing now ends (monotonic); None between phrases or when nothing plays."""
+        now = time.monotonic()
+        for _text, start, dur, _done in self._timeline:
+            if start <= now < start + dur:
+                return start + dur
+        if self._cur_text and now < self._cur_start + self._cur_dur:
+            return self._cur_start + self._cur_dur
+        return None
 
     def has_unplayed(self) -> bool:
         """A queued segment has not started playing yet (waiting its turn or its WAV still loading): lip-sync can
@@ -1420,10 +1441,11 @@ class StudioRuntime:
 
     async def _follow_obs(self) -> None:
         """Each change of the OBS stream (going live, stopping) goes to `on_obs_live`: the Studio mode follows it.
-        Only changes count, so a mode chosen by hand stands until the next one; an unreachable OBS changes nothing."""
+        Only changes count, so a mode chosen by hand stands until the next one. An unreachable OBS (or any probe
+        without a clear answer) changes nothing: Stream is left only on a confirmed stop."""
         live: bool | None = None
         while not self._stop_evt.is_set():
-            now = await obs_output_live()
+            now = await obs_stream_on()
             if now is not None and now != live:
                 live = now
                 try:
@@ -3403,13 +3425,45 @@ def build_app(runtime: StudioRuntime) -> web.Application:
 
     obs_live: bool | None = None                    # the OBS stream as last seen (None: not known yet)
 
+    def _private_phrase_end() -> float | None:
+        """When the sentence she is saying to the host ends; None when she is not speaking to the host."""
+        player = runtime._segment_player
+        if player is not None:
+            return None if player.public else player.phrase_end()
+        speech = runtime._active_speech
+        if (not speech or getattr(speech.get("prov"), "public", False) or not runtime.lipsync.is_speaking()):
+            return None
+        return _sentence_end(str(speech.get("text") or ""), float(speech.get("start") or 0.0),
+                             float(speech.get("dur") or 0.0), time.monotonic())
+
+    async def _end_the_one_on_one() -> None:
+        """Go-live: she finishes the sentence she is saying to the host - privately, the OBS voice never carries it
+        - and the rest of that reply is dropped. A reply not yet speaking is dropped at once; a sentence that will not
+        end is cut after GO_LIVE_FINISH_SEC, so nothing holds up a scheduled stream."""
+        owner = runtime._chat_turn
+        private_turn = owner if owner is not None and owner.active and not owner.prov.public else None
+        end = _private_phrase_end()                     # the sentence she is on now - not the one after it
+        stop_at = min(end, time.monotonic() + GO_LIVE_FINISH_SEC) if end is not None else 0.0
+        while time.monotonic() < stop_at and _private_phrase_end() is not None:
+            await asyncio.sleep(min(0.05, max(0.0, stop_at - time.monotonic())))
+        private_left = ((private_turn is not None and runtime._chat_turn is private_turn and private_turn.active)
+                        or _private_phrase_end() is not None
+                        or (runtime._segment_player is not None and not runtime._segment_player.public))
+        if private_left:
+            info = runtime.handle_interrupt(barge=False)
+            await runtime.broadcast_json({"type": "interrupt", "interrupted": info["interrupted"],
+                                          "spoken": info["spoken"]})
+
     async def on_obs_live(live: bool) -> None:
-        """The OBS stream went live or stopped (StudioRuntime._follow_obs): the Studio mode follows it. A reply to
-        the host still being spoken at go-live finishes privately (it never was public) before the lanes speak."""
+        """The OBS stream went live or stopped (StudioRuntime._follow_obs): the Studio mode follows it. Going live
+        switches at once - the Studio mic closes, "listening" is released, no new host input is taken - and the
+        public lanes wait while she finishes her sentence to the host privately; the rest of it is dropped."""
         nonlocal obs_live
         obs_live = live
         await apply_section("studio", {"mode": "stream" if live else "personal"})
         await runtime.broadcast_json({"type": "config_sync", "config": public_config(runtime.config.data)})
+        if live:
+            await _end_the_one_on_one()
     runtime.on_obs_live = on_obs_live
 
     async def apply_section(sec: str, raw: dict[str, Any]) -> None:
@@ -3518,6 +3572,8 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             value = ai_patch["twitchChannel"]
             if not isinstance(value, str) or (value.strip() and not normalize_channel(value)):
                 return web.json_response({"ok": False, "error": "Enter a Twitch username."}, status=400)
+        if obs_live and isinstance(body.get("studio"), dict) and body["studio"].get("mode") == "personal":
+            return web.json_response({"ok": False, "error": STREAM_LOCKED}, status=409)
         for sec in CONFIG_SECTIONS:
             if sec in body and isinstance(body[sec], dict):
                 await apply_section(sec, body[sec])

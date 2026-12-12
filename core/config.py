@@ -409,6 +409,8 @@ DEFAULT_STUDIO_CFG: dict[str, Any] = {
     # personal = one-on-one with Hikari (the Studio mic and chat): Twitch replies and the narrator never speak
     # stream   = live on Twitch (follows the OBS stream): Twitch replies, the narrator and game events; the host's
     #            input stays private and the Studio mic is off
+    # Never restored from disk: every start is Personal until OBS confirms the stream is live (a saved "auto" or a
+    # rehearsal "stream" included).
     "mode": "personal",
 }
 
@@ -859,8 +861,7 @@ class ConfigStore:
                         saved["ambient"] = sanitize_ambient_patch(saved["ambient"])
                     if "narrator" in saved:
                         saved["narrator"] = sanitize_narrator_patch(saved["narrator"])
-                    if "studio" in saved:
-                        saved["studio"] = sanitize_studio_patch(saved["studio"])
+                    saved.pop("studio", None)          # startup is Personal until OBS confirms the stream is live
                     _deep_merge(self.data, saved)
             except Exception as exc:
                 self._preserve_corrupt(exc)

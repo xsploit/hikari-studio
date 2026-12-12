@@ -418,7 +418,8 @@ class ReviewedSeamTests(ModeCase):
         self.ai.synthesize_tts = long_synth
         self.assertTrue((await (await self.client.post("/api/chat", json={"message": "just us"})).json())["ok"])
         self.assertTrue(rt.lipsync.is_speaking())                        # her private reply is playing
-        await rt.on_obs_live(True)                                       # ... as the stream goes live
+        going_live = asyncio.create_task(rt.on_obs_live(True))          # ... as the stream goes live
+        await asyncio.sleep(0.05)
         self.assertTrue(rt.lipsync.is_speaking())                        # her sentence goes on (privately)
         self.ai.synthesize_tts = normal_synth
         await self.callback(mention("first?", 36))
@@ -426,6 +427,7 @@ class ReviewedSeamTests(ModeCase):
         lines = [chatter(f"chat line {i}", 1000 + i) for i in range(600)]   # (alive, as a busy chat keeps them)
         for line in lines:
             await self.callback(line)
+        await going_live                                                 # her sentence ends; the rest is dropped
         self.assertTrue(await wait_for(lambda: [m for m in self.obs_speech() if m.get("source") == "twitch"], 8.0),
                         "the waiting mention was never answered")
 

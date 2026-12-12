@@ -47,8 +47,7 @@ export function renderStudioMode(store) {
       });
       mode = studioModeOf(result.config);
       store.config.studio = { ...(store.config.studio || {}), ...(result.config?.studio || {}), mode };
-      draw(mode === next ? describeStudioMode(mode)
-        : `${LABELS[next]} cannot be picked while the OBS stream is live. ${describeStudioMode(mode)}`);
+      draw(describeStudioMode(mode));
     } catch (err) {
       const why = String(err?.message || 'unknown error').replace(/[.\s]+$/, '');
       draw(`Could not switch to ${LABELS[next]}: ${why}. ${describeStudioMode(mode)}`);
