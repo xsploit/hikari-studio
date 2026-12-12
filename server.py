@@ -5223,16 +5223,18 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             # Recall keyed on what the viewer said last (not a fixed sentence); none yet -> pinned notes only.
             # Run memory recall/reconsider (latency-bounded) concurrently with continuity recap so pressing Call
             # never stalls behind a slow embedding/reconsider round-trip or sequential DB read.
-            last_user = next((m.get("content", "") for m in reversed(runtime.ai.history) if m.get("role") == "user"), "")
-            ctx_res, recap_res = await asyncio.gather(
-                runtime.prompt_context(str(last_user)[-500:], session_start=True,
-                                       embed_timeout=0.35, reconsider_timeout=1.5),
-                runtime.memory.continuity_recap(8),
-                return_exceptions=True,
-            )
-            if await runtime.ai.sync_history_clear() != generation:
-                # Recall and recap may have finished on opposite sides of a Clear History.
-                ctx_res, recap_res = None, ""
+            ctx_res, recap_res = None, ""
+            if generation is not None:
+                last_user = next((m.get("content", "") for m in reversed(runtime.ai.history) if m.get("role") == "user"), "")
+                ctx_res, recap_res = await asyncio.gather(
+                    runtime.prompt_context(str(last_user)[-500:], session_start=True,
+                                           embed_timeout=0.35, reconsider_timeout=1.5),
+                    runtime.memory.continuity_recap(8),
+                    return_exceptions=True,
+                )
+                if await runtime.ai.sync_history_clear() != generation:
+                    # Never use an unchecked snapshot or mix two sides of Clear History.
+                    ctx_res, recap_res = None, ""
             ctx = None if isinstance(ctx_res, BaseException) else ctx_res
             recap = "" if isinstance(recap_res, BaseException) else (recap_res or "")
             dyn = ctx.dynamic if ctx else ""

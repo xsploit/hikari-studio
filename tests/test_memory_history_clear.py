@@ -114,6 +114,15 @@ class ClearHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(other.ai.history, [])
         self.assertEqual(await other.memory.recent_turns(), [])
 
+    async def test_history_snapshot_rejected_if_generation_probe_fails(self):
+        rt = self.first
+        rt.ai.history.clear()   # simulate a cold start with the same two SQLite rows
+        for outcomes in ([0, OSError("unavailable")], [OSError("unavailable"), 0]):
+            with patch.object(rt.memory, "history_clear_generation", side_effect=outcomes):
+                self.assertEqual(await rt.ai.restore_history(), 0)
+                self.assertFalse(rt.ai.history)
+        self.assertEqual(await rt.ai.restore_history(), 2)
+
     async def test_offline_database_does_not_break_private_chat_or_state(self):
         rt = self.first
         rt.profiles = SimpleNamespace(list_profiles=lambda: [])

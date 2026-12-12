@@ -583,8 +583,8 @@ class AICompanion:
             return self.notes.clear()
         return None
 
-    async def sync_history_clear(self) -> int:
-        """Return the current local generation after checking for an erase in another build."""
+    async def sync_history_clear(self) -> int | None:
+        """Check for an erase in another build. None means a snapshot cannot be trusted."""
         read = getattr(self.memory, "history_clear_generation", None)
         if read is None:
             return self._clear_gen
@@ -596,7 +596,7 @@ class AICompanion:
             if not self._clear_read_failed:
                 print(f"[Hikari Studio] Memory sync unavailable: {exc.__class__.__name__}", flush=True)
             self._clear_read_failed = True
-            return self._clear_gen
+            return None
         self._clear_read_failed = False
         previous = self._shared_clear_gen
         self._shared_clear_gen = generation
@@ -605,6 +605,10 @@ class AICompanion:
             if self.notes is not None:
                 self.notes.invalidate()
         return self._clear_gen
+
+    async def _cleared_during_turn(self) -> bool:
+        await self.sync_history_clear()
+        return self._turn_clear_gen != self._clear_gen
 
     # ------------------------------------------------------------------ persistent conversation continuity
     def attach_memory(self, store: Any, history_turns: int | None = None) -> None:
@@ -628,6 +632,8 @@ class AICompanion:
             return 0
         try:
             generation = await self.sync_history_clear()
+            if generation is None:
+                return 0
             msgs = await self.memory.history_messages(self.history_turns, HISTORY_MAX_CHARS)
             if await self.sync_history_clear() != generation:
                 return 0
@@ -917,7 +923,7 @@ class AICompanion:
 
         if turn is None and not ephemeral:
             await self._begin_turn(user_message)
-        if not ephemeral and await self.sync_history_clear() != self._turn_clear_gen:
+        if not ephemeral and await self._cleared_during_turn():
             return _abort("Chat history was cleared while preparing this reply.")
         lane = "twitch" if ephemeral else "chat"
         local_selected = self.text_route.blocked(lane) not in ("not_selected", "lane_off")
@@ -989,7 +995,7 @@ class AICompanion:
             return self._fail(message)
         if turn is None and not ephemeral:
             await self._begin_turn(user_message)
-        if not ephemeral and await self.sync_history_clear() != self._turn_clear_gen:
+        if not ephemeral and await self._cleared_during_turn():
             return _fail("Chat history was cleared while preparing this reply."), None
         if not ephemeral:
             self._partial = streamed

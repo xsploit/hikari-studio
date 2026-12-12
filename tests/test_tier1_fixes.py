@@ -271,7 +271,7 @@ class MiniRuntime:
         self.decisions = DecisionEngine(self.config.data["ai"])
         self.fish_duplex = FakeDuplex()
         self.ai: Any = SimpleNamespace(gateway=SimpleNamespace(configured=True), history=[], persona="PERSONA",
-                                       sync_history_clear=self._noop,
+                                       sync_history_clear=mock.AsyncMock(return_value=0),
                                        brain_mode="fish_duplex", _effective_fish_key=lambda: "", last_turn={},
                                        last_error="")
         self.memory: Any = SimpleNamespace(close=self._noop, continuity_recap=self._recap, cfg={"enabled": True},

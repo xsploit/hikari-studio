@@ -568,6 +568,17 @@ class FishCallStaysPrivateTests(ModeCase):
         self.assertNotIn("ON-AIR-LEDGER", personas[0])
         self.assertEqual(self.obs_speech(), [])
         self.assertEqual(self.rt.onair_lines, [])
+        # A failed before/after check must omit the recap and private recall,
+        # without breaking the call or falling through to the public prompt.
+        self.rt.memory.continuity_recap = AsyncMock(return_value="STALE-RECAP")
+        for readings in ([None], [0, None]):
+            self.rt.ai.sync_history_clear = AsyncMock(side_effect=readings)
+            resp = await self.client.post("/api/fish/session", json={"mode": "live-3"})
+            self.assertEqual(resp.status, 200, await resp.text())
+            self.assertNotIn("PRIVATE-RECALL", personas[-1])
+            self.assertNotIn("STALE-RECAP", personas[-1])
+            self.assertNotIn("ON-AIR-LEDGER", personas[-1])
+        self.assertEqual(len(personas), 3)
 
 
 class ScreenVisionModeTests(ModeCase):
