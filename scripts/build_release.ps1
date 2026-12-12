@@ -58,6 +58,8 @@ try {
     "--hidden-import", "aiohttp",
     "--hidden-import", "httpx",
     "--hidden-import", "msgpack",
+    "--collect-binaries", "onnxruntime",
+    "--hidden-import", "tokenizers.tokenizers",
     "--collect-submodules", "websockets",
     "--hidden-import", "mss",
     "--hidden-import", "PIL.ImageGrab",
@@ -137,6 +139,7 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "motions\Neuro_Idle.json") -Destinat
 foreach ($f in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", ".env.example")) {
   Copy-Item (Join-Path $RepoRoot $f) $StageDir
 }
+Copy-Item (Join-Path $RepoRoot "docs\local-embeddings.md") $StageDir
 
 # 5. Zip + SHA-256 checksums
 Write-Host "[4/4] Packing $ZipPath and SHA256SUMS.txt..." -ForegroundColor Yellow

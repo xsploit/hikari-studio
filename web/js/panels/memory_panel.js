@@ -3,7 +3,9 @@
  *  Network: fetches only when this tab renders (cached 8 s). No timers — nothing runs while Settings is closed. */
 import { btn, el, group, more, noteRow, row, selectRow, slider, switchEl, textIn, toggle, withCurrent } from '../ui.js';
 
-const EMBEDDERS = [['vercel', 'Vercel AI Gateway'], ['local', 'Local lightweight (offline)']];
+const EMBEDDERS = [
+  ['vercel', 'Vercel AI Gateway'], ['minilm', 'MiniLM · meaning (offline)'], ['local', 'Keywords (offline)'],
+];
 const CATEGORY_LABELS = {
   fact: 'Fact', preference: 'Preference', project: 'Project', inside_joke: 'Inside joke', viewer: 'Viewer', note: 'Note',
 };
@@ -47,6 +49,10 @@ function normStatus(d) {
   const recRaw = s.reconsider && typeof s.reconsider === 'object' ? s.reconsider : null;
   return {
     enabled: s.enabled !== false,
+    provider: String(s.embeddingProvider || ''),
+    miniAvailable: s.localEmbeddingAvailable === true,
+    miniReady: s.localEmbeddingReady === true,
+    vectors: numOrNull(s.vectorFacts),
     facts: numOrNull(s.factCount),
     pinned: numOrNull(s.pinnedCount) ?? 0,
     turns: numOrNull(s.conversationTurns),
@@ -484,9 +490,17 @@ export function renderMemoryPanel(store) {
       slider({ label: 'Context window', desc: 'Recent turns reloaded when Hikari starts', min: 4, max: 60, step: 2,
         value: mem.historyTurns ?? 24, def: 24, suffix: ' turns', onInput: (v) => set({ historyTurns: v }) }),
       more({ id: 'memory.advanced', title: 'Advanced', desc: 'Embedding provider and recall depth' }, [
-        selectRow({ label: 'Embedding provider', desc: 'How memories are indexed for recall',
+        selectRow({ label: 'Embedding provider', desc: 'MiniLM matches paraphrases on this CPU. Vercel sends text to the gateway.',
           items: withCurrent(EMBEDDERS, mem.embeddingProvider), value: mem.embeddingProvider || 'vercel',
-          onChange: (v) => set({ embeddingProvider: v }) }),
+          onChange: (v) => { set({ embeddingProvider: v }); store.rerenderPanel(); } }),
+        ...(mem.embeddingProvider === 'minilm' && st ? [row({
+          title: st.provider === 'minilm' ? (st.miniReady ? 'MiniLM ready' : 'MiniLM available')
+            : st.provider === 'local' ? 'Using keywords only' : 'Refresh to check MiniLM status',
+          desc: !st.miniAvailable ? 'Install requirements-minilm.txt and run scripts/install_local_embeddings.py.'
+            : st.provider === 'minilm' ? `${st.vectors ?? '—'} of ${st.facts ?? '—'} memories indexed with MiniLM`
+              : 'MiniLM files detected. The last status check showed a different provider.',
+          control: btn('Refresh', () => refresh(store, true)),
+        })] : []),
         slider({ label: 'Recall top-K facts', desc: 'Most relevant memories added to each reply', min: 2, max: 15, step: 1,
           value: mem.recallTopK ?? 6, def: 6, onInput: (v) => set({ recallTopK: v }) }),
       ]),

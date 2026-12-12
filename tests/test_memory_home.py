@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -81,13 +82,70 @@ class AdoptTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_other_memory_files_come_along(self) -> None:
         await make_memory(self.old, ("user", "hey hikari"))
-        import sqlite3
         c = sqlite3.connect(str(self.old / "onair_ledger.db"))
         c.execute("CREATE TABLE t (x)")
         c.commit()
         c.close()
         memory_home.adopt(self.shared, self.old)
         self.assertTrue((self.shared / "onair_ledger.db").is_file())
+
+    async def test_older_build_erases_are_preserved(self) -> None:
+        await make_memory(self.old, fact="An old fact.")
+        for evidence in ("adoption", "sequence"):
+            with self.subTest(evidence=evidence):
+                shared = self.shared / evidence
+                if evidence == "adoption":
+                    self.assertTrue(memory_home.adopt(shared, self.old).startswith("adopted"))
+                else:
+                    await make_memory(shared, ("user", "one private turn"))
+                db = shared / "hikari_memory.db"
+                c = sqlite3.connect(db)
+                c.execute("DELETE FROM facts")     # old builds did not set a deletion marker
+                c.execute("DELETE FROM conversation_turns")
+                c.commit()
+                c.close()
+                self.assertEqual(memory_home.adopt(shared, self.old), "shared memory already in use")
+                self.assertEqual(memory_home.private_content(db), 0)
+
+    async def test_explicit_erase_blocks_first_adoption_even_without_a_transcript(self) -> None:
+        await make_memory(self.old, ("user", "an old private message"))
+        for action in ("clear", "forget"):
+            with self.subTest(action=action):
+                shared = self.shared / action
+                s = MemoryStore(shared, {"embeddingProvider": "local"})
+                try:
+                    if action == "clear":
+                        self.assertEqual(await s.clear_turns(), 0)
+                    else:
+                        fact = await s.add_fact("An unwanted fact.")
+                        self.assertTrue(await s.delete_fact(fact["id"]))
+                finally:
+                    await s.close()
+                self.assertEqual(memory_home.adopt(shared, self.old), "shared memory already in use")
+                self.assertEqual(memory_home.private_content(shared / "hikari_memory.db"), 0)
+
+    async def test_existing_ledger_is_untouched_on_first_adoption(self) -> None:
+        await make_memory(self.old, ("user", "private chat"))
+        await make_memory(self.shared)
+        for folder, label in ((self.old, "old"), (self.shared, "current")):
+            c = sqlite3.connect(folder / "onair_ledger.db")
+            c.execute("CREATE TABLE onair_ledger(text)")
+            c.execute("INSERT INTO onair_ledger VALUES (?)", (label,))
+            c.commit()
+            c.close()
+        ledger = self.shared / "onair_ledger.db"
+        before = digest(ledger)
+        self.assertTrue(memory_home.adopt(self.shared, self.old).startswith("adopted"))
+        self.assertEqual(digest(ledger), before)
+
+    async def test_unreadable_shared_database_is_never_replaced(self) -> None:
+        await make_memory(self.old, ("user", "private chat"))
+        self.shared.mkdir()
+        db = self.shared / "hikari_memory.db"
+        db.write_bytes(b"unreadable database")
+        before = digest(db)
+        self.assertIn("unreadable", memory_home.adopt(self.shared, self.old))
+        self.assertEqual(digest(db), before)
 
 
 class RootTests(unittest.TestCase):

@@ -475,7 +475,10 @@ def sanitize_memory_patch(values: dict[str, Any]) -> dict[str, Any]:
     if "enabled" in values:
         out["enabled"] = bool(values["enabled"])
     if "embeddingProvider" in values:
-        out["embeddingProvider"] = "local" if values["embeddingProvider"] in ("local", "local_hash") else "vercel"
+        provider = values["embeddingProvider"]
+        if provider == "local_hash":
+            provider = "local"
+        out["embeddingProvider"] = provider if provider in ("local", "minilm", "vercel") else "vercel"
     for k in ("persistHistory", "autoExtract"):
         if k in values:
             out[k] = bool(values[k])

@@ -16,12 +16,16 @@ import threading
 import time
 from pathlib import Path
 
-LINES_MAX = 12
-LINE_TTL_SEC = 45 * 60
+from modules.match_result import CONTEXT_TTL_SEC, DEDUP_KEYS
+
+LINES_MAX = 12                                  # separate storage caps for replies and commentary
+LINE_TTL_SEC = CONTEXT_TTL_SEC
+COMMENTARY_TTL_SEC = 45 * 60
 LINE_CLIP = 220
 RESULTS_MAX = 6
 RESULT_CLIP = 160
-RESULT_TTL_SEC = 6 * 3600                        # same horizon as match_result.CONTEXT_TTL_SEC
+RESULT_TTL_SEC = CONTEXT_TTL_SEC
+LEGACY_REPLAY_SEC = 30                          # short retry window for producers without a round ID
 RESULTS_BUDGET_CHARS = 520                       # share of the block the finished-map list may use
 BLOCK_MAX_CHARS = 2000                           # about 500 tokens, the most the ledger may add to a public prompt
 LEGACY_PREFIX = "Twitch viewer @"                # server.py:3054 format written into history by the old build
@@ -35,7 +39,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS onair_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, kind TEXT NOT NULL
         CHECK (kind IN ('reply', 'commentary', 'round_result')),
-    text TEXT NOT NULL, ts REAL NOT NULL, src_msg_id TEXT NOT NULL DEFAULT '', src_login_hash TEXT NOT NULL DEFAULT '');
+    text TEXT NOT NULL, ts REAL NOT NULL, src_msg_id TEXT NOT NULL DEFAULT '', src_login_hash TEXT NOT NULL DEFAULT '',
+    result_key TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS onair_ledger_channel ON onair_ledger (channel, id);
 """
 _HANDLE = re.compile(r"@[A-Za-z0-9_]{2,25}")
@@ -79,7 +84,14 @@ class OnAirLedger:
         self.c = conn
         self._lock = threading.RLock()
         self.c.executescript(SCHEMA)
-        self.c.commit()
+        # Two builds may open the same shared ledger. Serialize upgrading an existing file and leave
+        # all old rows usable by both builds. Identities stay out of the text and Twitch moderation fields.
+        with self.c:
+            self.c.execute("BEGIN IMMEDIATE")
+            if "result_key" not in {r[1] for r in self.c.execute("PRAGMA table_info(onair_ledger)")}:
+                self.c.execute("ALTER TABLE onair_ledger ADD COLUMN result_key TEXT NOT NULL DEFAULT ''")
+            self.c.execute("CREATE UNIQUE INDEX IF NOT EXISTS onair_round_ids ON onair_ledger "
+                           "(channel, result_key) WHERE result_key != ''")
 
     @classmethod
     def open(cls, path: Path | str) -> "OnAirLedger":
@@ -105,7 +117,7 @@ class OnAirLedger:
     def record_line(self, channel: str, kind: str, text: str, *, src_msg_id: str = "", src_login: str = "",
                     ts: float | None = None) -> bool:
         """A line Hikari really said on air (already approved by the outbound guard and voiced)."""
-        with self._lock:
+        with self._lock, self.c:
             if kind not in ("reply", "commentary") or not channel:
                 return False
             clean = " ".join(mask_viewers(text).split())[:LINE_CLIP]
@@ -114,33 +126,36 @@ class OnAirLedger:
             self.c.execute("INSERT INTO onair_ledger (channel, kind, text, ts, src_msg_id, src_login_hash) VALUES (?,?,?,?,?,?)",
                            (channel, kind, clean, float(ts if ts is not None else time.time()), src_msg_id[:80],
                             login_hash(src_login)))
-            self._prune(channel)
-            self.c.commit()
+            self._prune(channel, kind)
             return True
 
-    def record_result(self, channel: str, sentence: str, *, ts: float | None = None) -> bool:
-        """One confirmed round result (RoundResult.sentence): structured game fact, no viewer text."""
-        with self._lock:
+    def record_result(self, channel: str, sentence: str, *, result_key: str = "", ts: float | None = None) -> bool:
+        """One confirmed game fact. The same map and outcome can recur in two different rounds."""
+        with self._lock, self.c:
             clean = " ".join((sentence or "").split())[:RESULT_CLIP]
             if not clean or not channel:
                 return False
-            newest = self.c.execute("SELECT text FROM onair_ledger WHERE channel=? AND kind='round_result' "
-                                    "ORDER BY id DESC LIMIT 1", (channel,)).fetchone()
-            if newest and newest[0] == clean:
-                return False                 # the same result announced twice (restart, replay): one row
-            self.c.execute("INSERT INTO onair_ledger (channel, kind, text, ts) VALUES (?,?,?,?)",
-                           (channel, "round_result", clean, float(ts if ts is not None else time.time())))
-            self._prune(channel)
-            self.c.commit()
+            stamp = float(ts if ts is not None else time.time())
+            if not result_key:
+                self.c.execute("BEGIN IMMEDIATE")
+                if self.c.execute("SELECT 1 FROM onair_ledger WHERE channel=? AND kind='round_result' "
+                                  "AND result_key='' AND text=? AND ts BETWEEN ? AND ? LIMIT 1",
+                                  (channel, clean, stamp - LEGACY_REPLAY_SEC, stamp)).fetchone():
+                    return False
+            row = self.c.execute("INSERT OR IGNORE INTO onair_ledger (channel,kind,text,ts,result_key) "
+                                 "VALUES (?,?,?,?,?)", (channel, "round_result", clean, stamp, result_key))
+            if not row.rowcount:
+                return False
+            self._prune(channel, "round_result", keyed=bool(result_key))
             return True
 
-    def _prune(self, channel: str) -> None:
-        self.c.execute("DELETE FROM onair_ledger WHERE channel=? AND kind!='round_result' AND id NOT IN ("
-                       "SELECT id FROM onair_ledger WHERE channel=? AND kind!='round_result' ORDER BY id DESC LIMIT ?)",
-                       (channel, channel, LINES_MAX))
-        self.c.execute("DELETE FROM onair_ledger WHERE channel=? AND kind='round_result' AND id NOT IN ("
-                       "SELECT id FROM onair_ledger WHERE channel=? AND kind='round_result' ORDER BY id DESC LIMIT ?)",
-                       (channel, channel, RESULTS_MAX))
+    def _prune(self, channel: str, kind: str, *, keyed: bool = False) -> None:
+        # Commentary cannot displace a Twitch answer. Keep as many keyed rounds as the feed remembers,
+        # independently of game plugins' unkeyed facts. Only the most recent RESULTS_MAX enter a prompt.
+        limit = DEDUP_KEYS if keyed else RESULTS_MAX if kind == "round_result" else LINES_MAX
+        self.c.execute("DELETE FROM onair_ledger WHERE id IN (SELECT id FROM onair_ledger "
+                       "WHERE channel=? AND kind=? AND (result_key!='')=? ORDER BY id DESC LIMIT -1 OFFSET ?)",
+                       (channel, kind, keyed, limit))
 
     def purge(self, channel: str, *, msg_id: str = "", login: str = "", full_clear: bool = False) -> int:
         """Mirror of the Twitch moderator clear (server.py:3020-3035): her replies to a purged message / viewer go."""
@@ -169,7 +184,8 @@ class OnAirLedger:
             results = [f"- {t}" for k, t, ts in rows if k == "round_result" and now - ts <= RESULT_TTL_SEC][-RESULTS_MAX:]
             lines = [f"- \"{t}\"" for k, t, ts in rows
                      if k != "round_result" and (kinds is None or k in kinds)
-                     and now - ts <= LINE_TTL_SEC and t not in skip][-LINES_MAX:]
+                     and now - ts <= (COMMENTARY_TTL_SEC if k == "commentary" else LINE_TTL_SEC)
+                     and t not in skip][-LINES_MAX:]
             results = _fit_newest(results, RESULTS_BUDGET_CHARS)
             head = [HEADER] + ([RESULTS_HEAD, *results] if results else [])       # fixed once chosen: never re-sliced
             used = sum(len(x) + 1 for x in head)

@@ -43,6 +43,7 @@ import numpy as np
 from modules.decision_engine import (
     DecisionModelError, TRIAGE_QUESTION, TRIAGE_RESPONSE_LIMIT, decider_configured, run_typed_decision,
 )
+from modules import local_embeddings
 from modules.turn_context import quarantined_ids
 
 CATEGORIES = ("fact", "preference", "project", "inside_joke", "viewer", "note")
@@ -53,7 +54,7 @@ DEFAULT_MEMORY_CFG: dict[str, Any] = {
     "enabled": True,
     "persistHistory": True,
     "historyTurns": 24,
-    "embeddingProvider": "vercel",              # vercel | local (lexical only)
+    "embeddingProvider": "vercel",              # vercel | minilm (CPU) | local (keywords)
     "recallTopK": 6,
     "autoExtract": True,
     # --- context harness (modules/turn_context.py, onair_ledger.py, context_notes.py) ---
@@ -546,7 +547,7 @@ class MemoryClosedError(RuntimeError):
 
 
 FACT_COLS = ("id, kind, text, evidence, pinned, created, updated, access_count, last_used, expires_at, meta, "
-             "source, supersedes, superseded_by, vec_emb, vec_model, event_date, temporal_kind")
+             "source, supersedes, superseded_by, vec_emb, vec_model, event_date, temporal_kind, local_vec, local_model")
 
 
 def _fact_dict(r: tuple) -> dict[str, Any]:
@@ -584,12 +585,17 @@ class MemoryStore:
         self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hikari-memory")
         self._conn: sqlite3.Connection | None = None  # owned by the worker thread
         self._ready = False
+        self._data_version = -1
+        self._history_clear_generation = 0
         self._closed = False
         self._init_task: asyncio.Future | None = None
         self._facts: list[dict[str, Any]] = []        # current (not superseded) facts, RAM index (event loop only)
         self._index_model = ""                        # embedding model the RAM index's vectors were loaded for
         self._qcache: OrderedDict[Any, np.ndarray] = OrderedDict()
         self._vercel_failed_at = -1e9
+        self._local_retry_at = 0.0
+        self._local_ready = False
+        self._backfill: asyncio.Task | None = None
         self._bg: set[asyncio.Task] = set()
         self._triage_sem: asyncio.Semaphore | None = None
         self._triage_waiting = 0
@@ -653,6 +659,7 @@ class MemoryStore:
                     hash_emb BLOB, vec_emb BLOB, vec_model TEXT DEFAULT '',
                     created REAL, updated REAL, hits INTEGER DEFAULT 1, source TEXT DEFAULT '');
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE IF NOT EXISTS forgotten_sources (turn_id INTEGER PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS conversation_turns (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
@@ -669,7 +676,8 @@ class MemoryStore:
                     updated REAL NOT NULL);
             """)
             # Idempotent migrations for databases created by earlier (SLEEP-era) versions: nothing is dropped.
-            for col, decl in (("pinned", "INTEGER DEFAULT 0"), ("access_count", "INTEGER DEFAULT 0"),
+            for col, decl in (("local_vec", "BLOB"), ("local_model", "TEXT"),
+                              ("pinned", "INTEGER DEFAULT 0"), ("access_count", "INTEGER DEFAULT 0"),
                               ("last_used", "REAL DEFAULT 0"), ("expires_at", "REAL"),
                               ("evidence", "TEXT DEFAULT ''"), ("supersedes", "TEXT DEFAULT ''"),
                               ("superseded_by", "TEXT DEFAULT ''"), ("turn_id", "INTEGER"),
@@ -689,14 +697,19 @@ class MemoryStore:
 
     def _w_load(self) -> dict[str, Any]:
         c = self._db()
-        imported = self._w_import_legacy_wake_log()
+        # Read before loading. A concurrent commit during the snapshot will cause
+        # another refresh on the next access rather than being lost.
+        version = c.execute("PRAGMA data_version").fetchone()[0]
+        imported = self._w_import_legacy_wake_log() if not self._ready else 0
         last = c.execute("SELECT ts, channel, session_id FROM conversation_turns ORDER BY id DESC LIMIT 1").fetchone()
         last_asst = c.execute("SELECT text FROM conversation_turns WHERE role='assistant' ORDER BY id DESC LIMIT 1").fetchone()
         n = c.execute("SELECT COUNT(*) FROM conversation_turns").fetchone()[0]
         comp_rows = c.execute("SELECT id, kind, text, created, updated FROM companion_notes ORDER BY updated DESC LIMIT ?",
                               (MAX_COMPANION_NOTES,)).fetchall()
         meta_rows = dict(c.execute("SELECT key, value FROM meta WHERE key IN ('first_met_ts','session_count','last_session_mood')").fetchall())
-        return {"rows": self._w_current_facts(), "turns": int(n), "last": last,
+        generation = c.execute("SELECT value FROM meta WHERE key='history_clear_generation'").fetchone()
+        return {"version": version, "generation": int(generation[0]) if generation else 0,
+                "rows": self._w_current_facts(), "turns": int(n), "last": last,
                 "last_assistant": strip_tags(last_asst[0]) if last_asst else "", "imported": imported,
                 "companion_notes": [{"id": r[0], "kind": r[1], "text": r[2], "createdAt": r[3], "updatedAt": r[4]} for r in comp_rows],
                 "companion_meta": meta_rows}
@@ -705,7 +718,8 @@ class MemoryStore:
         """One-time: the SLEEP-era wake_log.jsonl held the most recent conversation. Import it as real turns
         (the file is left untouched) so the first start after the upgrade already knows where you left off."""
         c = self._db()
-        if c.execute("SELECT value FROM meta WHERE key='legacy_wake_imported'").fetchone():
+        if (self.dir / "adopted_from.txt").exists() or c.execute(
+                "SELECT 1 FROM meta WHERE key IN ('legacy_wake_imported','legacy_import_blocked')").fetchone():
             return 0
         rows: list[tuple] = []
         if self.legacy_wake_path.exists() and c.execute("SELECT COUNT(*) FROM conversation_turns").fetchone()[0] == 0:
@@ -736,6 +750,16 @@ class MemoryStore:
 
     async def init(self) -> None:
         if self._ready:
+            if not self._closed:
+                # data_version changes only for commits on *other* connections.
+                # The normal case is one cheap pragma on the existing DB worker.
+                data = await self._run(self._w_external_change, self._data_version)
+                if data is not None:
+                    self._load_snapshot(data)
+                    self._clear_diagnostics()
+                if self._index_model != self.embedding_model:
+                    self._rebuild_index(await self._run(self._w_current_facts))
+                self._ensure_local_index()
             return
         if self._init_task is None:
             self._init_task = asyncio.ensure_future(self._init_once())
@@ -750,12 +774,33 @@ class MemoryStore:
                 self._init_task = None
             raise
 
+    def _w_external_change(self, version: int) -> dict[str, Any] | None:
+        if self._db().execute("PRAGMA data_version").fetchone()[0] != version:
+            return self._w_load()
+        return None
+
+    async def history_clear_generation(self) -> int:
+        await self.init()
+        return self._history_clear_generation
+
+    def _clear_diagnostics(self) -> None:
+        self._qcache.clear()
+        self.last_recall, self.last_recall_debug, self.last_extracted = [], [], []
+        self.last_prompt_debug = {}
+
     async def _init_once(self) -> None:
         self._triage_sem = asyncio.Semaphore(1)
-        data = await self._run(self._w_load)
+        self._load_snapshot(await self._run(self._w_load))
+        self._ready = True
+        self._ensure_local_index()
+
+    def _load_snapshot(self, data: dict[str, Any]) -> None:
+        self._data_version = data["version"]
+        self._history_clear_generation = data["generation"]
         self._rebuild_index(data["rows"])
         self.turn_count = data["turns"]
-        self.imported_legacy_turns = data["imported"]
+        if not self._ready:
+            self.imported_legacy_turns = data["imported"]
         self.last_assistant_text = data["last_assistant"] or ""
         self._companion_notes: list[dict[str, Any]] = list(data.get("companion_notes") or [])
         cmeta = data.get("companion_meta") or {}
@@ -774,15 +819,19 @@ class MemoryStore:
         if data["last"]:
             self.last_turn_ts, self.last_turn_channel, sid = float(data["last"][0]), data["last"][1], data["last"][2]
             self.session_id = sid if sid and sid != "legacy" and time.time() - self.last_turn_ts < SESSION_GAP_SEC else ""
-        self._ready = True
+        else:
+            self.last_turn_ts, self.last_turn_channel, self.session_id = 0.0, "", ""
 
     def _rebuild_index(self, rows: list[tuple]) -> None:
         facts = [_fact_dict(r) for r in rows]
         model = self.embedding_model
-        for f in facts:
+        for f, row in zip(facts, rows):
             f["_tok"] = content_terms(f["text"])
             blob = f.pop("_vec", None)
-            f["_v"] = np.frombuffer(blob, dtype=np.float32) if blob and f.get("_vec_model") == model else None
+            stored_model = f.get("_vec_model")
+            if model == local_embeddings.MODEL_ID:
+                blob, stored_model = row[18:20]
+            f["_v"] = np.frombuffer(blob, dtype=np.float32) if blob and stored_model == model else None
             f["_vm"] = model if f["_v"] is not None else ""     # the model that produced the loaded vector
         self._facts = facts
         self._index_model = model                # recall() rebuilds the index when the setting has moved on
@@ -830,20 +879,41 @@ class MemoryStore:
     def embedding_model(self) -> str:
         """The embedding model the gateway resolves to right now (VercelGateway.embedding_request: an id without a
         provider prefix falls back to the default), so stored vectors are labelled with the model that made them."""
+        if self.cfg.get("embeddingProvider") == "minilm":
+            return local_embeddings.MODEL_ID
         gw = self.gateway
         m = str((gw.cfg.get("vercelEmbeddingModel") if gw is not None else "") or "").strip()
         return m if "/" in m else "openai/text-embedding-3-small"
 
     @property
     def embedding_provider(self) -> str:
+        if self.cfg.get("embeddingProvider") == "minilm":
+            if time.monotonic() >= self._local_retry_at and local_embeddings.available():
+                return "minilm"
+            return "local"
         if (str(self.cfg.get("embeddingProvider") or "vercel") == "vercel" and self.gateway is not None
                 and getattr(self.gateway, "configured", False)
                 and time.monotonic() - self._vercel_failed_at >= _VERCEL_BACKOFF_SEC):
             return "vercel"
         return "local"
 
-    async def _vercel_embed(self, texts: list[str], timeout: float) -> list[np.ndarray] | None:
-        if self.embedding_provider != "vercel" or not texts:
+    async def _embed(self, texts: list[str], timeout: float) -> list[np.ndarray] | None:
+        if not texts:
+            return None
+        provider = self.embedding_provider
+        if provider == "minilm":
+            try:
+                vecs = await asyncio.wait_for(local_embeddings.embed(texts), timeout)
+                self._local_ready = True
+                return [_norm_vec(v) for v in vecs]
+            except asyncio.TimeoutError:
+                return None
+            except Exception:
+                # A corrupt or missing local model may only fall back to keywords.
+                self._local_ready = False
+                self._local_retry_at = time.monotonic() + 60
+                return None
+        if provider != "vercel":
             return None
         try:
             vecs = await asyncio.wait_for(self.gateway.embed(texts, timeout=timeout), timeout + 0.5)
@@ -852,29 +922,56 @@ class MemoryStore:
             self._vercel_failed_at = time.monotonic()
             return None
 
-    async def _embed_later(self, fact_ids: list[str]) -> None:
-        want = [f for f in self._facts if f["id"] in set(fact_ids) and f.get("_v") is None]
-        if not want:
+    def _ensure_local_index(self) -> None:
+        # Never send pre-existing notes to a hosted provider. Process small
+        # batches so a live query waits at most one batch for the CPU worker.
+        if (not self.enabled or self.cfg.get("embeddingProvider") != "minilm"
+                or (self._backfill and not self._backfill.done())
+                or not any(f["_v"] is None for f in self._facts)
+                or self.embedding_provider != "minilm"):
             return
+        self._backfill = self._spawn(self._fill_local_index())
+
+    async def _fill_local_index(self) -> None:
+        while self.enabled and not self._closed and self.embedding_provider == "minilm":
+            batch = [f["id"] for f in self._facts if f["_v"] is None][:8]
+            if not batch or not await self._embed_later(batch):
+                return
+            await asyncio.sleep(0.05)
+
+    def _index_added(self, ids: list[str]) -> None:
+        if self.cfg.get("embeddingProvider") == "minilm":
+            self._ensure_local_index()
+        elif self.embedding_provider == "vercel":
+            self._spawn(self._embed_later(ids))
+
+    async def _embed_later(self, fact_ids: list[str]) -> bool:
+        ids = set(fact_ids)
+        want = [f for f in self._facts if f["id"] in ids and f.get("_v") is None]
+        if not want:
+            return False
         # Snapshot the model BEFORE the request: the setting can change while it is in flight, and vectors must
         # never be stored under a model that did not produce them (they would be compared against queries embedded
         # by another model). If it did change, these vectors are dropped; the facts stay un-embedded.
         model = self.embedding_model
-        vecs = await self._vercel_embed([f["text"] for f in want], 8.0)
-        if not vecs or self.embedding_model != model:
-            return
+        local = self.embedding_provider == "minilm"
+        vecs = await self._embed([f["text"] for f in want], 8.0)
+        if not vecs or len(vecs) != len(want) or self.embedding_model != model:
+            return False
 
         def _w() -> list[tuple]:
             c = self._db()
-            c.executemany("UPDATE facts SET vec_emb=?, vec_model=? WHERE id=?",
+            columns = "local_vec=?, local_model=?" if local else "vec_emb=?, vec_model=?"
+            c.executemany(f"UPDATE facts SET {columns} WHERE id=?",
                           [(v.astype(np.float32).tobytes(), model, f["id"]) for f, v in zip(want, vecs)])
             c.commit()
             return self._w_current_facts()
         self._rebuild_index(await self._run(_w))
+        return True
 
     # ------------------------------------------------------------------ conversation turns
     async def add_turn(self, role: str, text: str, channel: str = "chat", ts: float | None = None,
-                       extract: bool = True) -> dict[str, Any] | None:
+                       extract: bool = True, *, expected_history_generation: int | None = None) -> dict[str, Any] | None:
         """Persist ONE turn immediately (atomic commit) and, for a user turn, extract memories right away:
         deterministic rules in the same worker job, then non-blocking triage in the background."""
         role = "assistant" if role == "assistant" else "user"
@@ -905,16 +1002,24 @@ class MemoryStore:
         else:
             plan = []
 
-        def _w() -> tuple[int | None, list[str], list[tuple] | None]:
+        def _w() -> tuple[int | None, list[str], list[tuple] | None] | None:
             c = self._db()
             tid = None
-            if persist:
-                tid = c.execute("INSERT INTO conversation_turns (role, text, channel, ts, session_id) VALUES (?,?,?,?,?)",
-                                (role, clean, channel, ts, sid)).lastrowid
-            added = self._w_apply_plan(plan, tid, ts) if plan else []
-            c.commit()                                  # turn + its deterministic memories land together
+            with c:
+                if expected_history_generation is not None:
+                    c.execute("BEGIN IMMEDIATE")
+                    row = c.execute("SELECT value FROM meta WHERE key='history_clear_generation'").fetchone()
+                    if (int(row[0]) if row else 0) != expected_history_generation:
+                        return None
+                if persist:
+                    tid = c.execute("INSERT INTO conversation_turns (role, text, channel, ts, session_id) VALUES (?,?,?,?,?)",
+                                    (role, clean, channel, ts, sid)).lastrowid
+                added = self._w_apply_plan(plan, tid, ts) if plan else []
             return tid, added, (self._w_current_facts() if plan else None)
-        tid, added, rows = await self._run(_w)
+        result = await self._run(_w)
+        if result is None:
+            return None
+        tid, added, rows = result
         if persist:
             self.turn_count += 1
         self.last_turn_ts, self.last_turn_channel = ts, channel
@@ -926,7 +1031,7 @@ class MemoryStore:
             self.last_extracted = [_public_fact(f) for f in self._facts if f["id"] in set(added)]
             if any(f["category"] == "inside_joke" for f in self.last_extracted):
                 self._last_joke_ts = ts
-            self._spawn(self._embed_later(added))
+            self._index_added(added)
         if auto and not cands and looks_memorable(clean):
             self._spawn(self._triage_turn(clean, tid, ts))
         if persist and self.consolidator is not None:
@@ -1090,13 +1195,19 @@ class MemoryStore:
 
     async def clear_turns(self) -> int:
         """Forget the conversation transcript only. Long-term facts / pinned notes are kept."""
-        def _w() -> int:
+        def _w() -> tuple[int, int]:
             c = self._db()
-            n = c.execute("DELETE FROM conversation_turns").rowcount
-            c.commit()
-            return int(n)
+            with c:
+                n = c.execute("DELETE FROM conversation_turns").rowcount
+                c.execute("DELETE FROM forgotten_sources")
+                c.execute("INSERT OR REPLACE INTO meta VALUES ('legacy_import_blocked','1')")
+                c.execute("INSERT INTO meta VALUES ('history_clear_generation', '1') "
+                          "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+                generation = c.execute("SELECT value FROM meta WHERE key='history_clear_generation'").fetchone()
+            return int(n), int(generation[0])
         await self.init()
-        n = await self._run(_w)
+        n, self._history_clear_generation = await self._run(_w)
+        self._clear_diagnostics()
         self.turn_count = 0
         self.last_turn_ts, self.last_turn_channel, self.last_assistant_text, self.session_id = 0.0, "", "", ""
         return n
@@ -1130,6 +1241,8 @@ class MemoryStore:
             if cand.get("supersedes") or supersedes:
                 sid = str(cand.get("supersedes") or supersedes)
                 old = next((f for f in current if f["id"] == sid), None)
+                if old is None:              # withdrawn while the model was thinking
+                    continue
             if old is None and meta.get("slot") and meta["slot"] != "joke":
                 old = next((f for f in reversed(current) if f["meta"].get("slot") == meta["slot"]), None)
             if old is None and meta.get("object") and cand.get("category") in ("preference", "project"):
@@ -1162,13 +1275,26 @@ class MemoryStore:
     def _w_apply_plan(self, plan: list[dict[str, Any]], turn_id: int | None, ts: float) -> list[str]:
         c = self._db()
         added: list[str] = []
+        # The source check and insertion share a write transaction. A forgotten
+        # turn may still be in a model request, even in a different process.
+        if turn_id is not None and not c.execute(
+                "SELECT 1 FROM conversation_turns WHERE id=? AND role='user' AND NOT EXISTS "
+                "(SELECT 1 FROM forgotten_sources WHERE turn_id=conversation_turns.id)", (turn_id,)).fetchone():
+            return []
         # Live rows only: expired ones are invisible everywhere else (_current) and must not use up the cap.
         n = c.execute("SELECT COUNT(*) FROM facts WHERE COALESCE(superseded_by, '')='' "
                       "AND (expires_at IS NULL OR expires_at > ?)", (ts,)).fetchone()[0]
         for p in plan:
             if p["op"] == "touch":
-                c.execute("UPDATE facts SET updated=?, hits=COALESCE(hits, 0)+1 WHERE id=?", (ts, p["id"]))
+                c.execute("UPDATE facts SET updated=max(coalesce(updated,0),?), hits=COALESCE(hits,0)+1 "
+                          "WHERE id=?", (ts, p["id"]))
                 continue
+            if p["supersedes"]:
+                old = c.execute("SELECT pinned, coalesce(updated,created,0) FROM facts WHERE id=? "
+                                "AND coalesce(superseded_by,'')=''", (p["supersedes"],)).fetchone()
+                if (not old or old[1] > ts or
+                        (old[0] and p["source"] in ("triage", "consolidation"))):
+                    continue
             if n >= MAX_FACTS and not p["supersedes"]:
                 continue
             if p["pinned"]:
@@ -1203,13 +1329,14 @@ class MemoryStore:
             return []
 
         def _w() -> tuple[list[str], list[tuple]]:
-            added = self._w_apply_plan(plan, turn_id, ts)
-            self._db().commit()
+            with self._db() as c:
+                c.execute("BEGIN IMMEDIATE")
+                added = self._w_apply_plan(plan, turn_id, ts)
             return added, self._w_current_facts()
         added, rows = await self._run(_w)
         self._rebuild_index(rows)
         if added:
-            self._spawn(self._embed_later(added))
+            self._index_added(added)
         return [_public_fact(f) for f in self._facts if f["id"] in set(added)]
 
     async def add_fact(self, text: str, category: str = "note", pinned: bool = False, evidence: str = "",
@@ -1243,7 +1370,7 @@ class MemoryStore:
             c.commit()
             return self._w_current_facts()
         self._rebuild_index(await self._run(_w))
-        self._spawn(self._embed_later([fid]))
+        self._index_added([fid])
         return _public_fact(next(f for f in self._facts if f["id"] == fid))
 
     add_memory = add_fact                         # TSM name for the manual write path
@@ -1281,23 +1408,26 @@ class MemoryStore:
         resurrects what it replaced; facts_memory.rs forget)."""
         def _w() -> tuple[bool, list[tuple]]:
             c = self._db()
-            row = c.execute("SELECT supersedes FROM facts WHERE id=?", (fact_id,)).fetchone()
-            if row is None:
-                return False, []
-            doomed, nxt = [fact_id], row[0]
-            while nxt and nxt not in doomed and len(doomed) < 64:
-                doomed.append(nxt)
-                r = c.execute("SELECT supersedes FROM facts WHERE id=?", (nxt,)).fetchone()
-                nxt = r[0] if r else ""
-            c.executemany("DELETE FROM facts WHERE id=?", [(d,) for d in doomed])
-            c.commit()
+            with c:
+                c.execute("BEGIN IMMEDIATE")
+                doomed = c.execute(
+                    "WITH RECURSIVE chain(id) AS (SELECT id FROM facts WHERE id=? UNION "
+                    "SELECT f.supersedes FROM facts f JOIN chain ON chain.id=f.id WHERE f.supersedes!='') "
+                    "SELECT id, turn_id FROM facts JOIN chain USING(id)", (fact_id,)).fetchall()
+                if not doomed:
+                    return False, []
+                # IDs only. Never retain forgotten text. A later user turn can
+                # explicitly teach the same thing again.
+                c.executemany("INSERT OR IGNORE INTO forgotten_sources VALUES (?)",
+                              [(tid,) for _, tid in doomed if tid is not None])
+                c.execute("INSERT OR REPLACE INTO meta VALUES ('legacy_import_blocked','1')")
+                c.executemany("DELETE FROM facts WHERE id=?", [(fid,) for fid, _ in doomed])
             return True, self._w_current_facts()
         await self.init()
         ok, rows = await self._run(_w)
         if ok:
             self._rebuild_index(rows)
-            self._qcache.clear()
-            self.last_recall, self.last_recall_debug = [], []
+            self._clear_diagnostics()
         return ok
 
     # ------------------------------------------------------------------ System-1 triage (memory_triage.rs)
@@ -1430,6 +1560,7 @@ class MemoryStore:
         Each result carries eventDate / temporalKind and a `temporalLabel` reframed against `now`'s date
         ('' for timeless facts). `last_recall_debug` explains every candidate."""
         now = float(now if now is not None else time.time())
+        await self.init()
         label_today = _dt.date.fromtimestamp(now)
         k = int(k or self.recall_top_k)
         q = (query or "").strip()[:2000]
@@ -1444,11 +1575,12 @@ class MemoryStore:
             self._rebuild_index(await self._run(self._w_current_facts))
         vq = None
         has_vec = any(f.get("_v") is not None for f in self._facts)
-        if has_vec and self.embedding_provider == "vercel":
+        threshold = 0.38 if qmodel == local_embeddings.MODEL_ID else 0.45
+        if has_vec and self.embedding_provider in ("minilm", "vercel"):
             ckey = (qmodel, q)
             vq = self._qcache.get(ckey)
             if vq is None:
-                got = await self._vercel_embed([q], embed_timeout)
+                got = await self._embed([q], embed_timeout)
                 if got and self.embedding_model == qmodel:      # (the setting may have moved while it was in flight)
                     vq = got[0]
                     self._qcache[ckey] = vq
@@ -1478,14 +1610,14 @@ class MemoryStore:
                         tboost = 0.32           # just passed: surface so she can ask how it went
                 except ValueError:
                     pass
-            if not matched and vsim < 0.45 and tboost <= 0.0:
+            if not matched and vsim < threshold and tboost <= 0.0:
                 continue
             lex = min(1.0, len(matched) / max(1.0, min(len(words), 4)))
             age_days = max(0.0, (now - (f["updatedAt"] or now)) / 86400.0)
             recency = 0.08 * math.exp(-age_days / 30.0)
             access = 0.04 * min(1.0, math.log1p(f["accessCount"]) / math.log(10))
             score = max(lex, vsim, tboost) + recency + access
-            include, reason = True, ("temporal" if (tboost > 0.0 and not matched and vsim < 0.45) else "match")
+            include, reason = True, ("temporal" if (tboost > 0.0 and not matched and vsim < threshold) else "match")
             if f.get("expiresAt") is not None and f["expiresAt"] < now:
                 include, reason = False, "expired"
             cands.append({"id": f["id"], "category": f["category"], "text": f["text"], "evidence": f["evidence"],
@@ -1658,7 +1790,15 @@ class MemoryStore:
                     recalled = list(result)
                 except Exception:
                     pass
+            # Reconsider and embedding calls can span a delete in this or
+            # another Studio. Never put a withdrawn record into a new prompt.
+            await self.init()
+            active = {f["id"] for f in self._current(now)}
+            if not active.issuperset(ctx.pinned_ids):
+                ctx.pinned, ctx.pinned_ids = "", []
             for m in recalled:
+                if m["id"] not in active:
+                    continue
                 cards.append(m)
                 if len(cards) >= self.recall_top_k:
                     break
@@ -1848,6 +1988,8 @@ class MemoryStore:
                        "provider": self.triage_mode(), "stats": dict(self.triage_stats)},
             "consolidation": self.consolidator.status() if self.consolidator is not None else {"enabled": False},
             "embeddingProvider": self.embedding_provider,
+            "localEmbeddingAvailable": local_embeddings.available(),
+            "localEmbeddingReady": self._local_ready and self.embedding_provider == "minilm",
             "vectorFacts": sum(1 for f in self._facts if f.get("_v") is not None),
             "lastRecall": list(self.last_recall),
             "lastRecallMs": round(self.last_recall_ms, 3),

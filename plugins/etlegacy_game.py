@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import deque
+import inspect
 import json
 import os
 from pathlib import Path
@@ -689,7 +690,13 @@ class EtLegacyGamePlugin(StudioPlugin):
             # The confirmed outcome goes into the on-air ledger whether or not it is narrated: it is a fact of the
             # stream (public, immutable), and later prompts may refer to more than the single previous map.
             try:
-                record(result.sentence())
+                sentence = result.sentence()
+                try:
+                    inspect.signature(record).bind(sentence, result_key=result.key)
+                except (TypeError, ValueError):  # older or uninspectable hosts get only the sentence
+                    record(sentence)
+                else:
+                    record(sentence, result_key=result.key)
             except Exception:
                 pass
         if not self._narrator_enabled():

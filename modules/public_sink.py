@@ -222,8 +222,10 @@ class PublicSink:
             return False
         return bool(await self._write(prov.lane, text, channel=channel, msg_id=msg_id, login=login))
 
-    async def record_fact(self, sentence: str, *, channel: str) -> bool:
+    async def record_fact(self, sentence: str, *, channel: str, result_key: str = "") -> bool:
         """A confirmed game result: public whatever the mode."""
         if self._write_fact is None or not sentence:
             return False
+        if result_key:
+            return bool(await self._write_fact(sentence, channel=channel, result_key=result_key))
         return bool(await self._write_fact(sentence, channel=channel))

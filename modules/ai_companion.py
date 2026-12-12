@@ -482,6 +482,8 @@ class AICompanion:
         self._turn_gen: int = 0
         self._interrupted_turn_gen: int = -1
         self._clear_gen: int = 0            # bumped by clear_history()
+        self._shared_clear_gen: int | None = None  # persisted generation observed in this build
+        self._clear_read_failed = False
         self._turn_clear_gen: int = 0       # its value when the current turn began
         self._partial: list[str] = []       # LLM deltas of the turn being generated (abort_turn reads them)
         # The reply line _finish appended last: its turn, its text and the task that INSERTs it (-> SQLite row id).
@@ -563,20 +565,52 @@ class AICompanion:
                                 fish_model=str(self.cfg.get("fishModel") or "drama-3"), fallback_emotion=emotion,
                                 vocal_tags_enabled=bool(self.cfg.get("fishVocalTags", True)))
 
-    def clear_history(self) -> None:
+    def _discard_history(self) -> None:
         self.history.clear()
+        self.restored_turns = 0
+        self._partial = []
         # A turn that was already in flight must not write its reply into the cleared transcript (_finish checks).
         self._clear_gen += 1
         self._interrupted_ctx = None
         self._interrupted_turn_gen = -1
         self._interrupt_amend = None
         self._reply_gen, self._reply_text, self._reply_row = -1, "", None
+
+    def clear_history(self) -> asyncio.Task | None:
+        """Clear local history immediately and return any durable notes clear for the caller to await."""
+        self._discard_history()
         if self.notes is not None:
-            self.notes.clear()              # notes of the cleared conversation go with it (and cannot come back)
+            return self.notes.clear()
+        return None
+
+    async def sync_history_clear(self) -> int:
+        """Return the current local generation after checking for an erase in another build."""
+        read = getattr(self.memory, "history_clear_generation", None)
+        if read is None:
+            return self._clear_gen
+        try:
+            generation = await read()
+        except Exception as exc:
+            # A failed check is not evidence of a clear. Preserve the last
+            # generation for guarded writes and retry on the next request.
+            if not self._clear_read_failed:
+                print(f"[Hikari Studio] Memory sync unavailable: {exc.__class__.__name__}", flush=True)
+            self._clear_read_failed = True
+            return self._clear_gen
+        self._clear_read_failed = False
+        previous = self._shared_clear_gen
+        self._shared_clear_gen = generation
+        if previous is not None and previous != generation:
+            self._discard_history()
+            if self.notes is not None:
+                self.notes.invalidate()
+        return self._clear_gen
 
     # ------------------------------------------------------------------ persistent conversation continuity
     def attach_memory(self, store: Any, history_turns: int | None = None) -> None:
         """Persist every turn through `store` (MemoryStore.add_turn) and size history by memory.historyTurns."""
+        if store is not self.memory:
+            self._shared_clear_gen = None
         self.memory = store
         if history_turns:
             self.set_history_turns(history_turns)
@@ -593,7 +627,10 @@ class AICompanion:
         if self.memory is None:
             return 0
         try:
+            generation = await self.sync_history_clear()
             msgs = await self.memory.history_messages(self.history_turns, HISTORY_MAX_CHARS)
+            if await self.sync_history_clear() != generation:
+                return 0
         except Exception as exc:
             print(f"[Hikari Studio] History restore failed: {exc.__class__.__name__}", flush=True)
             return 0
@@ -604,7 +641,8 @@ class AICompanion:
         self.restored_turns = len(msgs)
         return len(msgs)
 
-    async def _persist(self, role: str, text: str, channel: str = "chat", *, strict: bool = False) -> int | None:
+    async def _persist(self, role: str, text: str, channel: str = "chat", *, strict: bool = False,
+                       expected_history_generation: int | None = None) -> int | None:
         """Write one turn to SQLite right now; returns its row id (None: not stored). An ordinary memory problem
         never breaks chat (logged, None). Two failures are NOT swallowed:
           - the store is closed (shutdown): the line was not saved and the caller must not acknowledge it;
@@ -613,7 +651,13 @@ class AICompanion:
         if self.memory is None or not text:
             return None
         try:
-            res = await self.memory.add_turn(role, text, channel)
+            if expected_history_generation is None:
+                res = await self.memory.add_turn(role, text, channel)
+            else:
+                res = await self.memory.add_turn(role, text, channel,
+                                                 expected_history_generation=expected_history_generation)
+                if res is None:
+                    await self.sync_history_clear()  # a peer erased history just before the INSERT
             return res.get("id") if isinstance(res, dict) else None
         except Exception as exc:
             print(f"[Hikari Studio] Turn persist failed: {exc.__class__.__name__}", flush=True)
@@ -630,21 +674,23 @@ class AICompanion:
         text = (text or "").strip()[:MAX_CHAT_CHARS]
         if not text:
             return
+        await self.sync_history_clear()
         if self.history and self.history[-1].get("role") == role:
             self.history[-1] = {"role": role, "content": f"{self.history[-1]['content']} {text}"[-MAX_CHAT_CHARS:]}
         else:
             self.history.append({"role": role, "content": text})
         self._trim_history()
-        await self._persist(role, text, channel, strict=True)
+        await self._persist(role, text, channel, strict=True, expected_history_generation=self._shared_clear_gen)
 
     async def _begin_turn(self, user_message: str) -> None:
+        await self.sync_history_clear()
         self._turn_gen += 1
         self._turn_clear_gen = self._clear_gen
         self._partial = []
         if self.notes is not None:
             self.notes.adopt()              # turn boundary: the only place a new notes epoch enters the prompt
         self._push_user(user_message)
-        await self._persist("user", user_message)
+        await self._persist("user", user_message, expected_history_generation=self._shared_clear_gen)
 
     async def begin_turn(self, user_message: str) -> int:
         """Open a turn right now - the viewer's line is in history and SQLite - and return its id. The chat route
@@ -720,17 +766,19 @@ class AICompanion:
         interruption can be amended onto that exact row."""
         self.history.append({"role": "assistant", "content": saved})
         self._trim_history()
-        task = asyncio.ensure_future(self._persist("assistant", saved))
+        task = asyncio.ensure_future(self._persist("assistant", saved,
+                                                   expected_history_generation=self._shared_clear_gen))
         task.add_done_callback(lambda t: t.cancelled() or t.exception())    # (a closed store raises: always retrieved)
         self._reply_gen, self._reply_text, self._reply_row = self._turn_gen, saved, task
         await asyncio.shield(task)
-        if self.notes is not None:
+        if self.notes is not None and self._turn_clear_gen == self._clear_gen:
             try:
                 self.notes.after_turn(len(self.history))    # background rewrite; never awaited by the turn
             except Exception as exc:
                 print(f"[Hikari Studio] Notes trigger failed: {exc.__class__.__name__}", flush=True)
 
     async def _finish(self, reply: str, *, cut_off: bool = False) -> str:
+        await self.sync_history_clear()
         if self._turn_clear_gen != self._clear_gen:
             return reply                    # Clear History ran while this turn was in flight: nothing is saved
         if self._interrupted_turn_gen == self._turn_gen and self._interrupted_ctx is not None:
@@ -869,6 +917,8 @@ class AICompanion:
 
         if turn is None and not ephemeral:
             await self._begin_turn(user_message)
+        if not ephemeral and await self.sync_history_clear() != self._turn_clear_gen:
+            return _abort("Chat history was cleared while preparing this reply.")
         lane = "twitch" if ephemeral else "chat"
         local_selected = self.text_route.blocked(lane) not in ("not_selected", "lane_off")
         if mode == "vercel_fish" or model_override is not None or ephemeral or local_selected:
@@ -939,6 +989,8 @@ class AICompanion:
             return self._fail(message)
         if turn is None and not ephemeral:
             await self._begin_turn(user_message)
+        if not ephemeral and await self.sync_history_clear() != self._turn_clear_gen:
+            return _fail("Chat history was cleared while preparing this reply."), None
         if not ephemeral:
             self._partial = streamed
         mode = self.brain_mode

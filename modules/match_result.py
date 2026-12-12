@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover - exercised only when loaded outside the
 TEAM_NAMES = {1: "Axis", 2: "Allies"}
 OUTCOMES = ("won", "lost", "unknown")
 DEDUP_KEYS = 64                 # bounded memory of announced rounds (many map rotations)
-CONTEXT_TTL_SEC = 6 * 3600      # session cap; normally the result lives until the next one replaces it
+CONTEXT_TTL_SEC = 8 * 3600      # covers a 6.5 h broadcast plus warm-up and overruns
 TAIL_BYTES = 65536
 
 _LINE = re.compile(r"(?m)^[ \t]*(\d{1,10}) HIKARI_EVENT (round_result|match_init) ([^\r\n]*)")
@@ -211,7 +211,9 @@ class RoundResultFeed:
         text, identity = self._tail()
         if not text:
             return None
-        found = parse_round_results(text, log_identity=identity)
+        # The byte tail may contain more rounds than our bounded identity cache. Older lines outside
+        # that window would otherwise reappear as "fresh" and evict newer keys on every poll.
+        found = parse_round_results(text, log_identity=identity)[-DEDUP_KEYS:]
         fresh = [item for item in found if item.key not in self.seen]
         if not self.primed:
             self.primed = True

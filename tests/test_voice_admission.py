@@ -111,6 +111,7 @@ class FakeAI:
     def __init__(self, tmp: Path) -> None:
         self.tmp = tmp
         self.persona = "You are Hikari."
+        self.sync_history_clear = AsyncMock(return_value=0)
         self.cfg: dict[str, Any] = {"ttsEnabled": True, "fishModel": "s1"}
         self.gateway = SimpleNamespace(configured=True, complete=AsyncMock(side_effect=self._complete))
         self.brain_mode = "vercel_fish"

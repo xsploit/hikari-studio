@@ -225,15 +225,25 @@ class NotesStore:
 
     def clear(self, scope: str, max_turn_id: int) -> None:
         """Clear History: notes go, and the floor rises so a rewrite already in flight cannot bring them back.
-        Run in the SAME transaction as DELETE FROM conversation_turns in the real store."""
-        with self.lock:
+        Finish this before deleting the transcript, while the newest turn id is still available."""
+        with self.lock, self.c:
             self.c.execute("BEGIN IMMEDIATE")
             self.c.execute("DELETE FROM conversation_notes WHERE scope=?", (scope,))
             self.c.execute("DELETE FROM conversation_notes_history WHERE scope=?", (scope,))
             self.c.execute("INSERT INTO conversation_notes_floor (scope, floor_id) VALUES (?,?) "
                            "ON CONFLICT(scope) DO UPDATE SET floor_id=max(floor_id, excluded.floor_id)",
                            (scope, int(max_turn_id)))
-            self.c.execute("COMMIT")
+
+    @classmethod
+    def clear_if_present(cls, path: Path, scope: str, max_turn_id: int) -> None:
+        """Turning notes off detaches the lane, but Clear History still erases its saved summaries."""
+        if not path.is_file():
+            return
+        store = cls.open(path)
+        try:
+            store.clear(scope, max_turn_id)
+        finally:
+            store.close()
 
 
 def tail_cut(ids: list[int], sizes: list[int], through_id: int) -> int:
@@ -370,34 +380,39 @@ class NotesLane:
         self._track(self._maybe_start(max(2, int(tail_messages))))
 
     async def _maybe_start(self, tail_messages: int) -> None:
+        generation = self.generation
         upto = int(await self._id_at_offset(tail_messages) or 0)      # rows older than this have left the tail
-        if upto <= 0:
+        if upto <= 0 or generation != self.generation:
             return
         current = self.epoch
         rows = self.compactor.fetch_rows(current.through_id, upto + 1)
         if inspect.isawaitable(rows):
             rows = await rows
-        if not rows:
+        if not rows or generation != self.generation:
             return
         self.compactor.maybe_start(current, upto + 1, len(rows), sum(len(t or "") for _i, _r, t in rows))
 
-    def clear(self) -> None:
-        """Clear History: synchronous part now (a rewrite in flight is refused, the prompt has no notes), the
-        durable part right after (notes rows deleted, floor raised to the newest turn id)."""
+    def invalidate(self) -> None:
+        """Discard this process's cached notes without deleting newer work from another build."""
         self.generation += 1
         self.compactor.cancel()
         self.compactor.pending = None
         self.epoch = Epoch()
-        self._track(self._clear_store())
+
+    def clear(self) -> asyncio.Task:
+        """Empty the prompt now. The caller must await the durable clear before deleting transcript rows."""
+        self.invalidate()
+        return self._track(self._clear_store())
 
     async def _clear_store(self) -> None:
         top = int(await self._max_id() or 0)
         await asyncio.to_thread(self.store.clear, self.scope, top)
 
-    def _track(self, coro: Any) -> None:
+    def _track(self, coro: Any) -> asyncio.Task:
         task = asyncio.ensure_future(coro)
         self._bg.add(task)
         task.add_done_callback(lambda t: (self._bg.discard(t), t.cancelled() or t.exception()))
+        return task
 
     async def settle(self) -> None:
         """Tests / shutdown: wait for background work."""

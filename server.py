@@ -1479,6 +1479,7 @@ class StudioRuntime:
         """Open the memory DB and reload the last N conversation turns into the companion's history, so a restart
         never forgets where you left off."""
         await self.memory.init()
+        await self.ai.sync_history_clear()    # establish the shared generation before caching any notes
         self.sync_context_harness()
         n = await self.ai.restore_history()
         if n or self.memory.imported_legacy_turns:
@@ -1513,8 +1514,18 @@ class StudioRuntime:
         (POST /api/chat/clear runs this under the chat lock after cancelling a reply in flight; clear_history()
         also bumps the companion's clear generation, so a turn that still finishes later saves nothing.)"""
         await self.ensure_memory()
-        self.ai.clear_history()
-        return await self.memory.clear_turns()
+        clearing_notes = self.ai.clear_history()
+        if clearing_notes is not None:
+            await clearing_notes
+        else:
+            # Running notes may have been switched off since the conversation was summarized.
+            notes_path = self.memory.dir / "context_notes.db"
+            if notes_path.is_file():
+                await asyncio.to_thread(context_notes.NotesStore.clear_if_present, notes_path, "private",
+                                        await self.memory.max_turn_id())
+        cleared = await self.memory.clear_turns()
+        await self.ai.sync_history_clear()
+        return cleared
 
     def spawn(self, coro: Any) -> asyncio.Task:
         """Fire-and-forget background work that is kept alive and never raises into the loop."""
@@ -1618,13 +1629,13 @@ class StudioRuntime:
         try:
             want = mem.get("notesEnabled", False) is True and self.memory.enabled
             if want and self.ai.notes is None:
-                store = context_notes.NotesStore.open(MEMORY_DIR / "context_notes.db")
+                store = context_notes.NotesStore.open(self.memory.dir / "context_notes.db")
                 self.ai.notes = context_notes.NotesLane(
                     store, self._summarize_notes, self.memory.private_turn_rows, self.memory.turn_id_at_offset,
                     self.memory.max_turn_id, model=str(mem.get("notesModel") or ""))
             elif not want and self.ai.notes is not None:
                 lane, self.ai.notes = self.ai.notes, None
-                lane.compactor.cancel()
+                lane.invalidate()
                 lane.store.close()
         except Exception as exc:
             print(f"[Hikari Studio] Running notes unavailable: {exc.__class__.__name__}", flush=True)
@@ -1685,17 +1696,19 @@ class StudioRuntime:
         self.receipts.delivered(lane, text, stored=stored, route=str(self.ai.last_route.get(lane, "")))
         return stored
 
-    def record_round_result(self, sentence: str) -> None:
+    def record_round_result(self, sentence: str, *, result_key: str = "") -> None:
         """A confirmed map result (RoundResult.sentence) from the game plugin: one ledger row, written off-loop,
         through PublicSink.record_fact. Game results are public whatever the Studio mode."""
         sink = getattr(self, "sink", None)
         if sink is None or self.onair is None or not sentence:
             return
-        self.spawn(sink.record_fact(sentence, channel=self.onair_channel()))
+        self.spawn(sink.record_fact(sentence, channel=self.onair_channel(), result_key=result_key))
 
-    async def onair_record_fact(self, sentence: str, *, channel: str) -> bool:
+    async def onair_record_fact(self, sentence: str, *, channel: str, result_key: str = "") -> bool:
         """The ledger writer behind PublicSink.record_fact."""
-        ok = await asyncio.to_thread(self.onair.record_result, channel, sentence) if self.onair is not None else False
+        ok = False
+        if self.onair is not None:
+            ok = await asyncio.to_thread(self.onair.record_result, channel, sentence, result_key=result_key)
         self.receipts.add("round_result", at=round(time.time(), 3), ledger=bool(ok))
         return bool(ok)
 
@@ -2418,6 +2431,7 @@ class StudioRuntime:
     async def full_state_async(self) -> dict[str, Any]:
         motions, profiles = await asyncio.gather(asyncio.to_thread(_read_motion_index),
                                                 asyncio.to_thread(self.profiles.list_profiles))
+        await self.ai.sync_history_clear()
         return self.full_state(motions, profiles)
 
     def full_state(self, motions: list[dict[str, Any]] | None = None, profiles: list | None = None) -> dict[str, Any]:
@@ -5205,6 +5219,7 @@ def build_app(runtime: StudioRuntime) -> web.Application:
             # by pinned core notes, the dynamic context (Now + session-continuity cue + recalled facts) and a recap
             # of the last persisted turns (chat or earlier calls) as quoted DATA blocks (compose_session_prompt).
             await runtime.ensure_memory()
+            generation = await runtime.ai.sync_history_clear()
             # Recall keyed on what the viewer said last (not a fixed sentence); none yet -> pinned notes only.
             # Run memory recall/reconsider (latency-bounded) concurrently with continuity recap so pressing Call
             # never stalls behind a slow embedding/reconsider round-trip or sequential DB read.
@@ -5215,6 +5230,9 @@ def build_app(runtime: StudioRuntime) -> web.Application:
                 runtime.memory.continuity_recap(8),
                 return_exceptions=True,
             )
+            if await runtime.ai.sync_history_clear() != generation:
+                # Recall and recap may have finished on opposite sides of a Clear History.
+                ctx_res, recap_res = None, ""
             ctx = None if isinstance(ctx_res, BaseException) else ctx_res
             recap = "" if isinstance(recap_res, BaseException) else (recap_res or "")
             dyn = ctx.dynamic if ctx else ""
